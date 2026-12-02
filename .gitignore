@@ -1,0 +1,23 @@
+# Secrets and local configuration
+.env
+.env.*
+!.env.example
+*.local
+*.local.*
+secrets/
+*.pem
+*.key
+
+# Scratch and caches
+.scratch/
+__pycache__/
+*.pyc
+node_modules/
+
+# Model files
+*.gguf
+*.gguf.part
+
+# Run outputs
+results/
+archive/
