@@ -8,6 +8,10 @@ secrets/
 *.pem
 *.key
 
+# Private lists for the secret check (.githooks/README.md)
+/private-words.local
+/leave-out.local
+
 # Scratch and caches
 .scratch/
 __pycache__/

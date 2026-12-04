@@ -1,0 +1,91 @@
+#!/bin/sh
+# Install the secret check in this clone (once per clone). See .githooks/README.md.
+#
+# Writes a small pre-push stub into the clone's own hooks folder. The stub runs
+# .githooks/pre-push from the checked-out tree, and blocks the push if that tree
+# does not have it. Safe to run again.
+set -eu
+
+die() {
+    echo "install: NOT installed: $*" >&2
+    exit 1
+}
+
+here=$(cd "$(dirname "$0")" && pwd -P) || die "cannot find the folder of this script"
+cd "$here"
+git rev-parse --git-dir >/dev/null || die "this is not a git repository"
+[ "$(git rev-parse --is-bare-repository)" = false ] || die "this is a bare repository"
+[ "$(git rev-parse --is-inside-work-tree)" = true ] || die "there is no work tree here"
+top=$(git rev-parse --show-toplevel) || die "there is no work tree here"
+[ "$top/.githooks" -ef "$here" ] || die "this script is not in .githooks at the top of its work tree"
+cd "$top"
+[ -f .githooks/pre-push ] && [ -x .githooks/pre-push ] ||
+    die ".githooks/pre-push is missing or not executable"
+
+# core.hooksPath would make git ignore the stub. Only the value that the earlier
+# install method wrote into this clone is removed; anything else is yours to remove.
+all=$(git config --get-all core.hooksPath && echo "status 0" || echo "status $?")
+own=$(git config --local --no-includes --get-all core.hooksPath && echo "status 0" || echo "status $?")
+old_install=".githooks
+status 0"
+unset_own=no
+if [ "$all" != "status 1" ]; then
+    if [ "$all" = "$old_install" ] && [ "$own" = "$old_install" ]; then
+        unset_own=yes
+    else
+        die "core.hooksPath is set, so git would not run the stub:
+$(git config --show-origin --get-all core.hooksPath)
+Remove that setting, then run this again."
+    fi
+fi
+
+# Other work trees and conditional includes can set it where the lines above
+# cannot see.
+.githooks/check-hookspath ||
+    die "core.hooksPath may bypass the stub (see above).
+Remove that setting, or fix what could not be checked, then run this again."
+
+common=$(git rev-parse --git-common-dir) || die "cannot find the git folder"
+hooks=$common/hooks
+stub=$hooks/pre-push
+mkdir -p "$hooks" || die "cannot create $hooks"
+new=$(mktemp "$hooks/pre-push.new.XXXXXX") || die "cannot write in $hooks"
+trap 'rm -f "$new"' EXIT
+
+cat >"$new" <<'STUB'
+#!/bin/sh
+# Written by .githooks/install. Runs the secret check of the checked-out tree,
+# and blocks the push if that tree does not have it.
+top=$(git rev-parse --show-toplevel 2>/dev/null) || top=
+if [ -z "$top" ]; then
+    echo "pre-push: BLOCKED: there is no work tree to take the secret check from." >&2
+    exit 1
+fi
+hook=$top/.githooks/pre-push
+if [ ! -f "$hook" ] || [ ! -x "$hook" ]; then
+    echo "pre-push: BLOCKED: this checkout lacks the secret check (missing or not executable):" >&2
+    echo "pre-push: $hook" >&2
+    echo "pre-push: check out a branch that has it, then push again." >&2
+    exit 1
+fi
+exec "$hook" "$@"
+STUB
+chmod 755 "$new"
+
+if [ -e "$stub" ] || [ -L "$stub" ]; then
+    if [ -L "$stub" ] || [ ! -f "$stub" ] || ! cmp -s "$new" "$stub"; then
+        die "a different pre-push hook is already there: $stub
+Move it away, then run this again."
+    fi
+    chmod 755 "$stub"
+else
+    mv "$new" "$stub"
+fi
+
+# Last, so that a failure above leaves an earlier install working.
+if [ "$unset_own" = yes ]; then
+    git config --local --unset core.hooksPath || die "cannot unset core.hooksPath"
+fi
+[ "$(git rev-parse --git-path hooks)" -ef "$hooks" ] || die "git would not use $hooks"
+[ -x "$stub" ] || die "$stub is not executable"
+echo "install: the secret check is installed: $stub"

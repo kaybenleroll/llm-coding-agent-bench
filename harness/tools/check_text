@@ -1,0 +1,106 @@
+#!/usr/bin/env -S python3 -I
+"""Run the private word check on files or folders, looking inside archives.
+
+    harness/tools/check_text [--words FILE] PATH [PATH...]
+
+Use it on issue, pull request and release text, and on the test download.
+Exit status: 0 clean, 1 private words found, 2 the check could not be completed.
+It does not run gitleaks or the leave-out list.
+"""
+
+import argparse
+import os
+import sys
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+import secretcheck  # noqa: E402
+from secretcheck import CheckError  # noqa: E402
+
+MAX_SHOWN = 100
+
+
+def _fail_walk(error):
+    raise CheckError(f"cannot list a folder: {error.filename}")
+
+
+def entries(target):
+    """Yield (name to check, path to read or None) for a file or a folder."""
+    if not os.path.exists(target):
+        raise CheckError(f"no such file or folder: {target}")
+    top = os.path.basename(os.path.abspath(target))
+    if not os.path.isdir(target):
+        yield top, target
+        return
+    for folder, subfolders, filenames in os.walk(target, onerror=_fail_walk):
+        subfolders.sort()
+        for name in sorted(subfolders + filenames):
+            path = os.path.join(folder, name)
+            label = os.path.join(top, os.path.relpath(path, target))
+            if os.path.islink(path):
+                yield f"{label} -> {os.readlink(path)}", None
+                if not os.path.isfile(path):
+                    raise CheckError(f"will not follow this symbolic link: {path}")
+                yield label, path
+            elif os.path.isdir(path):
+                yield label, None
+            elif os.path.isfile(path):
+                yield label, path
+            else:
+                raise CheckError(f"not a regular file: {path}")
+
+
+def check_target(target, findings):
+    """Check one target; return the number of files read."""
+    count = 0
+    for label, path in entries(target):
+        findings.words_in_name(label, f"name {label}")
+        if path is None:
+            continue
+        try:
+            with open(path, "rb") as handle:
+                data = handle.read()
+        except OSError as exc:
+            raise CheckError(f"cannot read {path} ({type(exc).__name__})") from None
+        for inner, content in secretcheck.layers(label, data):
+            if inner != label:
+                findings.words_in_name(inner[len(label):], f"name inside {inner}")
+            findings.words_in(content, inner)
+        count += 1
+    if not count:
+        raise CheckError(f"there are no files to check in: {target}")
+    return count
+
+
+def main(argv):
+    parser = argparse.ArgumentParser(prog="check_text", description=__doc__.split("\n")[0])
+    parser.add_argument("--words", help=f"word list (default: {secretcheck.WORDS_FILE} at the top "
+                        "of this work tree, else of the main one)")
+    parser.add_argument("targets", nargs="+", metavar="PATH")
+    args = parser.parse_args(argv)
+    words = None
+    try:
+        words = secretcheck.WordList(
+            args.words or secretcheck.find_list(HERE.parent.parent, secretcheck.WORDS_FILE))
+        findings = secretcheck.Findings(words)
+        count = sum(check_target(target, findings) for target in args.targets)
+    except CheckError as exc:
+        reason = words.redact(str(exc)) if words else secretcheck.printable(str(exc))
+        print(f"check_text: FAILED, the check could not be completed: {reason}", file=sys.stderr)
+        return 2
+    except BaseException as exc:  # fail closed, and do not echo content
+        print(f"check_text: FAILED, the check crashed ({type(exc).__name__}).", file=sys.stderr)
+        return 2
+    if findings.items:
+        for item in findings.items[:MAX_SHOWN]:
+            print(f"check_text: {item}", file=sys.stderr)
+        print(f"check_text: FAILED: {len(findings.items)} problem(s).", file=sys.stderr)
+        return 1
+    print(f"check_text: no private words in {count} file(s).")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

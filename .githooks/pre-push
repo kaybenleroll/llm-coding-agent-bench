@@ -1,0 +1,314 @@
+#!/usr/bin/env -S python3 -I
+"""Secret check before every push. See .githooks/README.md.
+
+Checks every commit being pushed (not only the tip): gitleaks, the private word
+list and the leave-out list. Any error blocks the push.
+"""
+
+import json
+import os
+import re
+import secrets
+import shutil
+import string
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "harness" / "tools"))
+import secretcheck  # noqa: E402
+from secretcheck import CheckError  # noqa: E402
+
+GITLEAKS_COMMANDS = (["gitleaks"], ["mise", "x", "gitleaks@8.30.1", "--", "gitleaks"])
+GITLEAKS_TIMEOUT_S = 900
+LS_REMOTE_TIMEOUT_S = 60
+MAX_SHOWN = 100
+OBJECT_ID = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
+# Keeps file-type sniffing in gitleaks from skipping a view as "binary".
+VIEW_PAD_LINES = 256
+VIEW_PAD = b"#\n" * VIEW_PAD_LINES
+CONTROL_BYTES = bytes(b for b in range(32) if b not in (9, 10, 13)) + b"\x7f"
+BLANK_CONTROLS = bytes.maketrans(CONTROL_BYTES, b"\n" * len(CONTROL_BYTES))
+
+
+def git_run(*args, data=b"", timeout=None):
+    env = dict(os.environ, GIT_NO_REPLACE_OBJECTS="1", GIT_GRAFT_FILE=os.devnull,
+               GIT_TERMINAL_PROMPT="0")
+    return subprocess.run(["git", *args], input=data, capture_output=True, env=env,
+                          timeout=timeout)
+
+
+def git(*args, data=b""):
+    result = git_run(*args, data=data)
+    if result.returncode != 0:
+        raise CheckError(f"git {args[0]} failed with status {result.returncode}")
+    return result.stdout
+
+
+def git_text(*args, data=b""):
+    return git(*args, data=data).decode("utf-8", "surrogateescape").strip("\n")
+
+
+class Gitleaks:
+    """Copies pushed content into a scratch folder and runs gitleaks over it."""
+
+    def __init__(self, workdir):
+        self.command = self._find()
+        self.workdir = workdir
+        self.source = workdir / "src"
+        self.source.mkdir()
+        self.items = []
+        # A planted fake token: if gitleaks does not report it, it did not scan.
+        alphabet = string.ascii_letters + string.digits
+        token = "ghp_" + "".join(secrets.choice(alphabet) for _ in range(36))
+        self.add(None, "canary.txt", f'token = "{token}"\n'.encode())
+
+    @staticmethod
+    def _find():
+        for command in GITLEAKS_COMMANDS:
+            try:
+                result = subprocess.run([*command, "version"], capture_output=True, timeout=120)
+            except (OSError, subprocess.TimeoutExpired):
+                continue
+            if result.returncode == 0:
+                return command
+        raise CheckError("gitleaks is not available")
+
+    def add(self, where, name, data):
+        folder = self.source / str(len(self.items))
+        folder.mkdir()
+        views = [view.encode("utf-8", "surrogateescape").translate(BLANK_CONTROLS)
+                 for view in secretcheck.text_views(data)]
+        (folder / "scan-view.txt").write_bytes(VIEW_PAD + b"\n".join(views))
+        # A second copy under the real name, for rules that look at file names.
+        base = name.rsplit("!", 1)[-1].rstrip("/").rsplit("/", 1)[-1]
+        if base not in ("", ".", "..", "scan-view.txt") and len(os.fsencode(base)) <= 200:
+            (folder / base).write_bytes(data)
+        self.items.append(where)
+
+    def run(self, findings):
+        config = self.workdir / "gitleaks.toml"
+        config.write_text("[extend]\nuseDefault = true\n")
+        report = self.workdir / "report.json"
+        env = {k: v for k, v in os.environ.items() if not k.startswith("GITLEAKS_")}
+        command = [*self.command, "dir", ".", "--config", str(config),
+                   "--ignore-gitleaks-allow", "--gitleaks-ignore-path", str(self.workdir),
+                   "--no-banner", "--no-color", "--redact=100", "--exit-code", "3",
+                   "--report-format", "json", "--report-path", str(report)]
+        try:
+            result = subprocess.run(command, cwd=self.source, env=env, capture_output=True,
+                                    timeout=GITLEAKS_TIMEOUT_S)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise CheckError(f"gitleaks did not finish ({type(exc).__name__})") from None
+        if result.returncode not in (0, 3) or b" ERR " in result.stderr:
+            raise CheckError(f"gitleaks failed with status {result.returncode}")
+        try:
+            hits = json.loads(report.read_bytes())
+            canary_seen = False
+            for hit in hits:
+                parts = Path(hit["File"]).parts
+                index = int(parts[-2])
+                if index == 0:
+                    canary_seen = True
+                    continue
+                line = ""
+                if parts[-1] == "scan-view.txt" and hit["StartLine"] > VIEW_PAD_LINES:
+                    line = f", about line {hit['StartLine'] - VIEW_PAD_LINES}"
+                where = findings.words.redact(self.items[index] + line)
+                findings.note(f"gitleaks rule {hit['RuleID']}: {where}")
+        except (OSError, ValueError, KeyError, TypeError, IndexError):
+            raise CheckError("the gitleaks report cannot be read") from None
+        if not canary_seen:
+            raise CheckError("gitleaks did not report the planted test token")
+
+
+def read_updates(stream):
+    """Parse the ref lines git writes to a pre-push hook."""
+    updates = []
+    for line in stream.decode("utf-8", "surrogateescape").split("\n"):
+        if not line:
+            continue
+        fields = line.rsplit(" ", 3)  # only the first field may contain spaces
+        if len(fields) != 4 or not (OBJECT_ID.fullmatch(fields[1]) and OBJECT_ID.fullmatch(fields[3])):
+            raise CheckError("unexpected input from git")
+        updates.append(fields)
+    return updates
+
+
+def is_zero(oid):
+    return not oid.strip("0")
+
+
+def ask_destination(url):
+    """Return the ids of the refs at the push destination, or None if unsure."""
+    if not url or url.startswith("-"):
+        return None
+    try:
+        # If git would rewrite the URL, or reads it as a remote name, the query
+        # would go somewhere other than the push.
+        expanded = git_run("ls-remote", "--get-url", url)
+        if expanded.returncode != 0 or expanded.stdout != os.fsencode(url) + b"\n":
+            return None
+        listing = git_run("ls-remote", "--quiet", url, timeout=LS_REMOTE_TIMEOUT_S)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if listing.returncode != 0:
+        return None
+    lines = listing.stdout.split(b"\n")
+    if lines.pop() != b"":
+        return None
+    ids = []
+    for line in lines:
+        oid, tab, name = line.decode("utf-8", "surrogateescape").partition("\t")
+        if not (tab and name and OBJECT_ID.fullmatch(oid)):
+            return None
+        ids.append(oid)
+    return ids
+
+
+def commits_at_destination(url):
+    """Commits the destination has now and we have too. Any doubt gives none."""
+    ids = ask_destination(url)
+    if ids is None:
+        say("could not ask the destination what it has, so more history is checked.")
+        return []
+    query = "".join(f"{oid}^{{commit}}\n" for oid in ids).encode("ascii")
+    answers = git_text("cat-file", "--batch-check=%(objectname) %(objecttype)", data=query)
+    # Ids we do not hold, or that are not commits, come back marked "missing".
+    return [line.split()[0] for line in answers.split("\n") if line.endswith(" commit")]
+
+
+def collect(updates, url, findings):
+    """Return (messages, files, commit count) for everything being pushed.
+
+    messages: [(where, raw commit or tag object)]
+    files:    {(path, blob id or None for a submodule): where first seen}
+    """
+    messages, files, tips, known = [], {}, [], []
+    for _local_ref, local_oid, remote_ref, remote_oid in updates:
+        # What the destination holds already, and we have too, need not be rechecked.
+        if not is_zero(remote_oid):
+            result = git_run("rev-parse", "--verify", "--quiet", remote_oid + "^{commit}")
+            if result.returncode == 0:
+                known.append(result.stdout.decode().strip())
+        if is_zero(local_oid):
+            continue  # deletion: nothing is published
+        findings.words_in_name(remote_ref, f"name of pushed ref {remote_ref}")
+        oid, kind, seen = local_oid, git_text("cat-file", "-t", local_oid), set()
+        while kind == "tag":
+            if oid in seen:
+                raise CheckError("tag objects form a loop")
+            seen.add(oid)
+            raw = git("cat-file", "tag", oid)
+            messages.append((f"annotated tag {oid[:12]} (name, tagger or message)", raw))
+            first = raw.split(b"\n", 1)[0].decode("ascii", "replace")
+            if not (first.startswith("object ") and OBJECT_ID.fullmatch(first[7:])):
+                raise CheckError("tag object cannot be parsed")
+            oid = first[7:]
+            kind = git_text("cat-file", "-t", oid)
+        if kind == "commit":
+            tips.append(oid)
+        elif kind == "tree":
+            for record in git("ls-tree", "-r", "-z", "--full-tree", oid).split(b"\x00"):
+                if record:
+                    meta, path = record.split(b"\t", 1)
+                    mode, _type, blob = meta.decode("ascii").split()
+                    path = path.decode("utf-8", "surrogateescape")
+                    files.setdefault((path, None if mode == "160000" else blob),
+                                     f"tagged tree {oid[:12]}")
+        elif kind == "blob":
+            files.setdefault((remote_ref, oid), "tagged blob")
+        else:
+            raise CheckError("unknown kind of object being pushed")
+
+    commits = []
+    if tips:
+        known += commits_at_destination(url)
+        revisions = "".join(f"{oid}\n" for oid in tips) + "".join(f"^{oid}\n" for oid in known)
+        commits = git_text("rev-list", "--reverse", "--stdin", data=revisions.encode()).split()
+    for commit in commits:
+        where = f"commit {commit[:12]}"
+        messages.append((f"{where} (message, author or committer)", git("cat-file", "commit", commit)))
+        # -m: compare a merge with each parent, so merge resolutions are seen.
+        output = git("diff-tree", "-r", "-z", "-m", "--root", "--no-renames", "--no-commit-id",
+                     "--no-abbrev", "--ignore-submodules=none", commit)
+        tokens = output.split(b"\x00")
+        if tokens.pop() != b"" or len(tokens) % 2:
+            raise CheckError("unexpected output from git diff-tree")
+        for meta, path in zip(tokens[::2], tokens[1::2]):
+            if not meta.startswith(b":"):
+                raise CheckError("unexpected output from git diff-tree")
+            _old_mode, mode, _old, blob, status = meta[1:].decode("ascii").split()
+            if status == "D":
+                continue
+            path = path.decode("utf-8", "surrogateescape")
+            files.setdefault((path, None if mode == "160000" else blob), where)
+    return messages, files, len(commits)
+
+
+def check(updates, url, findings, leave_out, gitleaks):
+    messages, files, commit_count = collect(updates, url, findings)
+    for where, raw in messages:
+        findings.words_in(raw, where)
+        gitleaks.add(where, "message.txt", raw)
+    for (path, blob), origin in files.items():
+        where = f"{origin}, file {path}"
+        findings.words_in_name(path, f"path in {where}")
+        if path.rsplit("/", 1)[-1].lower() in (secretcheck.WORDS_FILE, secretcheck.LEAVE_OUT_FILE):
+            findings.note(f"private list file must never be pushed: {findings.words.redact(where)}")
+        if blob is None:  # submodule: only its path is published here
+            for what, line in leave_out.match_path(path):
+                findings.add(what, secretcheck.LEAVE_OUT_FILE, line, where)
+            continue
+        for inner, data in secretcheck.layers(path, git("cat-file", "blob", blob)):
+            inner_where = f"{origin}, file {inner}"
+            if inner != path:
+                findings.words_in_name(inner[len(path):], f"name inside {inner_where}")
+            findings.words_in(data, inner_where)
+            findings.leave_out_in(leave_out, inner, data, inner_where)
+            gitleaks.add(inner_where, inner, data)
+    gitleaks.run(findings)
+    return commit_count, len(files)
+
+
+def say(text):
+    sys.stderr.buffer.write(f"pre-push: {text}\n".encode("utf-8", "replace"))
+    sys.stderr.flush()
+
+
+def main():
+    words = None
+    workdir = None
+    try:
+        root = Path(git_text("rev-parse", "--show-toplevel"))
+        words = secretcheck.WordList(secretcheck.find_list(root, secretcheck.WORDS_FILE))
+        leave_out = secretcheck.LeaveOutList(
+            secretcheck.find_list(root, secretcheck.LEAVE_OUT_FILE))
+        url = sys.argv[2] if len(sys.argv) > 2 else ""  # git passes: name, URL
+        updates = read_updates(sys.stdin.buffer.read())
+        findings = secretcheck.Findings(words)
+        workdir = Path(tempfile.mkdtemp(prefix="secretcheck-",
+                                        dir=git_text("rev-parse", "--absolute-git-dir")))
+        commits, files = check(updates, url, findings, leave_out, Gitleaks(workdir))
+        if findings.items:
+            for item in findings.items[:MAX_SHOWN]:
+                say(item)
+            say(f"BLOCKED: {len(findings.items)} problem(s). Nothing was pushed.")
+            return 1
+        say(f"secret check passed ({commits} commit(s), {files} file version(s)).")
+        return 0
+    except CheckError as exc:
+        reason = words.redact(str(exc)) if words else secretcheck.printable(str(exc))
+        say(f"BLOCKED: the check could not be completed: {reason}")
+    except BaseException as exc:  # fail closed, and do not echo content
+        say(f"BLOCKED: the check crashed ({type(exc).__name__}).")
+    finally:
+        if workdir is not None:
+            shutil.rmtree(workdir, ignore_errors=True)
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

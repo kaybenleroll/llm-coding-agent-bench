@@ -1,0 +1,140 @@
+#!/usr/bin/env -S python3 -I
+"""Used by install: find a core.hooksPath that would make git skip the stub.
+
+Looks at the configuration of every work tree of this clone, and at every file
+named by include.path or includeIf.<condition>.path, whether or not the
+condition holds now. Exits 1 if one is found, or if anything cannot be checked.
+
+A named file that does not exist is only noted: git skips it too.
+"""
+
+import errno
+import os
+import stat
+import subprocess
+import sys
+
+# What the earlier install method wrote into this clone's own config.
+OLD_VALUE = ".githooks"
+
+
+class Unchecked(Exception):
+    """Something could not be looked at."""
+
+
+def git(*args, cwd=None):
+    env = {k: v for k, v in os.environ.items()
+           if k not in ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR")}
+    try:
+        result = subprocess.run(["git", *args], cwd=cwd, env=env, capture_output=True)
+    except OSError as exc:
+        raise Unchecked(f"git cannot be run ({type(exc).__name__})") from None
+    if result.returncode != 0:
+        reason = os.fsdecode(result.stderr).strip().split("\n")[0]
+        raise Unchecked(f"git {args[0]} failed: {reason}")
+    return os.fsdecode(result.stdout)
+
+
+def common_dir(tree):
+    return os.path.realpath(os.path.join(tree, git("rev-parse", "--git-common-dir",
+                                                   cwd=tree).rstrip("\n")))
+
+
+def is_include(key):
+    return key == "include.path" or (key.startswith("includeif.") and key.endswith(".path"))
+
+
+def resolve(value, folder):
+    """The file an include names: git expands "~"; relative is to the naming file."""
+    path = git("-c", f"x.path={value}", "config", "--type=path", "--get", "x.path").rstrip("\n")
+    if os.path.isabs(path):
+        return path
+    if folder is None:
+        raise Unchecked(f"a relative include path that comes from no file: {value}")
+    return os.path.join(folder, path)
+
+
+def check_tree(tree, shared, problems, includes):
+    """Check what git reads in one work tree; collect the files its includes name."""
+    if not os.path.isdir(tree):
+        raise Unchecked(f"the folder of a work tree is missing: {tree} "
+                        "(if it is gone for good, run: git worktree prune)")
+    if common_dir(tree) != shared:
+        raise Unchecked(f"no longer a work tree of this clone: {tree}")
+    fields = git("config", "--list", "--show-scope", "--show-origin", "--includes", "-z",
+                 cwd=tree).split("\0")[:-1]
+    found = []
+    for scope, origin, entry in zip(fields[::3], fields[1::3], fields[2::3]):
+        key, _, value = entry.partition("\n")
+        source = os.path.join(tree, origin[5:]) if origin.startswith("file:") else None
+        if key == "core.hookspath":
+            found.append((scope, origin, source, value))
+        elif is_include(key):
+            folder = os.path.dirname(source) if source else None
+            includes.append((resolve(value, folder), origin))
+    if not found:
+        return
+    scope, origin, source, value = found[0]
+    old_install = (len(found) == 1 and scope == "local" and value == OLD_VALUE and source
+                   and os.path.samefile(source, os.path.join(shared, "config")))
+    if not old_install:
+        origins = ", ".join(item[1] for item in found)
+        problems.append(f"core.hooksPath is set for the work tree {tree}, in: {origins}")
+
+
+def check_file(path, named_by, problems, includes):
+    """Check a file named by an include, whether or not git reads it now."""
+    try:
+        mode = os.stat(path).st_mode
+    except OSError as exc:
+        if exc.errno in (errno.ENOENT, errno.ENOTDIR):
+            print(f"install: note: named by an include but not there, as git allows: {path}",
+                  file=sys.stderr)
+            return
+        raise Unchecked(f"cannot look at an included file ({type(exc).__name__}): {path}") from None
+    if not stat.S_ISREG(mode) or not os.access(path, os.R_OK):
+        raise Unchecked(f"an included file cannot be read: {path}")
+    for entry in git("config", "--file", path, "--no-includes", "--list", "-z").split("\0")[:-1]:
+        key, _, value = entry.partition("\n")
+        if key == "core.hookspath":
+            problems.append(f"core.hooksPath is set in an included file: {path} (named in {named_by})")
+        elif is_include(key):
+            includes.append((resolve(value, os.path.dirname(path)), path))
+
+
+def main():
+    problems, includes, seen = [], [], set()
+    try:
+        shared = common_dir(".")
+        trees = [line[len("worktree "):]
+                 for line in git("worktree", "list", "--porcelain").split("\n")
+                 if line.startswith("worktree ")]
+        if not trees:
+            raise Unchecked("git lists no work tree")
+        for tree in trees:
+            try:
+                check_tree(tree, shared, problems, includes)
+            except Unchecked as exc:
+                problems.append(f"cannot check: {exc}")
+        while includes:
+            path, named_by = includes.pop(0)
+            # The folder matters too: relative includes inside start from it.
+            mark = (os.path.realpath(os.path.dirname(path)), os.path.realpath(path))
+            if mark in seen:
+                continue
+            seen.add(mark)
+            try:
+                check_file(path, named_by, problems, includes)
+            except Unchecked as exc:
+                problems.append(f"cannot check: {exc}")
+    except Unchecked as exc:
+        problems.append(f"cannot check: {exc}")
+    except BaseException as exc:  # fail closed
+        problems.append(f"cannot check: the check crashed ({type(exc).__name__})")
+    for problem in dict.fromkeys(problems):
+        print(f"install: {problem}", file=sys.stderr)
+    return 1 if problems else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
