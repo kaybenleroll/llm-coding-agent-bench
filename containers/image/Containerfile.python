@@ -1,0 +1,12 @@
+# Python 3.14.8 on Debian 13. The base image is fixed by digest.
+FROM docker.io/library/python@sha256:a2b82f3c48559aa0a8446d9af49826b6e2b2016f4cd2afabfe6013ec53729170
+COPY python/ /opt/build/
+# Copied files keep the mode they have in your clone (private under umask 077), so set it.
+# Wheels only: a source build would pull build tools that are not fixed.
+# pip is removed afterwards, so only the packages in constraints.txt remain.
+RUN chmod -R u=rw,go=r,a+X /opt/build \
+ && pip install --no-cache-dir --require-hashes --only-binary=:all: -r /opt/build/constraints.txt \
+ && pip check \
+ && pip uninstall --yes pip
+ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=0 HOME=/tmp
+WORKDIR /work

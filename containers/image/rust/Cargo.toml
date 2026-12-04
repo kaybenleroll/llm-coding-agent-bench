@@ -1,0 +1,12 @@
+[package]
+name = "solution"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+csv = "=1.4.0"
+itertools = "=0.15.0"
+petgraph = "=0.8.3"
+
+[profile.release]
+opt-level = 3

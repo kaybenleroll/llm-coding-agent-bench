@@ -1,0 +1,13 @@
+# Node 24.16.0 on Debian 12. The base image is fixed by digest.
+FROM docker.io/library/node@sha256:2c87ef9bd3c6a3bd4b472b4bec2ce9d16354b0c574f736c476489d09f560a203
+COPY typescript/package.json typescript/package-lock.json typescript/tsconfig.base.json /opt/ts/
+# Copied files keep the mode they have in your clone (private under umask 077), so set it.
+# npm ci installs exactly what package-lock.json names, and runs no package scripts.
+# The link at / lets both tsc and node find the packages from any folder.
+RUN chmod -R u=rw,go=r,a+X /opt/ts \
+ && cd /opt/ts && npm ci --ignore-scripts --no-audit --no-fund \
+ && npm cache clean --force \
+ && ln -s /opt/ts/node_modules /node_modules \
+ && chmod -R a+rX /opt/ts
+ENV PATH=/opt/ts/node_modules/.bin:$PATH HOME=/tmp
+WORKDIR /work

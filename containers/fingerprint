@@ -1,0 +1,66 @@
+#!/usr/bin/env -S python3 -I
+"""Print the container version: a fingerprint of what programs are built and run with.
+
+Everything under containers/image/ counts: the Containerfiles and the lock files.
+containers/image/ is the whole build context, so nothing outside it can get into
+an image. containers/run_sandboxed.sh counts too: it holds the compile and run
+commands and the container settings, and a change to them can change measured
+times. The built images do not count, so two users who have the same files have
+the same container version.
+
+    containers/fingerprint            the full version (64 hex digits)
+    containers/fingerprint --short    the first 12, used as the image tag
+    containers/fingerprint --files    one line per file that counts
+"""
+
+import argparse
+import hashlib
+import sys
+from pathlib import Path
+
+CONTAINERS = Path(__file__).resolve().parent
+IMAGE = "image"                 # a folder: every file in it counts
+RUNNER = "run_sandboxed.sh"     # how programs are compiled and run
+SHORT = 12
+
+
+def file_lines(root=CONTAINERS):
+    """One "<sha256>  <path>" line per file that counts in root, sorted by path."""
+    root = Path(root)
+    entries = []
+    for path in [root / RUNNER, root / IMAGE, *(root / IMAGE).rglob("*")]:
+        if path.is_symlink():
+            raise ValueError(f"a symbolic link cannot be fingerprinted: {path}")
+        if path.is_file():
+            entries.append(path.relative_to(root).as_posix())
+    if RUNNER not in entries or len(entries) < 2:
+        raise ValueError(f"{root} does not hold {RUNNER} and files under {IMAGE}/")
+    return [f"{hashlib.sha256((root / name).read_bytes()).hexdigest()}  {name}\n"
+            for name in sorted(entries)]
+
+
+def fingerprint(root=CONTAINERS):
+    return hashlib.sha256("".join(file_lines(root)).encode("utf-8")).hexdigest()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__.split("\n", 1)[0])
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--short", action="store_true")
+    group.add_argument("--files", action="store_true")
+    parser.add_argument("--root", default=CONTAINERS, help=argparse.SUPPRESS)
+    args = parser.parse_args()
+    try:
+        if args.files:
+            sys.stdout.write("".join(file_lines(args.root)))
+        else:
+            value = fingerprint(args.root)
+            print(value[:SHORT] if args.short else value)
+    except (OSError, ValueError) as exc:
+        print(f"fingerprint: {exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

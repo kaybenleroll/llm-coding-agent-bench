@@ -10,9 +10,13 @@ Benchmark language models on coding tasks and as coding agents, against any endp
 | Worker | Bounded implementation | Pass rate, then time to pass |
 | Scout | Fast clerk | Tool calls, instruction following, speed |
 
+## Containers
+
+Programs are compiled and run in one container for each language, which you build yourself. Only podman is supported. See [containers/README.md](containers/README.md).
+
 ## Status
 
-Empty. Design is in progress; see the issues.
+Early. The language containers are in place; the tasks and the harness are not yet. See the issues.
 
 ## Licence
 

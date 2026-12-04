@@ -1,0 +1,188 @@
+#!/usr/bin/env -S python3 -I
+"""Write the list of installed packages that is given to the model.
+
+Every entry is read from inside the built images (with no network), not from
+the lock files. Needs the five images (containers/build) and Python 3.11+.
+
+    containers/list_packages            write containers/packages.json
+    containers/list_packages --check    exit 1 if that file differs from the images
+
+For each language the model is given "toolchain" and "packages": the libraries a
+solution may use. "not_offered" lists what else is installed and must not be
+given to the model: dependencies a solution cannot count on being able to import,
+and the compiler. For Python every installed distribution can be imported; for
+the others only those asked for by name are offered. Platform packages, such as
+the TypeScript compiler binary, are those of the machine that built the images.
+"""
+
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+import tomllib
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+OUTPUT = HERE / "packages.json"
+MARK = "@@next@@"
+
+PYTHON_PROBE = """
+import json, platform, importlib.metadata as metadata
+print(json.dumps({
+    "version": platform.python_version(),
+    "installed": [[d.metadata["Name"], d.version] for d in metadata.distributions()],
+    "direct": [line.strip() for line in open("/opt/build/requirements.txt")
+               if line.strip() and not line.startswith("#")],
+}))
+"""
+
+NODE_PROBE = """
+const fs = require("fs"), path = require("path");
+const found = [];
+function walk(folder) {
+  if (!fs.existsSync(folder)) return;
+  for (const name of fs.readdirSync(folder)) {
+    if (name.startsWith(".")) continue;
+    const full = path.join(folder, name);
+    if (name.startsWith("@")) { walk(full); continue; }
+    const manifest = JSON.parse(fs.readFileSync(path.join(full, "package.json"), "utf8"));
+    found.push([manifest.name, manifest.version]);
+    walk(path.join(full, "node_modules"));
+  }
+}
+walk("/opt/ts/node_modules");
+const own = JSON.parse(fs.readFileSync("/opt/ts/package.json", "utf8"));
+const tsc = require("child_process").execFileSync("tsc", ["--version"]).toString().trim();
+console.log(JSON.stringify({node: process.versions.node, tsc, installed: found,
+                            direct: Object.keys(own.dependencies)}));
+"""
+
+
+def probe(language, *command):
+    """Run a command inside the image of a language and return its output."""
+    # The image of the version that is recorded, whatever SANDBOX_* variables the user has set.
+    environment = {k: v for k, v in os.environ.items() if not k.startswith("SANDBOX_")}
+    result = subprocess.run([str(HERE / "run_sandboxed.sh"), language, "exec", "--", *command],
+                            capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=600,
+                            env=environment)
+    if result.returncode != 0:
+        sys.stderr.write(result.stderr)
+        raise SystemExit(f"list_packages: the {language} image did not answer "
+                         f"(status {result.returncode}); build it with containers/build {language}")
+    return result.stdout
+
+
+def entry(toolchain, installed, direct, key=str, offer_all=False, compiler=()):
+    """Split (name, version) pairs into the libraries offered to solutions and the rest."""
+    wanted = {key(name) for name in direct}
+    pairs = sorted((name, version) for name, version in installed)
+    missing = wanted - {key(name) for name, _ in pairs}
+    if missing:
+        raise SystemExit(f"list_packages: asked for but not installed: {sorted(missing)}")
+    if offer_all:
+        wanted = {key(name) for name, _ in pairs}
+    wanted -= {key(name) for name in compiler}
+    return {
+        "toolchain": toolchain,
+        "packages": [f"{n} {v}" for n, v in pairs if key(n) in wanted],
+        "not_offered": [f"{n} {v}" for n, v in pairs if key(n) not in wanted],
+    }
+
+
+def python_entry():
+    data = json.loads(probe("python", "python", "-c", PYTHON_PROBE))
+    return entry(f"CPython {data['version']}", data["installed"], data["direct"],
+                 key=lambda name: re.sub(r"[-_.]+", "-", name).lower(), offer_all=True)
+
+
+def go_entry():
+    out = probe("go", "sh", "-c",
+                f"go env GOVERSION; echo {MARK}; cat /opt/gomod/go.mod; echo {MARK}; "
+                "cd /opt/gopath/pkg/mod/cache/download && find . -path '*/@v/*.zip'")
+    version, go_mod, zips = (part.strip() for part in out.split(MARK))
+    direct = [line.split()[-2] for line in go_mod.splitlines()
+              if re.match(r"(require\s+|\t)\S+\s+v\S+", line) and "// indirect" not in line]
+    installed = []
+    for line in zips.splitlines():
+        module, _, archive = line.removeprefix("./").partition("/@v/")
+        unescape = lambda text: re.sub(r"!([a-z])", lambda m: m.group(1).upper(), text)
+        installed.append((unescape(module), unescape(archive.removesuffix(".zip"))))
+    return entry(f"Go {version.removeprefix('go')}", installed, direct)
+
+
+def rust_entry():
+    out = probe("rust", "sh", "-c",
+                f"rustc --version; cargo --version; echo {MARK}; cat /opt/rustproj/Cargo.toml; "
+                f"for f in /opt/rustvendor/*/Cargo.toml; do echo {MARK}; cat \"$f\"; done")
+    versions, own, *crates = out.split(MARK)
+    rustc, cargo = (line.split()[1] for line in versions.strip().splitlines())
+    packages = [tomllib.loads(text)["package"] for text in crates]
+    return entry(f"rustc {rustc}, cargo {cargo}",
+                 [(p["name"], p["version"]) for p in packages],
+                 tomllib.loads(own)["dependencies"])
+
+
+def typescript_entry():
+    data = json.loads(probe("typescript", "node", "-e", NODE_PROBE))
+    return entry(f"TypeScript {data['tsc'].split()[-1]} (tsc), Node {data['node']}",
+                 data["installed"], data["direct"], compiler=("typescript",))
+
+
+def cpp_entry():
+    out = probe("cpp", "sh", "-c",
+                f"g++ -dumpfullversion; echo {MARK}; cat /opt/apt-added.txt; echo {MARK}; "
+                f"cat /opt/build/apt-direct.txt; echo {MARK}; "
+                "grep '^#define BOOST_LIB_VERSION' /usr/include/boost/version.hpp; echo " + MARK + "; "
+                "grep -E '^#define EIGEN_(WORLD|MAJOR|MINOR)_VERSION' "
+                "/usr/include/eigen3/Eigen/src/Core/util/Macros.h")
+    version, added, direct, boost, eigen = (part.strip() for part in out.split(MARK))
+    added = [tuple(line.split("=", 1)) for line in added.splitlines()]
+    direct = [line for line in direct.splitlines() if not line.startswith("#")]
+    eigen_numbers = dict(line.split()[1:3] for line in eigen.splitlines())
+    names = {
+        "libboost-dev": "Boost " + boost.split('"')[1].replace("_", ".") + " (header-only libraries)",
+        "libeigen3-dev": "Eigen " + ".".join(
+            eigen_numbers[f"EIGEN_{part}_VERSION"] for part in ("WORLD", "MAJOR", "MINOR")),
+    }
+    result = entry(f"g++ {version}", added, direct)
+    result["packages"] = [names[name] for name in sorted(direct)]
+    result["debian_packages"] = [f"{name}={release}" for name, release in sorted(added)]
+    return result
+
+
+def generate():
+    version = subprocess.run([str(HERE / "fingerprint")], capture_output=True, text=True,
+                             check=True).stdout.strip()
+    return {
+        "_comment": "Generated by containers/list_packages from the built images. Do not edit. "
+                    "Only toolchain and packages are given to the model.",
+        "container_version": version,
+        "python": python_entry(),
+        "go": go_entry(),
+        "rust": rust_entry(),
+        "typescript": typescript_entry(),
+        "cpp": cpp_entry(),
+    }
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__.split("\n", 1)[0])
+    parser.add_argument("--check", action="store_true", help="compare instead of writing")
+    parser.add_argument("--output", type=Path, default=OUTPUT)
+    args = parser.parse_args()
+    text = json.dumps(generate(), indent=2) + "\n"
+    if args.check:
+        if not args.output.is_file() or args.output.read_text() != text:
+            print(f"list_packages: {args.output} does not match the images", file=sys.stderr)
+            return 1
+        print(f"{args.output} matches the images")
+        return 0
+    args.output.write_text(text)
+    print(f"wrote {args.output}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

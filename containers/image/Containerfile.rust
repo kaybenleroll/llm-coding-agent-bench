@@ -1,0 +1,15 @@
+# rustc and cargo 1.100.0 on Debian 13. The base image is fixed by digest.
+FROM docker.io/library/rust@sha256:cc9edbcadf2c27013a642b1d1bb7504e26b1142d6b5ebe58f64cf2eb2bc128ae
+COPY rust/Cargo.toml rust/Cargo.lock /opt/rustproj/
+# Copied files keep the mode they have in your clone (private under umask 077), so set it.
+# Vendor the crates named in Cargo.lock (network at build time only), point cargo
+# at the vendor folder, and build once with the network off.
+RUN chmod -R u=rw,go=r,a+X /opt/rustproj \
+ && mkdir -p /opt/rustproj/src /opt/cargo-home && cd /opt/rustproj \
+ && echo 'fn main() {}' > src/main.rs \
+ && cargo vendor --locked /opt/rustvendor > /opt/cargo-home/config.toml \
+ && cargo build --release --offline --locked -j 2 --config /opt/cargo-home/config.toml --target-dir /tmp/target \
+ && rm -rf /tmp/target src \
+ && chmod -R a+rX /opt/cargo-home /opt/rustvendor
+ENV CARGO_HOME=/opt/cargo-home CARGO_NET_OFFLINE=true HOME=/tmp
+WORKDIR /work

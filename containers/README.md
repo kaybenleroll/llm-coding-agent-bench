@@ -1,0 +1,115 @@
+# Language containers
+
+One image for each language: Python, Go, Rust, TypeScript and C++. Model-written
+programs are compiled and run inside them, with no network.
+
+Only podman is supported.
+
+## What you need
+
+- Linux with rootless podman, cgroup v2 and a systemd user session (see
+  [Limits](#limits)).
+- Python 3.11 or newer for the scripts here.
+- About 5 GB of disk space, and a network connection while building.
+
+Built and tested on x86_64.
+
+## Build
+
+    containers/build                 all five, one at a time
+    containers/build python go       only these
+
+Images are tagged `localhost/coding-sandbox-<lang>:<short container version>`.
+The images set the modes of the files copied into them, so the umask of your
+clone does not matter.
+
+At the end the script checks that your machine applies the limits, and exits
+with an error if it does not. The images are built either way.
+
+## What is installed
+
+[`packages.json`](packages.json) is read from inside the built images by
+`containers/list_packages`. The model is given the `toolchain` and `packages` of a
+language: the libraries a solution can use. `not_offered` records what else is
+installed (indirect dependencies and the TypeScript compiler) and is not given to
+the model.
+
+| Language | Toolchain | Libraries |
+|---|---|---|
+| Python | CPython 3.14.8 | numpy, scipy, networkx, pandas, sortedcontainers, python-dateutil, tzdata |
+| Go | Go 1.27.4 | gonum, google/btree, emirpasic/gods, golang.org/x/exp |
+| Rust | rustc 1.100.0 | csv, itertools, petgraph |
+| TypeScript | tsc 7.0.2, Node 24.16.0 | lodash, csv-parse, @datastructures-js/priority-queue, sorted-btree |
+| C++ | g++ 15.3.0, `-std=c++23` | Boost 1.83 (headers only), Eigen 3.4.0 |
+
+## What is fixed
+
+| What | Where it is fixed |
+|---|---|
+| Base images | by digest, in each `image/Containerfile.<lang>` |
+| Python packages, direct and indirect | `image/python/constraints.txt`, with hashes; wheels only |
+| Go modules | `image/go/go.mod` and `go.sum` |
+| Rust crates | `image/rust/Cargo.lock` |
+| npm packages | `image/typescript/package-lock.json` |
+| Debian packages (C++ only) | a dated snapshot.debian.org address in `image/cpp/snapshot.sources`, and a version for each in `apt-packages.txt` |
+
+## Container version
+
+    containers/fingerprint
+
+This is a fingerprint of every file under `image/` (the Containerfiles and the
+lock files; `image/` is the whole build context) and of `run_sandboxed.sh`, which
+holds the compile and run commands and the container settings: a change there can
+change measured times. The version does not depend on the built image, so everyone
+who has the same files has the same version. After any of these files changes,
+run `containers/build` and `containers/list_packages` again.
+
+## Running a program
+
+    containers/run_sandboxed.sh --src SRC --build BUILD LANG compile
+    containers/run_sandboxed.sh --src SRC --build BUILD LANG run < input
+
+`SRC` holds `solution.py`, `.go`, `.rs`, `.ts` or `.cpp`. The container has no
+network, a read-only root, no capabilities, and your own user id. A program can
+write files only to `/tmp` (size set by `--tmpfs-mb`) and `/dev/shm` (16 MB).
+Defaults are 1024 MB of memory and 128 processes to run, and 3072 MB and
+512 processes to compile. The head of the script lists the options and exit
+codes.
+
+## Limits
+
+Rootless podman can ignore the memory and process limits **without any error**.
+This happens when it has no systemd user session. Check your machine:
+
+    containers/check_limits
+
+It starts a container with small limits, reads them back, and then tries to raise
+them from inside, also from a new user, mount and cgroup namespace, which a
+program is able to make ([`probe/raise_limits.sh`](probe/raise_limits.sh)). What
+stops that is the `nsdelegate` mount option of `/sys/fs/cgroup` on your machine.
+
+It must say that limits are applied and cannot be raised. If not, make sure that
+`podman info --format '{{.Host.CgroupManager}}'` prints `systemd` and that
+`systemctl --user is-system-running` can connect. Do not run model-written code
+until the check passes.
+
+## Changing a library
+
+Time limits are measured with one fixed set of libraries and one set of compile
+and run commands, so a change gives a new container version and needs new
+measurements.
+
+1. Change the lock files under `image/` with the language's own tool, run inside
+   the base image. For Go, also keep `image/go/libs.go` importing every package.
+2. `containers/build`
+3. `containers/list_packages`
+4. Add the library to `smoke/`, then run the tests.
+
+## Tests
+
+    python3 -m unittest discover -s harness/tests -p 'test_containers.py'
+
+Tests that need images are skipped when the images are missing. The programs in
+`smoke/` import or compile every listed library with no network. The limit tests
+run a program that allocates 1.5 GB, and one that starts processes until it is
+refused (it does nothing if its container has no process limit).

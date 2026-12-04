@@ -1,0 +1,5 @@
+# Every package that the C++ image adds to its base image, with its version.
+# They come from the dated Debian snapshot in snapshot.sources.
+libboost-dev=1.83.0.2+b2
+libboost1.83-dev=1.83.0-4.2
+libeigen3-dev=3.4.0-5
