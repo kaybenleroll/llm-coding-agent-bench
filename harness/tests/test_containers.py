@@ -65,11 +65,16 @@ def rust_locked():
 
 class PinTests(unittest.TestCase):
     def test_every_base_image_is_fixed_by_digest(self):
+        pinned = r"docker\.io/library/\w+@sha256:[0-9a-f]{64}"
+        compiler = re.findall(rf"^FROM\s+({pinned})$", read("Containerfile.cpp"), re.M)
+        self.assertEqual(len(compiler), 1)
         for language in LANGUAGES:
             with self.subTest(language):
                 froms = re.findall(r"^FROM\s+(.*)$", read(f"Containerfile.{language}"), re.M)
-                self.assertEqual(len(froms), 1)
-                self.assertRegex(froms[0], r"^docker\.io/library/\w+@sha256:[0-9a-f]{64}$")
+                # The stage that builds the timer, with the fixed gcc image, then the language image.
+                self.assertEqual(len(froms), 2)
+                self.assertEqual(froms[0], f"{compiler[0]} AS timer")
+                self.assertRegex(froms[1], rf"^{pinned}$")
                 self.assertNotRegex(read(f"Containerfile.{language}"), r"@latest\b")
 
     def test_python_lists_every_package_with_one_version_and_hashes(self):
@@ -116,7 +121,8 @@ class PinTests(unittest.TestCase):
         for language in LANGUAGES:
             with self.subTest(language):
                 text = read(f"Containerfile.{language}")
-                image = re.split(r"^FROM\s+docker\S+$", text, flags=re.M)[-1]
+                timer, image = re.split(r"^FROM\s+docker\S+$", text, flags=re.M)[-2:]
+                self.assertIn("&& chmod 755 /sandbox-timer", timer)
                 copied = re.findall(r"^COPY (?!--from).*\s(\S+?)/$", image, re.M)
                 self.assertEqual(len(copied), 1, copied)
                 self.assertIn(f"RUN chmod -R u=rw,go=r,a+X {copied[0]} \\\n", image)
@@ -407,6 +413,7 @@ class ImageTests(Sandbox):
             with self.subTest(language):
                 result = self.sandbox(language, "exec", "--", "sh", "-c",
                                       'find "$@" -type f ! -perm 644; find "$@" -type d ! -perm 755; '
+                                      "find /usr/local/bin/sandbox-timer ! -perm 755; "
                                       'find "$@" -type f | grep -c .', "sh", *paths)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertRegex(result.stdout, r"^[1-9]\d*\n$")
@@ -453,8 +460,8 @@ print([line.split(":")[0].strip() for line in open("/proc/net/dev") if ":" in li
                               "import os; s = os.statvfs('/tmp'); print(s.f_blocks * s.f_frsize >> 20)")
         self.assertEqual((result.returncode, result.stdout), (0, "8\n"), result.stderr)
 
-    def test_the_backstop_stops_a_program_that_does_not_end(self):
-        result = self.sandbox("--timeout-s", 2, "python", "exec", "--", "sleep", "30", timeout=90)
+    def test_the_stop_time_stops_a_program_that_does_not_end(self):
+        result = self.sandbox("--stop-s", 2, "python", "exec", "--", "sleep", "30", timeout=90)
         self.assertEqual(result.returncode, 124, result.stderr)
 
 
@@ -554,7 +561,7 @@ class LimitTests(Sandbox):
         self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_a_program_that_allocates_1_5_gb_is_killed_at_1024_mb(self):
-        result = self.sandbox("--src", self.program(ALLOCATE), "--timeout-s", 60,
+        result = self.sandbox("--src", self.program(ALLOCATE), "--stop-s", 60,
                               "python", "run", timeout=150)
         reached = result.stdout.split()
         self.assertEqual(result.returncode, 137, f"reached {reached[-1:]} MB: {result.stderr}")
@@ -563,12 +570,12 @@ class LimitTests(Sandbox):
 
     def test_the_same_program_finishes_with_a_higher_limit(self):
         result = self.sandbox("--src", self.program(ALLOCATE), "--mem-mb", 2048,
-                              "--timeout-s", 60, "python", "run", timeout=150)
+                              "--stop-s", 60, "python", "run", timeout=150)
         self.assertEqual((result.returncode, result.stdout.split()[-1:]), (0, ["done"]),
                          result.stderr)
 
     def test_a_program_that_starts_processes_without_end_is_stopped(self):
-        result = self.sandbox("--src", self.program(SPAWN), "--pids", 128, "--timeout-s", 30,
+        result = self.sandbox("--src", self.program(SPAWN), "--pids", 128, "--stop-s", 30,
                               "python", "run", timeout=90)
         self.assertEqual(result.returncode, 0, result.stderr)
         refused, started, hits = result.stdout.split()

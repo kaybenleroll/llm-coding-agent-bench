@@ -1,3 +1,10 @@
+# The timer, which is the first process of every container. Built static with the
+# fixed gcc image, so that it needs nothing from the language image.
+FROM docker.io/library/gcc@sha256:60a0af4b79226d7cb062cc18dcb56f91b4385aace8f6d514f114c3f1af363ef1 AS timer
+COPY timer/timer.c /src/
+RUN gcc -std=c17 -O2 -static -s -Wall -Wextra -Werror -o /sandbox-timer /src/timer.c \
+ && chmod 755 /sandbox-timer
+
 # Python 3.14.8 on Debian 13. The base image is fixed by digest.
 FROM docker.io/library/python@sha256:a2b82f3c48559aa0a8446d9af49826b6e2b2016f4cd2afabfe6013ec53729170
 COPY python/ /opt/build/
@@ -9,4 +16,5 @@ RUN chmod -R u=rw,go=r,a+X /opt/build \
  && pip check \
  && pip uninstall --yes pip
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=0 HOME=/tmp
+COPY --from=timer /sandbox-timer /usr/local/bin/sandbox-timer
 WORKDIR /work

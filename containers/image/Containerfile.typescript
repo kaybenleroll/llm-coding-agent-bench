@@ -1,3 +1,10 @@
+# The timer, which is the first process of every container. Built static with the
+# fixed gcc image, so that it needs nothing from the language image.
+FROM docker.io/library/gcc@sha256:60a0af4b79226d7cb062cc18dcb56f91b4385aace8f6d514f114c3f1af363ef1 AS timer
+COPY timer/timer.c /src/
+RUN gcc -std=c17 -O2 -static -s -Wall -Wextra -Werror -o /sandbox-timer /src/timer.c \
+ && chmod 755 /sandbox-timer
+
 # Node 24.16.0 on Debian 12. The base image is fixed by digest.
 FROM docker.io/library/node@sha256:2c87ef9bd3c6a3bd4b472b4bec2ce9d16354b0c574f736c476489d09f560a203
 COPY typescript/package.json typescript/package-lock.json typescript/tsconfig.base.json /opt/ts/
@@ -10,4 +17,5 @@ RUN chmod -R u=rw,go=r,a+X /opt/ts \
  && ln -s /opt/ts/node_modules /node_modules \
  && chmod -R a+rX /opt/ts
 ENV PATH=/opt/ts/node_modules/.bin:$PATH HOME=/tmp
+COPY --from=timer /sandbox-timer /usr/local/bin/sandbox-timer
 WORKDIR /work

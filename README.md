@@ -16,7 +16,7 @@ Programs are compiled and run in one container for each language, which you buil
 
 ## Status
 
-Early. The language containers are in place; the tasks and the harness are not yet. See the issues.
+Early. The language containers and the program timing are in place; the tasks and the rest of the harness are not yet. See the issues.
 
 ## Licence
 

@@ -1,3 +1,10 @@
+# The timer, which is the first process of every container. Built static with the
+# fixed gcc image, so that it needs nothing from the language image.
+FROM docker.io/library/gcc@sha256:60a0af4b79226d7cb062cc18dcb56f91b4385aace8f6d514f114c3f1af363ef1 AS timer
+COPY timer/timer.c /src/
+RUN gcc -std=c17 -O2 -static -s -Wall -Wextra -Werror -o /sandbox-timer /src/timer.c \
+ && chmod 755 /sandbox-timer
+
 # g++ 15.3.0 on Debian 13. The base image is fixed by digest.
 FROM docker.io/library/gcc@sha256:60a0af4b79226d7cb062cc18dcb56f91b4385aace8f6d514f114c3f1af363ef1
 COPY cpp/ /opt/build/
@@ -16,4 +23,5 @@ RUN chmod -R u=rw,go=r,a+X /opt/build \
  && grep -v '^#' /opt/build/apt-packages.txt | LC_ALL=C sort | diff - /opt/apt-added.txt \
  && rm -rf /var/lib/apt/lists/* /tmp/before /tmp/after
 ENV HOME=/tmp
+COPY --from=timer /sandbox-timer /usr/local/bin/sandbox-timer
 WORKDIR /work

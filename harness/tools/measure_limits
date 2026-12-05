@@ -1,0 +1,88 @@
+#!/usr/bin/env -S python3 -I
+"""Measure the time limit of one task level in one language.
+
+    harness/tools/measure_limits LANG SOURCE TESTS [--only GLOB] [options]
+    harness/tools/measure_limits LANG FAST TESTS --slow SLOW [options]
+
+SOURCE is a correct program in one file. TESTS is a folder of <name>.in and
+<name>.out files; --only picks the tests of one level. The program is compiled
+and run in the sandbox, and the time of a test is the median of --repeats runs.
+
+    limit = 10 x the slowest test, at least 2 s
+
+With --slow, the limit is the square root of (slowest fast time x slowest slow
+time). It is usable only if the slow program is at least 16 times slower than the
+fast one and the limit is at least 2 s.
+
+The result, with the measured times and this machine's timing program result, is
+printed as JSON or written to --out. It holds no paths and no hardware details.
+Measure on an idle machine that applies the limits (containers/check_limits).
+Exit status: 0 measured, 1 the --slow pair gives no usable limit, 2 it could not
+be measured.
+"""
+
+import argparse
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import timing  # noqa: E402
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__.split("\n", 1)[0])
+    parser.add_argument("language", choices=sorted(timing.SUFFIX))
+    parser.add_argument("source", type=Path)
+    parser.add_argument("tests", type=Path)
+    parser.add_argument("--slow", type=Path, help="a slow correct program: set the limit between the two")
+    parser.add_argument("--only", default="*", help="pattern for the test names (default: all)")
+    parser.add_argument("--repeats", type=int, default=3)
+    parser.add_argument("--stop-s", type=float, default=600.0, help="no run may take longer (default 600)")
+    parser.add_argument("--out", type=Path)
+    parser.add_argument("--work-dir", help="where to put temporary files")
+    args = parser.parse_args(argv)
+    if args.repeats < 1 or not args.stop_s > 0:
+        parser.error("--repeats and --stop-s must be above 0")
+
+    def report(line):
+        print(line, file=sys.stderr, flush=True)
+
+    def times(source):
+        report(f"== {source.name}")
+        return timing.measure(args.language, source, args.tests, only=args.only,
+                              repeats=args.repeats, stop_s=args.stop_s,
+                              work_dir=args.work_dir, report=report, version=version)
+
+    try:
+        version = timing.container_version()    # one image version for every run
+        report("== timing program")
+        machine = timing.time_this_machine(work_dir=args.work_dir, version=version)
+        result = {"language": args.language, "container_version": machine["container_version"],
+                  "only": args.only, "repeats": args.repeats, "timing_program": machine}
+        usable = True
+        if args.slow is None:
+            result["program"] = times(args.source)
+            result["limit_s"] = round(timing.normal_limit(result["program"]["slowest_s"]), 3)
+        else:
+            result["fast"], result["slow"] = times(args.source), times(args.slow)
+            pair = timing.paired_limit(result["fast"]["slowest_s"], result["slow"]["slowest_s"])
+            usable = pair.usable
+            result.update(limit_s=round(pair.limit_s, 3), gap=round(pair.gap, 2), usable=usable)
+    except (timing.MeasureError, OSError, ValueError, subprocess.CalledProcessError) as exc:
+        print(f"measure_limits: {exc}", file=sys.stderr)
+        return 2
+    text = json.dumps(result, indent=2) + "\n"
+    if args.out:
+        args.out.write_text(text)
+        report(f"wrote {args.out}")
+    else:
+        sys.stdout.write(text)
+    report(f"limit {result['limit_s']} s" + ("" if usable else " (NOT usable)"))
+    return 0 if usable else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

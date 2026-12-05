@@ -10,14 +10,15 @@ Only podman is supported.
 - Linux with rootless podman, cgroup v2 and a systemd user session (see
   [Limits](#limits)).
 - Python 3.11 or newer for the scripts here.
-- About 5 GB of disk space, and a network connection while building.
+- About 5 GB of disk space, and a network connection while building. Every image
+  needs the gcc base image, which builds the timer.
 
 Built and tested on x86_64.
 
 ## Build
 
     containers/build                 all five, one at a time
-    containers/build python go       only these
+    containers/build python go       only these (the gcc base image is still fetched)
 
 Images are tagged `localhost/coding-sandbox-<lang>:<short container version>`.
 The images set the modes of the files copied into them, so the umask of your
@@ -73,8 +74,56 @@ run `containers/build` and `containers/list_packages` again.
 network, a read-only root, no capabilities, and your own user id. A program can
 write files only to `/tmp` (size set by `--tmpfs-mb`) and `/dev/shm` (16 MB).
 Defaults are 1024 MB of memory and 128 processes to run, and 3072 MB and
-512 processes to compile. The head of the script lists the options and exit
-codes.
+512 processes to compile. Output is not copied into podman's log. The head of the
+script lists the options and exit codes.
+
+## Timing
+
+The first process of every container is a small static timer
+([`image/timer/timer.c`](image/timer/timer.c)). It starts the program, times it
+with the monotonic clock and kills it at the stop time (`--stop-s`, normally twice
+the time limit). Only the program is timed, not the start of the container. The
+clock stops when the program and every process it started are gone; whatever is
+still running when the program ends is killed.
+
+With `--result FILE` the timer writes one line to FILE:
+
+    {"v":1,"state":"exited","code":0,"signal":0,"time_ns":1001452972,"stop_ns":5000000000}
+
+How the program is kept away from it: your shell opens FILE as descriptor 3,
+`podman run --preserve-fds=1` hands that descriptor through to the timer, and the
+timer marks it close-on-exec, so the program never has it. The program runs as the
+same user with the same (no) rights, but the timer marks itself non-dumpable, so
+the program cannot trace it, read its memory or open its descriptors through
+`/proc`. As the first process, the timer is not reached by `SIGKILL` or `SIGSTOP`
+from inside the container.
+
+A program can still make its own run fail: by sending the timer `SIGTERM` (the
+record says `interrupted`), or by lowering the timer's resource limits until it is
+killed or cannot write (no record). Nothing but a whole record saying `exited`
+with status 0, within the limit, passes. A program can also slow the timer down,
+which can only make the measured time longer; for a timer that cannot act at all,
+podman kills the container at the backstop (`--backstop-s`, stop time + 30 s).
+
+This needs a local podman: a remote podman cannot hand a descriptor through.
+
+`run_sandboxed.sh` does not cap what a program prints. `harness/timing.py`, which
+runs it for every timed run, keeps at most 16 MB of stdout and 8 MB of stderr, or
+for a test with a known answer the size of the answer plus 1 MB. A run that writes
+more is ended and has failed. Timed runs ignore your `SANDBOX_*` variables and use
+the image of the container version that is recorded.
+
+## Time limits
+
+`harness/timing.py` holds the rules: a published limit is 10 times the slowest
+time of a good program, at least 2 s. Machines differ, so a small timing program,
+which solves no task, is run on both: the limit used is the published limit times
+(your result / the published result), and at least 2 s.
+
+    harness/tools/time_machine [--published SECONDS]
+    harness/tools/measure_limits LANG SOURCE TESTS [--only GLOB] [--slow SOURCE]
+
+Measure on an idle machine. Both tools need the cpp image.
 
 ## Limits
 
@@ -108,8 +157,12 @@ measurements.
 ## Tests
 
     python3 -m unittest discover -s harness/tests -p 'test_containers.py'
+    python3 -m unittest discover -s harness/tests -p 'test_timing.py'
 
-Tests that need images are skipped when the images are missing. The programs in
+The timing tests take about seven minutes, because one runs a program for over
+five. Tests that need images are skipped when the images are missing. Some timing
+tests build the timer with your gcc and run it in a new process namespace
+(`unshare`), and are skipped where that is not possible. The programs in
 `smoke/` import or compile every listed library with no network. The limit tests
 run a program that allocates 1.5 GB, and one that starts processes until it is
 refused (it does nothing if its container has no process limit).

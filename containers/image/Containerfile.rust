@@ -1,3 +1,10 @@
+# The timer, which is the first process of every container. Built static with the
+# fixed gcc image, so that it needs nothing from the language image.
+FROM docker.io/library/gcc@sha256:60a0af4b79226d7cb062cc18dcb56f91b4385aace8f6d514f114c3f1af363ef1 AS timer
+COPY timer/timer.c /src/
+RUN gcc -std=c17 -O2 -static -s -Wall -Wextra -Werror -o /sandbox-timer /src/timer.c \
+ && chmod 755 /sandbox-timer
+
 # rustc and cargo 1.100.0 on Debian 13. The base image is fixed by digest.
 FROM docker.io/library/rust@sha256:cc9edbcadf2c27013a642b1d1bb7504e26b1142d6b5ebe58f64cf2eb2bc128ae
 COPY rust/Cargo.toml rust/Cargo.lock /opt/rustproj/
@@ -12,4 +19,5 @@ RUN chmod -R u=rw,go=r,a+X /opt/rustproj \
  && rm -rf /tmp/target src \
  && chmod -R a+rX /opt/cargo-home /opt/rustvendor
 ENV CARGO_HOME=/opt/cargo-home CARGO_NET_OFFLINE=true HOME=/tmp
+COPY --from=timer /sandbox-timer /usr/local/bin/sandbox-timer
 WORKDIR /work
