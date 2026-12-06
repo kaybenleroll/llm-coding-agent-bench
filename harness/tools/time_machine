@@ -1,0 +1,45 @@
+#!/usr/bin/env -S python3 -I
+"""Time this machine with the timing program, which solves no task.
+
+    harness/tools/time_machine [--published SECONDS] [--repeats 5]
+
+Prints the result as JSON. With --published, the timing result published with
+the limits, it also prints the machine factor: a limit used here is the
+published limit times the factor, and at least 2 seconds.
+Needs the cpp image (containers/build cpp). Run it on an idle machine.
+Exit status: 0 done, 2 it could not be measured.
+"""
+
+import argparse
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import timing  # noqa: E402
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__.split("\n", 1)[0])
+    parser.add_argument("--published", type=float, help="published timing result in seconds")
+    parser.add_argument("--repeats", type=int, default=5)
+    parser.add_argument("--work-dir", help="where to put temporary files")
+    args = parser.parse_args(argv)
+    if args.repeats < 1 or (args.published is not None and not args.published > 0):
+        parser.error("--repeats and --published must be above 0")
+    try:
+        result = timing.time_this_machine(repeats=args.repeats, work_dir=args.work_dir)
+        if args.published is not None:
+            result["published_s"] = args.published
+            result["factor"] = round(timing.machine_factor(result["result_s"], args.published), 6)
+    except (timing.MeasureError, OSError, ValueError, subprocess.CalledProcessError) as exc:
+        print(f"time_machine: {exc}", file=sys.stderr)
+        return 2
+    print(json.dumps(result, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

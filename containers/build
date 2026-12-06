@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+# Build the language images with podman, one at a time.
+# Usage: containers/build [LANG...]     LANG: python go rust typescript cpp (default: all)
+# Images are tagged localhost/coding-sandbox-<lang>:<short container version>.
+# Only the build needs the network.
+set -eu
+HERE=$(cd "$(dirname "$0")" && pwd)
+ALL="python go rust typescript cpp"
+[ $# -gt 0 ] || set -- $ALL
+for lang in "$@"; do
+  case " $ALL " in *" $lang "*) ;; *) echo "build: unknown language $lang (one of: $ALL)" >&2; exit 2;; esac
+done
+command -v podman >/dev/null || { echo "build: podman is not installed" >&2; exit 2; }
+version=$("$HERE/fingerprint")
+tag=$("$HERE/fingerprint" --short)
+echo "container version: $version"
+# Without a systemd user session "podman run" falls back to the cgroupfs manager,
+# but "podman build" can fail instead. Pass on the manager podman reports.
+manager=$(podman info --format '{{.Host.CgroupManager}}' 2>/dev/null) || manager=
+global=()
+[ "$manager" = cgroupfs ] && global=(--cgroup-manager=cgroupfs)
+for lang in "$@"; do
+  echo "== building $lang"
+  podman ${global[@]+"${global[@]}"} build --jobs 1 --label "coding-sandbox.version=$version" \
+    -t "localhost/coding-sandbox-$lang:$tag" -f "$HERE/image/Containerfile.$lang" "$HERE/image"
+done
+echo "== checking that this machine applies the memory and process limits"
+"$HERE/check_limits" "$1"

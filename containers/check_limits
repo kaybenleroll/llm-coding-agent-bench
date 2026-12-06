@@ -1,0 +1,46 @@
+#!/usr/bin/env bash
+# Check that podman on this machine really applies the memory and process limits,
+# and that a program in the sandbox cannot raise them (containers/probe/raise_limits.sh).
+# Rootless podman can ignore limits without an error. Usage: containers/check_limits [LANG]
+# LANG is any language whose image is built (default python).
+# Exit status: 0 applied and cannot be raised, 1 not applied or can be raised,
+# 2 the check could not be run.
+set -u -o pipefail
+unset "${!SANDBOX_@}"   # check the image and settings of this version, not the user's variables
+HERE=$(cd "$(dirname "$0")" && pwd)
+LANGN=${1:-python}
+WANTED="67108864 0 32 "
+seen=$("$HERE/run_sandboxed.sh" --mem-mb 64 --pids 32 "$LANGN" exec -- \
+  sh -c 'cat /sys/fs/cgroup/memory.max /sys/fs/cgroup/memory.swap.max /sys/fs/cgroup/pids.max' | tr '\n' ' ') \
+  || { echo "check_limits: the test container did not run" >&2; exit 2; }
+if [ "$seen" != "$WANTED" ]; then
+  cat >&2 <<MSG
+check_limits: LIMITS ARE NOT APPLIED. Do not run model-written code on this machine.
+  wanted memory.max, memory.swap.max, pids.max = $WANTED
+  got    $seen
+Rootless podman needs cgroup v2 and a working systemd user session. Check that
+  podman info --format '{{.Host.CgroupManager}}'
+prints "systemd", and that "systemctl --user is-system-running" can connect.
+MSG
+  exit 1
+fi
+tried=$("$HERE/run_sandboxed.sh" --mem-mb 64 --pids 32 --src "$HERE/probe" "$LANGN" exec -- \
+  sh /work/src/raise_limits.sh) \
+  || { echo "check_limits: the attempt to raise the limits could not be run" >&2; exit 2; }
+raised() {
+  cat >&2 <<MSG
+check_limits: A PROGRAM CAN RAISE ITS OWN LIMITS. Do not run model-written code on this machine.
+$tried
+/sys/fs/cgroup must be mounted with the nsdelegate option on the host.
+MSG
+  exit 1
+}
+grep -q ' WRITTEN$' <<<"$tried" && raised
+if [ "$(grep -c '^own-view [a-z.]* refused$' <<<"$tried")" -ne 3 ] || ! grep -q '^new-namespaces ' <<<"$tried" \
+   || ! grep -q '^after ' <<<"$tried"; then
+  printf 'check_limits: the attempt to raise the limits was not complete:\n%s\n' "$tried" >&2
+  exit 2
+fi
+grep -qx "after $WANTED" <<<"$tried" || raised
+echo "limits are applied (memory, swap, processes) and a program cannot raise them"
+exit 0

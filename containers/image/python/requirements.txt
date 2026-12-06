@@ -1,0 +1,7 @@
+# The packages asked for by name. constraints.txt pins these and everything
+# they pull in, and is what gets installed.
+numpy
+scipy
+networkx
+pandas
+sortedcontainers
