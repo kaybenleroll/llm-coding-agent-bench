@@ -399,7 +399,7 @@ class EndToEnd(RunBase):
     def args(self, s, *extra, **kw):
         base = super().args(s, *extra, **kw)
         base.remove("--no-grade")
-        return base + ["--time-limit-s", "10"]
+        return base + ["--limits-json", os.path.join(TINY, "limits.json")]
 
     def test_graded_through_sandbox(self):
         with MockServer() as s:
@@ -411,8 +411,25 @@ class EndToEnd(RunBase):
             self.assertEqual(g["status"], "graded")
             self.assertTrue(g["all_pass"], g)
             self.assertEqual(len(g["test_files"]), n)
-            self.assertEqual(g["summary"]["grader_version"], "2")
+            self.assertEqual(g["summary"]["grader_version"], "3")
             self.assertEqual(g["attempt_record_sha256"], rec["record_sha256"])
+
+    def test_each_file_is_judged_by_its_own_levels_limit_and_the_factor_is_saved(self):
+        with MockServer() as s:
+            s.default = {"content": fence(GOOD)}
+            self.assertEqual(R.main(self.args(s, "--no-warmup", "--machine-factor", "1.5", rungs="1")), 0)
+        g = A.load_verified(A.grade_path(A.record_path(self.dir, "mock/model:1", "tiny", "python", 1, 1)))
+        self.assertEqual({t["test"]: (t["published_s"], t["limit_s"]) for t in g["tests"]},
+                         {"r0_a": (2.0, 3.0), "r0_b": (2.0, 3.0), "r1_a": (6.0, 9.0)})
+        self.assertEqual(g["machine_factor"], 1.5)
+
+    def test_a_missing_limit_is_a_grade_error_not_a_model_failure(self):
+        with MockServer() as s:
+            s.default = {"content": fence(GOOD, "go")}
+            self.assertEqual(R.main(self.args(s, "--no-warmup", lang="rust")), 0)
+        g = A.load_verified(A.grade_path(A.record_path(self.dir, "mock/model:1", "tiny", "rust", 0, 1)))
+        self.assertEqual(g["status"], "grade-error")
+        self.assertIn("no limit for tiny, level 0, rust", g["reason"])
 
     def test_wrong_answer_graded_and_grade_only_resume(self):
         with MockServer() as s:

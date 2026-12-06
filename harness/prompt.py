@@ -40,7 +40,7 @@ def load_tasks(path=TASKS_PATH):
     tasks = {k: v for k, v in d.items() if not k.startswith("_")}
     base = os.path.dirname(os.path.abspath(path))
     for t in tasks.values():
-        for key in ("spec", "tests_dir", "limits_json"):
+        for key in ("spec", "tests_dir"):
             if t.get(key) and not os.path.isabs(t[key]):
                 # paths in the shipped file are repo-relative; in a custom file they are relative to that file
                 t[key] = os.path.join(REPO if path == TASKS_PATH else base, t[key])

@@ -1,80 +1,61 @@
 #!/usr/bin/env python3
-"""Language-neutral grader for the coding-benchmark tasks (stdin/stdout, byte-exact output).
+"""Marking script: runs a program in the sandbox on a folder of tests and compares the output byte for byte.
 
-    python3 grade.py --cmd "<command>" --tests <dir> [--time-limit-s N] [--only GLOB]
-                     [--limits-json FILE] [--compile-cmd CMD] [--compile-timeout-s N] [--memory-mb N]
+    python3 -I harness/grade.py LANGUAGE --src DIR --build DIR --tests DIR --limits-json FILE --task NAME
+                                [--machine-factor F] [--only GLOB] [--compile-timeout-s N]
 
-For every `<name>.in` in --tests (with `<name>.out` beside it) the command is run with
-the input file on stdin; its stdout is compared byte for byte with the expected file.
-One JSON line is printed per test, then one summary JSON line:
+For every `<name>.in` in --tests (with `<name>.out` beside it) the program is run with the input file on stdin and
+its output is compared with the expected file. One JSON line is printed per test, then one summary line:
 
-    {"test": "r1_small_00", "status": "pass", "seconds": 0.021, "limit_s": 10.0, "t_ref_s": null,
-     "ratio": 0.002, "input_sha256": "...", "expected_sha256": "...", "grader_version": "2"}
-    {"summary": true, "total": 3, "pass": 3, "wrong-answer": 0, ..., "grader_version": "2"}
+    {"test": "r1_small_00", "status": "pass", "seconds": 0.021, "limit_s": 10.0, "published_s": 4.0,
+     "ratio": 0.002, "input_sha256": "...", "expected_sha256": "...", "grader_version": "3"}
+    {"summary": true, "total": 3, "pass": 3, "wrong-answer": 0, ..., "grader_version": "3"}
 
-Statuses: pass, wrong-answer, over-limit, timeout, crash, oom, compile-error.
-  timeout     wall clock reached 2x the file's limit (the hard kill horizon); the process group is killed.
-  over-limit  exited 0 with exactly the right bytes, but after more than 1x and at most 2x the limit.
-              Non-passing; the scoring layer decides what to do with it.
-  crash       non-zero exit status or killed by a signal (this includes a memory-limit kill, see --memory-mb).
-  oom         exit status 137 (OOM_EXIT_CODE): what containers/run_sandboxed.sh returns when the container
-              memory limit killed the program (it maps a non-OOM 137 to 124). Run bare on the host, any
-              program exiting 137 (a SIGKILL seen through a shell) is also reported as oom.
-  wrong-answer exited 0 within 2x the limit with the wrong bytes (including too much output). A record
-              also carries "format_only": true when the output is right except for formatting, see below.
+The time of a test is the one the timer in the container records (harness/timing.py): the program only, not the start
+of the container. The limit of a test is that of its own level (harness/limits.py). The program is stopped at twice
+the limit (timing.stop_time); a podman backstop stands outside that.
+
+Statuses: pass, wrong-answer, over-limit, timeout, crash, oom, no-result, compile-error.
+  timeout     still running at the stop time; it was ended.
+  over-limit  exited 0 with exactly the right bytes, but after more than the limit and before the stop time.
+              Not a pass.
+  crash       it did not end by itself with status 0.
+  oom         exit status 137, which containers/run_sandboxed.sh returns when the container memory limit killed it.
+  wrong-answer exited 0 with the wrong bytes (including too much output). A record also carries "format_only": true
+              when the output is right except for formatting, see below.
+  no-result   the timer left no whole record: the run could not be timed. Not a pass.
 A crash or timeout is reported even if some output was produced.
 
-format-only (a flag on a wrong-answer record, never a pass): after converting every CRLF to LF,
-removing spaces, tabs and CRs at the end of each line, and removing all trailing empty lines, the
-output equals the expected file normalised the same way. Leading whitespace, blank lines in the
-middle, and different tokens remain real differences.
+format-only (a flag on a wrong-answer record, never a pass): after converting every CRLF to LF, removing spaces,
+tabs and CRs at the end of each line, and removing all trailing empty lines, the output equals the expected file
+normalised the same way. Leading whitespace, blank lines in the middle, and different tokens remain real differences.
 
-Model output is never echoed except a short diff snippet (first differing line, each
-side cut to 40 characters) in the "detail" field of a wrong-answer record. The program's
-stderr is discarded. Exit status: 0 if every test passed, 1 otherwise, 2 on usage error.
+Model output is never echoed except a short diff snippet (first differing line, each side cut to 40 characters) in
+the "detail" field of a wrong-answer record. The program's stderr is dropped. Exit status: 0 if every test passed,
+1 otherwise, 2 on usage error.
 
-Compile phase: --compile-cmd runs once before the tests (same splitting rules, own timeout
---compile-timeout-s, default 60, process group killed on expiry). A "compile" record is printed
-({"phase": "compile", "status": "ok"|"compile-error"|"compile-timeout", "seconds", "returncode"}).
-If it is not ok, every test gets status "compile-error" with seconds 0 and no test is run.
-Compile time is never part of a test's seconds.
-
---limits-json FILE: JSON object mapping test name to either a number (limit in seconds) or
-{"limit_s": N, "t_ref_s": M} (t_ref_s is the reference time the limit was derived from; it is only
-recorded). Names not in the file use --time-limit-s. "ratio" is seconds / limit_s.
-
---memory-mb N: sets RLIMIT_AS (address space) in the child via resource.setrlimit. Opt-in and
-crude: runtimes that reserve large virtual ranges (JVM, Go, Node) need a generous value, and an
-allocation failure shows up as a crash, not a distinct status. A container limit is the real answer.
-
-SECURITY: this script runs whatever --cmd it is given directly on the host with the
-caller's privileges. It provides NO sandboxing. Real model-written code must be run
-inside a container (network off, read-only root, resource limits, non-root user); harness/run.py
-passes the invocation of containers/run_sandboxed.sh as --cmd and --compile-cmd.
-
-The command is split with shlex and run without a shell; use `sh -c '...'` explicitly
-if a shell is needed. Timing is wall clock for the whole process, start-up included.
+Compile phase: one run in the sandbox before the tests, with its own stop time (--compile-timeout-s, default 60). A
+"compile" record is printed ({"phase": "compile", "status": "ok"|"compile-error"|"compile-timeout", "seconds",
+"returncode"}). If it is not ok, every test gets status "compile-error" with seconds 0 and no test is run. Compile
+time is never part of a test's seconds.
 """
 import argparse
 import fnmatch
-import json
 import hashlib
+import json
 import os
-import resource
-import shlex
-import signal
-import subprocess
 import sys
-import threading
 import time
 
-GRADER_VERSION = "2"
-OOM_EXIT_CODE = 137
-DEFAULT_TIME_LIMIT_S = 10.0
-KILL_FACTOR = 2.0  # hard kill at this multiple of the limit
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import limits as L   # noqa: E402
+import timing        # noqa: E402
+
+GRADER_VERSION = "3"
 DEFAULT_COMPILE_TIMEOUT_S = 60.0
 SNIPPET_CHARS = 40
-EXTRA_OUTPUT_ALLOWANCE = 1 << 20  # bytes beyond the expected size before output is cut off
+STATUSES = ("pass", "wrong-answer", "over-limit", "timeout", "crash", "oom", "no-result", "compile-error")
+OOM_EXIT_CODE = 137
 
 
 def _snippet(s):
@@ -119,201 +100,124 @@ def sha256_file(path):
     return h.hexdigest()
 
 
-def run_compile(cmd, timeout_s):
-    """Run the compile command once. Returns (status, seconds, returncode)."""
-    argv = shlex.split(cmd)
-    if not argv:
-        raise ValueError("empty --compile-cmd")
-    start = time.monotonic()
-    try:
-        proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                stderr=subprocess.DEVNULL, start_new_session=True)
-    except OSError:
-        return "compile-error", 0.0, None
-    try:
-        rc = proc.wait(timeout=timeout_s)
-        status = "ok" if rc == 0 else "compile-error"
-    except subprocess.TimeoutExpired:
-        status, rc = "compile-timeout", None
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except (ProcessLookupError, PermissionError):
-            pass
-        proc.wait()
-    return status, time.monotonic() - start, rc
+def run_compile(language, src, build, timeout_s, options=(), version=None):
+    """Compile once in the sandbox. Returns (status, seconds, returncode)."""
+    started = time.monotonic()
+    done = timing.run(language, "compile", src=src, build=build, stop_s=timeout_s, options=options, version=version)
+    found = timing.verdict(done, timeout_s)
+    seconds = done.time_s if done.time_s is not None else time.monotonic() - started
+    if found == "ok":
+        return "ok", seconds, done.returncode
+    return ("compile-timeout" if found == "stopped" else "compile-error"), seconds, done.returncode
 
 
-def run_one(argv, in_path, kill_after_s, max_out, memory_mb=None):
-    """Run the command once, killing it after kill_after_s. Returns (status, seconds, returncode, stdout_bytes, truncated)."""
-    buf = bytearray()
-    state = {"truncated": False}
+def run_one(language, src, build, in_path, expected, limit_s, options=(), version=None):
+    """Run the program once on one input. Returns (status, seconds, returncode, output, detail)."""
     with open(in_path, "rb") as stdin:
-        start = time.monotonic()
-        preexec = None
-        if memory_mb:
-            limit_bytes = int(memory_mb * 1024 * 1024)
-
-            def preexec():
-                resource.setrlimit(resource.RLIMIT_AS, (limit_bytes, limit_bytes))
-        try:
-            proc = subprocess.Popen(argv, stdin=stdin, stdout=subprocess.PIPE,
-                                    stderr=subprocess.DEVNULL, start_new_session=True,
-                                    preexec_fn=preexec)
-        except OSError as exc:
-            return "crash", 0.0, None, b"", False, "cannot start command: %s" % exc.strerror
-
-        def kill():
-            try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except (ProcessLookupError, PermissionError):
-                pass
-
-        def reader():
-            while True:
-                chunk = proc.stdout.read(65536)
-                if not chunk:
-                    return
-                if len(buf) + len(chunk) > max_out:
-                    state["truncated"] = True
-                    kill()
-                    return
-                buf.extend(chunk)
-
-        t = threading.Thread(target=reader, daemon=True)
-        t.start()
-        timed_out = False
-        try:
-            proc.wait(timeout=kill_after_s)
-        except subprocess.TimeoutExpired:
-            timed_out = True
-            kill()
-            proc.wait()
-        seconds = time.monotonic() - start
-        t.join(timeout=5)
-        kill()  # any stragglers in the group
-        proc.stdout.close()
-    if timed_out:
-        return "timeout", seconds, proc.returncode, bytes(buf), state["truncated"], None
-    if state["truncated"]:
-        return "wrong-answer", seconds, proc.returncode, bytes(buf), True, "output too large"
-    if proc.returncode == OOM_EXIT_CODE:
-        return "oom", seconds, proc.returncode, bytes(buf), False, None
-    if proc.returncode != 0:
-        return "crash", seconds, proc.returncode, bytes(buf), False, None
-    return "ok", seconds, proc.returncode, bytes(buf), False, None
+        done = timing.run(language, "run", src=src, build=build, stdin=stdin, stop_s=timing.stop_time(limit_s),
+                          max_stdout=timing.output_cap(expected), options=options, version=version)
+    found = timing.verdict(done, limit_s)
+    seconds = done.time_s if done.time_s is not None else 0.0
+    got = done.stdout or b""
+    if found == "output-limit":
+        return "wrong-answer", seconds, done.returncode, got, "output too large"
+    if found == "no-result":
+        return "no-result", seconds, done.returncode, got, "no timer record"
+    if found == "stopped":
+        return "timeout", seconds, done.returncode, got, None
+    if found == "crash":
+        return ("oom" if done.returncode == OOM_EXIT_CODE else "crash"), seconds, done.returncode, got, None
+    if got != expected:
+        return "wrong-answer", seconds, done.returncode, got, diff_detail(expected, got)
+    return ("over-limit" if found == "over-limit" else "pass"), seconds, done.returncode, got, None
 
 
-def load_limits(path):
-    """Read --limits-json into {name: (limit_s, t_ref_s or None)}."""
-    with open(path) as fh:
-        raw = json.load(fh)
-    out = {}
-    for name, v in raw.items():
-        if isinstance(v, dict):
-            out[name] = (float(v["limit_s"]), v.get("t_ref_s"))
-        else:
-            out[name] = (float(v), None)
-        if out[name][0] <= 0:
-            raise ValueError("non-positive limit for %s" % name)
-    return out
-
-
-def grade_dir(cmd, tests_dir, time_limit_s, only=None, emit=print, limits=None,
-              compile_cmd=None, compile_timeout_s=DEFAULT_COMPILE_TIMEOUT_S, memory_mb=None):
-    argv = shlex.split(cmd)
-    if not argv:
-        raise ValueError("empty --cmd")
-    limits = limits or {}
-    names = sorted(f[:-3] for f in os.listdir(tests_dir) if f.endswith(".in"))
+def grade_dir(language, src, build, tests_dir, limits, emit=print, names=None, only=None, options=(),
+              compile_timeout_s=DEFAULT_COMPILE_TIMEOUT_S, version=None):
+    """Mark the program in src (built into build) on the tests. limits: {test name: (limit used, published or None)}."""
+    all_names = sorted(f[:-3] for f in os.listdir(tests_dir) if f.endswith(".in"))
+    if names is not None:
+        missing = sorted(set(names) - set(all_names))
+        if missing:
+            raise ValueError("missing test files: %s" % ", ".join(missing))
+        all_names = sorted(names)
     if only:
-        names = [n for n in names if fnmatch.fnmatch(n, only)]
-    if not names:
+        all_names = [n for n in all_names if fnmatch.fnmatch(n, only)]
+    if not all_names:
         raise ValueError("no .in files found in %s" % tests_dir)
-    counts = {"pass": 0, "wrong-answer": 0, "over-limit": 0, "timeout": 0, "crash": 0, "oom": 0, "compile-error": 0}
+    unlimited = [n for n in all_names if n not in limits]
+    if unlimited:
+        raise ValueError("no limit for: %s" % ", ".join(unlimited))
+    counts = dict.fromkeys(STATUSES, 0)
     n_format_only = 0
     total_s = 0.0
-    compile_ok = True
-    compile_info = None
-    if compile_cmd:
-        c_status, c_seconds, c_rc = run_compile(compile_cmd, compile_timeout_s)
-        compile_ok = c_status == "ok"
-        compile_info = {"phase": "compile", "status": c_status, "seconds": round(c_seconds, 3),
-                        "returncode": c_rc, "timeout_s": compile_timeout_s}
-        emit(json.dumps(compile_info))
-    for name in names:
+    c_status, c_seconds, c_rc = run_compile(language, src, build, compile_timeout_s, options, version)
+    compile_ok = c_status == "ok"
+    compile_info = {"phase": "compile", "status": c_status, "seconds": round(c_seconds, 3),
+                    "returncode": c_rc, "timeout_s": compile_timeout_s}
+    emit(json.dumps(compile_info))
+    for name in all_names:
         in_path = os.path.join(tests_dir, name + ".in")
         out_path = os.path.join(tests_dir, name + ".out")
         if not os.path.exists(out_path):
             raise ValueError("missing expected file %s" % out_path)
         with open(out_path, "rb") as fh:
             expected = fh.read()
-        limit_s, t_ref = limits.get(name, (time_limit_s, None))
-        rec = {"test": name}
+        limit_s, published = limits[name]
         detail = None
         is_fmt = False
+        rc = None
         if not compile_ok:
-            status, seconds, rc = "compile-error", 0.0, None
+            status, seconds = "compile-error", 0.0
         else:
-            status, seconds, rc, got, truncated, note = run_one(
-                argv, in_path, limit_s * KILL_FACTOR, len(expected) + EXTRA_OUTPUT_ALLOWANCE, memory_mb)
-            detail = note
-            if status == "ok":
-                if got == expected:
-                    status = "over-limit" if seconds > limit_s else "pass"
-                else:
-                    status = "wrong-answer"
-                    detail = diff_detail(expected, got)
-                    is_fmt = format_only(expected, got)
+            status, seconds, rc, got, detail = run_one(language, src, build, in_path, expected, limit_s, options, version)
+            if status == "wrong-answer" and detail != "output too large":
+                is_fmt = format_only(expected, got)
         counts[status] += 1
         n_format_only += is_fmt
         total_s += seconds
-        rec.update({"status": status, "seconds": round(seconds, 3), "limit_s": limit_s,
-                    "t_ref_s": t_ref, "ratio": round(seconds / limit_s, 3),
-                    "format_only": is_fmt,
-                    "input_sha256": sha256_file(in_path), "expected_sha256": sha256_file(out_path),
-                    "grader_version": GRADER_VERSION})
+        rec = {"test": name, "status": status, "seconds": round(seconds, 3), "limit_s": limit_s,
+               "published_s": published, "ratio": round(seconds / limit_s, 3), "format_only": is_fmt,
+               "input_sha256": sha256_file(in_path), "expected_sha256": sha256_file(out_path),
+               "grader_version": GRADER_VERSION}
         if status in ("crash", "oom"):
             rec["returncode"] = rc
         if detail:
             rec["detail"] = detail
         emit(json.dumps(rec))
-    summary = {"summary": True, "total": len(names)}
+    summary = {"summary": True, "total": len(all_names)}
     summary.update(counts)
     summary["format_only"] = n_format_only
-    summary["all_pass"] = counts["pass"] == len(names)
+    summary["all_pass"] = counts["pass"] == len(all_names)
     summary["total_seconds"] = round(total_s, 3)
-    summary["time_limit_s"] = time_limit_s
-    summary["kill_factor"] = KILL_FACTOR
-    summary["compile_status"] = compile_info["status"] if compile_info else None
-    summary["memory_mb"] = memory_mb
+    summary["compile_status"] = compile_info["status"]
     summary["grader_version"] = GRADER_VERSION
     emit(json.dumps(summary))
     return summary
 
 
 def main(argv=None):
-    ap = argparse.ArgumentParser(description="Grade a command against a directory of .in/.out tests.")
-    ap.add_argument("--cmd", required=True, help="command run once per test, input on stdin")
-    ap.add_argument("--tests", required=True, help="directory containing <name>.in and <name>.out")
-    ap.add_argument("--time-limit-s", type=float, default=DEFAULT_TIME_LIMIT_S,
-                    help="per-test wall-clock limit in seconds (default %g)" % DEFAULT_TIME_LIMIT_S)
+    ap = argparse.ArgumentParser(description="Mark a program in the sandbox against a folder of .in/.out tests.")
+    ap.add_argument("language", choices=sorted(timing.SUFFIX))
+    ap.add_argument("--src", required=True, help="folder with the source (solution.<ext>)")
+    ap.add_argument("--build", required=True, help="folder for the build output")
+    ap.add_argument("--tests", required=True, help="folder with <name>.in and <name>.out")
+    ap.add_argument("--limits-json", required=True, help="the published limits (harness/limits.py)")
+    ap.add_argument("--task", required=True, help="task name in the limits file")
+    ap.add_argument("--machine-factor", type=float, default=1.0, help="limit used = published x factor, at least 2 s")
     ap.add_argument("--only", default=None, help="glob on test names, e.g. 'r1_large_*'")
-    ap.add_argument("--limits-json", default=None,
-                    help="JSON file: per-test limit (number or {limit_s, t_ref_s}); overrides --time-limit-s")
-    ap.add_argument("--compile-cmd", default=None, help="command run once before the tests (compiled languages)")
-    ap.add_argument("--compile-timeout-s", type=float, default=DEFAULT_COMPILE_TIMEOUT_S,
-                    help="compile timeout in seconds (default %g)" % DEFAULT_COMPILE_TIMEOUT_S)
-    ap.add_argument("--memory-mb", type=float, default=None,
-                    help="RLIMIT_AS for the test command, in MiB (default: none)")
+    ap.add_argument("--compile-timeout-s", type=float, default=DEFAULT_COMPILE_TIMEOUT_S)
     args = ap.parse_args(argv)
-    if args.time_limit_s <= 0:
-        print("--time-limit-s must be positive", file=sys.stderr)
+    if args.compile_timeout_s <= 0:
+        print("--compile-timeout-s must be positive", file=sys.stderr)
         return 2
     try:
-        limits = load_limits(args.limits_json) if args.limits_json else None
-        summary = grade_dir(args.cmd, args.tests, args.time_limit_s, args.only, limits=limits,
-                            compile_cmd=args.compile_cmd, compile_timeout_s=args.compile_timeout_s,
-                            memory_mb=args.memory_mb)
+        data = L.load(args.limits_json)
+        names = sorted(f[:-3] for f in os.listdir(args.tests) if f.endswith(".in"))
+        names = [n for n in names if not args.only or fnmatch.fnmatch(n, args.only)]
+        used = L.for_tests(data, args.task, args.language, names, args.machine_factor)
+        summary = grade_dir(args.language, args.src, args.build, args.tests, used, only=args.only,
+                            compile_timeout_s=args.compile_timeout_s)
     except (ValueError, OSError, KeyError) as exc:
         print("error: %s" % exc, file=sys.stderr)
         return 2

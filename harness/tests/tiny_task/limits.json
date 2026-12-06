@@ -1,0 +1,7 @@
+{
+  "timing_program_s": 0.5,
+  "limits": {
+    "tiny": {"0": {"python": 2.0, "go": 3.0}, "1": {"python": 6.0, "go": 9.0}},
+    "tiny_own": {"0": {"python": 2.5}, "1": {"python": 7.0}}
+  }
+}

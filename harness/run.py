@@ -22,13 +22,15 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import archive as A      # noqa: E402
 import client as C       # noqa: E402
 import extract as X      # noqa: E402
+import grade as G        # noqa: E402
+import limits as LIM     # noqa: E402
 import prompt as P       # noqa: E402
+import timing           # noqa: E402
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = P.REPO
 DEFAULT_ARCHIVE = os.path.join(REPO, "results")
-DEFAULT_SANDBOX = os.path.join(REPO, "containers", "run_sandboxed.sh")
-GRADER = os.path.join(HERE, "grade.py")
+DEFAULT_LIMITS = os.path.join(REPO, "tasks", "limits.json")
 ENDPOINT_ERROR = "endpoint-error"   # the request failed: the endpoint is at fault, not the model
 WARMUP_PROMPT = "Reply with the single word OK."
 
@@ -61,61 +63,47 @@ def select_test_names(tests_dir, rung, policy):
     return names
 
 
-def grade_attempt(cfg, task_cfg, language, rung, code, work_dir):
-    """Write the code, compile and run it through the sandbox wrapper under grade.py. Returns the grade dict."""
+def grade_attempt(cfg, task, task_cfg, language, rung, code, work_dir):
+    """Write the code, compile and run it in the sandbox under grade.py. Returns the grade dict."""
     L = P.load_languages()[language]
-    src, build, tests = (os.path.join(work_dir, d) for d in ("src", "build", "tests"))
-    for d in (src, build, tests):
+    src, build = (os.path.join(work_dir, d) for d in ("src", "build"))
+    for d in (src, build):
         os.makedirs(d, exist_ok=True)
     with open(os.path.join(src, L["entry_file"]), "w", encoding="utf-8", newline="") as fh:
         fh.write(code)
     names = select_test_names(task_cfg["tests_dir"], rung, task_cfg["rung_policy"])
     if not names:
         return {"status": "grade-error", "reason": "no test files for rung %d in %s" % (rung, task_cfg["tests_dir"])}
-    for n in names:
-        for ext in (".in", ".out"):
-            link = os.path.join(tests, n + ext)
-            if os.path.lexists(link):
-                os.remove(link)
-            os.symlink(os.path.abspath(os.path.join(task_cfg["tests_dir"], n + ext)), link)
-    sb = [cfg.sandbox, "--src", src, "--build", build]
+    try:
+        used = LIM.for_tests(LIM.load(cfg.limits_json), task, language, names, cfg.machine_factor)
+    except (OSError, ValueError) as exc:         # LimitsError is a ValueError
+        return {"status": "grade-error", "reason": "limits: %s" % exc}
+    options = []
     if cfg.sandbox_mem_mb:
-        sb += ["--mem-mb", str(cfg.sandbox_mem_mb)]
+        options += ["--mem-mb", str(cfg.sandbox_mem_mb)]
     if cfg.sandbox_cpus:
-        sb += ["--cpus", str(cfg.sandbox_cpus)]
-    cmd = [sys.executable, "-I", GRADER, "--tests", tests, "--time-limit-s", str(cfg.time_limit_s),
-           "--compile-cmd", " ".join(shlex.quote(a) for a in sb + [language, "compile"]),
-           "--cmd", " ".join(shlex.quote(a) for a in sb + [language, "run"]),
-           "--compile-timeout-s", str(cfg.compile_timeout_s)]
-    limits = cfg.limits_json or task_cfg.get("limits_json")
-    if limits:
-        cmd += ["--limits-json", limits]
+        options += ["--cpus", str(cfg.sandbox_cpus)]
+    lines = []
     t0 = time.monotonic()
     started = utc_now()
     try:
-        proc = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                              timeout=cfg.grade_timeout_s)
-    except subprocess.TimeoutExpired:
-        return {"status": "grade-error", "reason": "grade.py exceeded %ss" % cfg.grade_timeout_s}
-    tests_out, summary, compile_rec = [], None, None
-    for line in proc.stdout.decode("utf-8", "replace").splitlines():
-        try:
-            o = json.loads(line)
-        except ValueError:
-            continue
+        summary = G.grade_dir(language, src, build, task_cfg["tests_dir"], used, emit=lines.append, names=names,
+                              options=options, compile_timeout_s=cfg.compile_timeout_s)
+    except (OSError, ValueError, timing.MeasureError) as exc:
+        return {"status": "grade-error", "reason": str(exc)[:500]}
+    tests_out, compile_rec = [], None
+    for line in lines:
+        o = json.loads(line)
         if o.get("summary"):
-            summary = o
-        elif o.get("phase") == "compile":
+            continue
+        if o.get("phase") == "compile":
             compile_rec = o
         else:
             tests_out.append(o)
-    if summary is None:
-        return {"status": "grade-error", "reason": "grade.py exit %d, no summary" % proc.returncode,
-                "stderr_head": proc.stderr.decode("utf-8", "replace")[:500]}
     return {"status": "graded", "all_pass": bool(summary.get("all_pass")), "summary": summary, "compile": compile_rec,
-            "tests": tests_out, "test_files": names, "rung_policy": task_cfg["rung_policy"], "grader_exit": proc.returncode,
-            "limits_json": limits, "time_limit_s": cfg.time_limit_s, "started_utc": started,
-            "grade_wall_s": round(time.monotonic() - t0, 3)}
+            "tests": tests_out, "test_files": names, "rung_policy": task_cfg["rung_policy"],
+            "limits_json": os.path.basename(cfg.limits_json), "machine_factor": cfg.machine_factor,
+            "started_utc": started, "grade_wall_s": round(time.monotonic() - t0, 3)}
 
 
 def not_graded(reason):
@@ -206,13 +194,13 @@ def parse_args(argv):
     ap.add_argument("--no-warmup", action="store_true")
     ap.add_argument("--gate-cmd", default=None, help="run before each attempt (and the warm-up); non-zero exit aborts the run")
     ap.add_argument("--no-grade", action="store_true")
-    ap.add_argument("--sandbox", default=DEFAULT_SANDBOX)
     ap.add_argument("--sandbox-mem-mb", type=int, default=None)
     ap.add_argument("--sandbox-cpus", type=float, default=None)
-    ap.add_argument("--time-limit-s", type=float, default=10.0)
-    ap.add_argument("--limits-json", default=None)
+    ap.add_argument("--limits-json", default=DEFAULT_LIMITS, help="the published limits: task, level, language (harness/limits.py)")
+    ap.add_argument("--machine-factor", type=float, default=1.0,
+                    help="this machine's timing program result / the published one (harness/tools/time_machine --published); "
+                         "limit used = published limit x factor, at least 2 s; saved with every grade")
     ap.add_argument("--compile-timeout-s", type=float, default=120.0)
-    ap.add_argument("--grade-timeout-s", type=float, default=3600.0)
     ap.add_argument("--max-consecutive-errors", type=int, default=3)
     ap.add_argument("--dry-run", action="store_true", help="print the matrix, prompt hashes and archive state; no network, no gate")
     cfg = ap.parse_args(argv)
@@ -258,7 +246,7 @@ def main(argv=None):
                 if not run_gate(cfg.gate_cmd):
                     print("ABORT: gate failed before grading %s" % aid, file=sys.stderr)
                     return 3
-                g = grade_one(cfg, tcfg, rec, rec_path, language, rung)
+                g = grade_one(cfg, task, tcfg, rec, rec_path, language, rung)
                 regraded.append(aid)
                 print("%s grade-only %s" % (aid, g.get("status")))
             else:
@@ -291,7 +279,7 @@ def main(argv=None):
             continue
         consecutive = 0
         if not cfg.no_grade:
-            g = grade_one(cfg, tcfg, rec, rec_path, language, rung)
+            g = grade_one(cfg, task, tcfg, rec, rec_path, language, rung)
             print("%s grade %s%s" % (aid, g.get("status"), "" if g.get("status") != "graded" else (" pass" if g["all_pass"] else " fail")))
     if not cfg.dry_run:
         summ = A.seal({"kind": "run-summary", "harness_version": A.HARNESS_VERSION, "model": cfg.model,
@@ -302,13 +290,13 @@ def main(argv=None):
     return 0
 
 
-def grade_one(cfg, tcfg, rec, rec_path, language, rung):
+def grade_one(cfg, task, tcfg, rec, rec_path, language, rung):
     if rec["extraction"]["status"] != "ok" or rec.get("code") is None:
         return write_grade(rec_path, rec, not_graded("extraction-" + rec["extraction"]["status"]))
     work = os.path.join(cfg.archive, ".work", rec["attempt_id"])
-    g = grade_attempt(cfg, tcfg, language, rung, rec["code"], work)
+    g = grade_attempt(cfg, task, tcfg, language, rung, rec["code"], work)
     # the build dir is disposable; the source stays next to the record
-    subprocess.run(["rm", "-rf", os.path.join(work, "build"), os.path.join(work, "tests")], check=False)
+    subprocess.run(["rm", "-rf", os.path.join(work, "build")], check=False)
     return write_grade(rec_path, rec, g)
 
 
