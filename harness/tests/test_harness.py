@@ -4,8 +4,10 @@ current container version (containers/build python); it is skipped otherwise."""
 import json
 import os
 import shutil
+import socket
 import subprocess
 import sys
+import time
 import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -208,6 +210,23 @@ class ClientTests(unittest.TestCase):
         self.assertIn("truncated", r2["error"])
         self.assertEqual(r2["content"], "partial")
 
+    def test_refused_connection_is_an_endpoint_error_and_does_not_hang(self):
+        with socket.socket() as probe:               # a local port that was free a moment ago, and is closed now
+            probe.bind(("127.0.0.1", 0))
+            port = probe.getsockname()[1]
+        started = time.monotonic()
+        r = C.stream_chat("http://127.0.0.1:%d/v1" % port, C.build_body("m", "p", 10, 1), 30, connect_s=5)
+        self.assertLess(time.monotonic() - started, 10)
+        self.assertIn("ConnectionRefusedError", r["error"])
+        self.assertIsNone(r["http_status"])
+        self.assertFalse(r["capped"])
+
+    def test_connection_that_never_opens_ends_at_the_connect_timeout(self):
+        started = time.monotonic()
+        r = C.stream_chat("http://127.0.0.1:1/v1", C.build_body("m", "p", 10, 1), 30, connect_s=1)
+        self.assertLess(time.monotonic() - started, 10)
+        self.assertIsNotNone(r["error"])
+
     def test_cap_keeps_partial_output(self):
         with MockServer() as s:
             s.script = [{"endless": True}]
@@ -287,8 +306,11 @@ class RunTests(RunBase):
             self.assertEqual(R.main(self.args(s, "--no-warmup")), 0)
             n = len(s.requests)
             r = self.rec()
-            self.assertEqual(r["outcome"], "error")
+            self.assertEqual(r["outcome"], R.ENDPOINT_ERROR)
+            self.assertEqual(r["extraction"]["branch"], R.ENDPOINT_ERROR)
             self.assertIn("HTTP 500", r["error"]["message"])
+            g = A.load_verified(A.grade_path(A.record_path(self.dir, "mock/model:1", "tiny", "python", 0, 1)))
+            self.assertEqual((g["status"], g["reason"]), ("not-graded", R.ENDPOINT_ERROR))
             self.assertEqual(R.main(self.args(s, "--no-warmup")), 0)       # second run: the error record counts, no retry
             self.assertEqual(len(s.requests), n)
 

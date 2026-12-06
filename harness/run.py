@@ -6,8 +6,8 @@
         [--archive DIR] [--gate-cmd CMD] [--max-tokens N] [--temperature T] [--cap-s 1200] [--dry-run]
 
 One model at a time, one attempt at a time, no concurrency. Nothing is retried: an existing record (including an error
-record) is skipped, and a failed request is recorded as an error record. Exit codes: 0 done, 2 usage or corrupt archive,
-3 gate command failed (clean abort, nothing written for that attempt), 4 warm-up failed, 5 too many consecutive errors.
+record) is skipped, and a failed request is recorded as an endpoint error, which is not a failure of the model. Exit codes: 0 done, 2 usage or corrupt archive,
+3 gate command failed (clean abort, nothing written for that attempt), 4 warm-up failed, 5 too many consecutive endpoint errors.
 """
 import argparse
 import datetime
@@ -29,6 +29,7 @@ REPO = P.REPO
 DEFAULT_ARCHIVE = os.path.join(REPO, "results")
 DEFAULT_SANDBOX = os.path.join(REPO, "containers", "run_sandboxed.sh")
 GRADER = os.path.join(HERE, "grade.py")
+ENDPOINT_ERROR = "endpoint-error"   # the request failed: the endpoint is at fault, not the model
 WARMUP_PROMPT = "Reply with the single word OK."
 
 
@@ -136,14 +137,14 @@ def build_record(cfg, spec, model, task, language, rung, repeat, seed):
     res = C.stream_chat(cfg.base_url, body, cfg.cap_s, cfg.api_key)
     finished = utc_now()
     ex = X.extract(res["content"], language) if not res["error"] else {
-        "rule_version": X.EXTRACT_VERSION, "status": "no-code", "branch": "request-error", "code": None}
+        "rule_version": X.EXTRACT_VERSION, "status": "no-code", "branch": ENDPOINT_ERROR, "code": None}
     pt, ct, rt, tsrc = C.token_counts(res)
     settings = {k: v for k, v in body.items() if k != "messages"}
     settings.update({"endpoint": cfg.base_url.rstrip("/") + "/chat/completions", "cap_s": cfg.cap_s,
                      "temperature_sent": body.get("temperature"),
                      "temperature_note": "server preset default" if cfg.temperature is None else "override",
                      "thinking_control_sent": False})
-    outcome = "error" if res["error"] else ("capped" if res["capped"] else "ok")
+    outcome = ENDPOINT_ERROR if res["error"] else ("capped" if res["capped"] else "ok")
     return {
         "kind": "attempt", "record_schema": A.RECORD_SCHEMA, "harness_version": A.HARNESS_VERSION,
         "attempt_id": A.attempt_id(model, task, language, rung, repeat),
@@ -280,12 +281,12 @@ def main(argv=None):
         print("%s %s extraction=%s/%s wall=%ss ttft=%s" % (aid, rec["outcome"], rec["extraction"]["status"],
                                                           rec["extraction"]["branch"], rec["wall_s"], rec["ttft_s"]))
         done.append(aid)
-        if rec["outcome"] == "error":
+        if rec["outcome"] == ENDPOINT_ERROR:
             errors += 1
             consecutive += 1
-            write_grade(rec_path, rec, not_graded("request-error"))
+            write_grade(rec_path, rec, not_graded(ENDPOINT_ERROR))
             if consecutive >= cfg.max_consecutive_errors:
-                print("ABORT: %d consecutive request errors" % consecutive, file=sys.stderr)
+                print("ABORT: %d consecutive endpoint errors" % consecutive, file=sys.stderr)
                 return 5
             continue
         consecutive = 0

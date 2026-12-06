@@ -21,8 +21,15 @@ def build_body(model, prompt, max_tokens, seed, temperature=None, system=None):
     return body
 
 
-def stream_chat(base_url, body, cap_s, api_key=None, now=time.perf_counter):
-    """POST {base_url}/chat/completions with `body`. Returns a dict (see keys below)."""
+CONNECT_S = 30.0
+
+
+def stream_chat(base_url, body, cap_s, api_key=None, now=time.perf_counter, connect_s=CONNECT_S):
+    """POST {base_url}/chat/completions with `body`. Returns a dict (see keys below).
+
+    Plain http only. A connection that is refused, does not open within connect_s seconds or breaks, and any HTTP or
+    stream error, is an endpoint error: `error` is set. It says nothing about the model.
+    """
     out = {"http_status": None, "error": None, "capped": False, "content": "", "reasoning": "", "finish_reason": None,
            "usage": None, "timings": None, "ttft_s": None, "ttft_content_s": None, "wall_s": None, "n_chunks": 0,
            "done_marker": False}
@@ -30,7 +37,7 @@ def stream_chat(base_url, body, cap_s, api_key=None, now=time.perf_counter):
     headers = {"Content-Type": "application/json", "Accept": "text/event-stream"}
     if api_key:
         headers["Authorization"] = "Bearer " + api_key
-    conn = http.client.HTTPConnection(u.hostname, u.port or 80, timeout=cap_s + 30)
+    conn = http.client.HTTPConnection(u.hostname, u.port or 80, timeout=connect_s)
     state = {"capped": False}
     t0 = now()
 
@@ -46,6 +53,8 @@ def stream_chat(base_url, body, cap_s, api_key=None, now=time.perf_counter):
     timer.daemon = True
     timer.start()
     try:
+        conn.connect()
+        conn.sock.settimeout(cap_s + 30)
         conn.request("POST", u.path, json.dumps(body).encode("utf-8"), headers)
         resp = conn.getresponse()
         out["http_status"] = resp.status
