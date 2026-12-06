@@ -1,4 +1,4 @@
 {
-  "tiny": {"spec": "SPEC.md", "tests_dir": "tests", "rungs": [0, 1], "rung_policy": "nested"},
-  "tiny_own": {"spec": "SPEC.md", "tests_dir": "tests", "rungs": [0, 1], "rung_policy": "own"}
+  "tiny": {"spec": "SPEC.md", "tests_dir": "tests", "tests_version": "tiny-1", "rungs": [0, 1], "rung_policy": "nested"},
+  "tiny_own": {"spec": "SPEC.md", "tests_dir": "tests", "tests_version": "tiny-1", "rungs": [0, 1], "rung_policy": "own"}
 }

@@ -206,6 +206,20 @@ class GraderTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 2)
 
 
+class GroupShareTests(unittest.TestCase):
+    def test_share_of_each_group_across_levels(self):
+        recs = [{"test": "r0_edge_00", "status": "pass"}, {"test": "r0_edge_01", "status": "wrong-answer"},
+                {"test": "r0_small_00", "status": "pass"}, {"test": "r1_small_00", "status": "over-limit"},
+                {"test": "r1_small_01", "status": "pass"}, {"test": "r1_large_00", "status": "timeout"}]
+        self.assertEqual(grade.group_shares(recs), {
+            "edge": {"pass": 1, "total": 2, "share": 0.5},
+            "large": {"pass": 0, "total": 1, "share": 0.0},
+            "small": {"pass": 2, "total": 3, "share": 0.666667}})
+
+    def test_no_tests_no_groups(self):
+        self.assertEqual(grade.group_shares([]), {})
+
+
 class LimitsTests(unittest.TestCase):
     def setUp(self):
         self.data = limits.load(LIMITS)

@@ -17,6 +17,7 @@ sys.path.insert(0, HERE)
 import archive as A      # noqa: E402
 import client as C       # noqa: E402
 import extract as X      # noqa: E402
+import limits as L       # noqa: E402
 import prompt as P       # noqa: E402
 import run as R          # noqa: E402
 from mock_server import MockServer   # noqa: E402
@@ -282,6 +283,31 @@ class RunTests(RunBase):
         names = os.listdir(os.path.join(self.dir, "mock_model_1"))
         self.assertTrue(any(n.startswith("warmup-") for n in names))
 
+    def test_run_record_holds_the_versions_and_is_stable(self):
+        limits_file = os.path.join(TINY, "limits.json")
+        container = subprocess.run([os.path.join(P.REPO, "containers", "fingerprint")], capture_output=True, text=True).stdout.strip()
+        with MockServer() as s:
+            s.default = {"content": fence(GOOD)}
+            R.main(self.args(s, "--no-warmup", "--rungs", "0,1", "--limits-json", limits_file, "--machine-factor", "1.25"))
+        first, second = self.rec(0)["versions"], self.rec(1)["versions"]
+        self.assertEqual(first, second)
+        self.assertEqual(first, {"test_version": "tiny-1", "limits_sha256": L.fingerprint(limits_file),
+                                 "container_version": container, "machine_factor": 1.25})
+        self.assertEqual(len(first["container_version"]), 64)
+        self.assertEqual(self.rec(0)["prompt_sha256"], P.sha256_text(self.rec(0)["prompt"]))
+        summaries = [n for n in os.listdir(os.path.join(self.dir, "mock_model_1")) if n.startswith("run-")]
+        self.assertEqual(len(summaries), 1)
+        summary = A.load_verified(os.path.join(self.dir, "mock_model_1", summaries[0]))
+        self.assertEqual(summary["versions"]["limits_sha256"], first["limits_sha256"])
+        self.assertEqual(summary["versions"]["test_versions"], {"tiny": "tiny-1"})
+
+    def test_no_limits_file_leaves_its_fingerprint_empty(self):
+        with MockServer() as s:
+            s.default = {"content": fence(GOOD)}
+            R.main(self.args(s, "--no-warmup", "--limits-json", os.path.join(self.dir, "none.json")))
+        self.assertIsNone(self.rec()["versions"]["limits_sha256"])
+        self.assertEqual(self.rec()["versions"]["machine_factor"], 1.0)
+
     def test_temperature_recorded(self):
         with MockServer() as s:
             s.default = {"content": fence(GOOD)}
@@ -422,6 +448,8 @@ class EndToEnd(RunBase):
         self.assertEqual({t["test"]: (t["published_s"], t["limit_s"]) for t in g["tests"]},
                          {"r0_a": (2.0, 3.0), "r0_b": (2.0, 3.0), "r1_a": (6.0, 9.0)})
         self.assertEqual(g["machine_factor"], 1.5)
+        self.assertEqual(g["group_shares"], {"a": {"pass": 2, "total": 2, "share": 1.0},
+                                             "b": {"pass": 1, "total": 1, "share": 1.0}})
 
     def test_a_missing_limit_is_a_grade_error_not_a_model_failure(self):
         with MockServer() as s:
@@ -443,6 +471,8 @@ class EndToEnd(RunBase):
         g = A.load_verified(gp)
         self.assertEqual((g["status"], g["all_pass"]), ("graded", False))
         self.assertEqual(g["summary"]["wrong-answer"], 2)
+        self.assertEqual(g["group_shares"], {"a": {"pass": 0, "total": 1, "share": 0.0},
+                                             "b": {"pass": 0, "total": 1, "share": 0.0}})
 
 
 if __name__ == "__main__":

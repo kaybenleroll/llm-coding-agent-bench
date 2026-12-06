@@ -101,7 +101,7 @@ def grade_attempt(cfg, task, task_cfg, language, rung, code, work_dir):
         else:
             tests_out.append(o)
     return {"status": "graded", "all_pass": bool(summary.get("all_pass")), "summary": summary, "compile": compile_rec,
-            "tests": tests_out, "test_files": names, "rung_policy": task_cfg["rung_policy"],
+            "group_shares": G.group_shares(tests_out), "tests": tests_out, "test_files": names, "rung_policy": task_cfg["rung_policy"],
             "limits_json": os.path.basename(cfg.limits_json), "machine_factor": cfg.machine_factor,
             "started_utc": started, "grade_wall_s": round(time.monotonic() - t0, 3)}
 
@@ -117,8 +117,25 @@ def write_grade(rec_path, record, grade):
     return grade
 
 
-def build_record(cfg, spec, model, task, language, rung, repeat, seed):
-    """Make the request for one attempt and assemble the (unsealed) record."""
+def run_versions(cfg):
+    """What every record of this run says about the versions used: the limits fingerprint (None if there is no
+    limits file, which only matters when grading), the container version and the machine factor."""
+    try:
+        limits_sha256 = LIM.fingerprint(cfg.limits_json)
+    except (OSError, ValueError):
+        limits_sha256 = None
+    return {"limits_sha256": limits_sha256, "container_version": timing.container_version(),
+            "machine_factor": cfg.machine_factor}
+
+
+def build_record(cfg, tcfg, model, task, language, rung, repeat, seed, versions):
+    """Make the request for one attempt and assemble the (unsealed) record.
+
+    "versions" is the record of the run: the version of the tests, the limits fingerprint, the container version and
+    the machine factor. The prompt fingerprint is prompt_sha256 (with the hashes of the template, the languages file
+    and the task text).
+    """
+    spec = tcfg["spec"]
     pr = P.build_prompt(spec, rung, language)
     body = C.build_body(model, pr["prompt"], cfg.max_tokens, seed, cfg.temperature)
     started = utc_now()
@@ -141,6 +158,7 @@ def build_record(cfg, spec, model, task, language, rung, repeat, seed):
         "template_sha256": pr["template_sha256"], "languages_sha256": pr["languages_sha256"],
         "spec_sha256": pr["spec_sha256"],
         "settings": settings,
+        "versions": dict(versions, test_version=tcfg.get("tests_version")),
         "outcome": outcome, "capped": res["capped"], "finish_reason": res["finish_reason"],
         "error": ({"message": res["error"], "http_status": res["http_status"]} if res["error"] else None),
         "raw_answer": res["content"], "reasoning_text": res["reasoning"],
@@ -223,6 +241,7 @@ def main(argv=None):
             print("unknown language %s" % l, file=sys.stderr)
             return 2
     cfg.archive = os.path.abspath(cfg.archive)
+    versions = run_versions(cfg) if not cfg.dry_run else None
     done, skipped, regraded, errors, consecutive = [], [], [], 0, 0
     first = True
     for task, language, rung, repeat in matrix(cfg, tasks):
@@ -263,7 +282,7 @@ def main(argv=None):
                 return 4
         first = False
         seed = cfg.seed_base + repeat
-        rec = build_record(cfg, tcfg["spec"], cfg.model, task, language, rung, repeat, seed)
+        rec = build_record(cfg, tcfg, cfg.model, task, language, rung, repeat, seed, versions)
         A.write_record(rec_path, rec)
         rec = A.load_verified(rec_path)
         print("%s %s extraction=%s/%s wall=%ss ttft=%s" % (aid, rec["outcome"], rec["extraction"]["status"],
@@ -284,7 +303,8 @@ def main(argv=None):
     if not cfg.dry_run:
         summ = A.seal({"kind": "run-summary", "harness_version": A.HARNESS_VERSION, "model": cfg.model,
                        "finished_utc": utc_now(), "attempted": done, "skipped": skipped, "grade_only": regraded,
-                       "errors": errors})
+                       "errors": errors,
+                       "versions": dict(versions, test_versions={t: tasks[t].get("tests_version") for t in cfg.tasks})})
         A.write_json_atomic(os.path.join(cfg.archive, A.slug(cfg.model), "run-%s.json" % time.strftime("%Y%m%dT%H%M%S")), summ)
         print("done: %d attempted, %d skipped, %d grade-only, %d errors" % (len(done), len(skipped), len(regraded), errors))
     return 0

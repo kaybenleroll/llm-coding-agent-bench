@@ -100,6 +100,22 @@ def sha256_file(path):
     return h.hexdigest()
 
 
+def group_shares(records):
+    """Per test group (r<level>_<group>_<index>), how many tests passed: {group: {"pass", "total", "share"}}.
+
+    A group counts across levels: the large files of level 0 and of level 1 are one group. A compile error counts
+    as a failure of every test of every group.
+    """
+    counts = {}
+    for rec in records:
+        parts = rec["test"].split("_")
+        group = parts[1] if len(parts) > 1 else "none"
+        entry = counts.setdefault(group, {"pass": 0, "total": 0})
+        entry["total"] += 1
+        entry["pass"] += rec["status"] == "pass"
+    return {g: dict(e, share=round(e["pass"] / e["total"], 6)) for g, e in sorted(counts.items())}
+
+
 def run_compile(language, src, build, timeout_s, options=(), version=None):
     """Compile once in the sandbox. Returns (status, seconds, returncode)."""
     started = time.monotonic()
