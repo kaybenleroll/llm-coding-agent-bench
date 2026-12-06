@@ -46,14 +46,14 @@ class PromptTests(unittest.TestCase):
     def test_all_real_specs_all_languages(self):
         tasks = P.load_tasks()
         for name, t in tasks.items():
-            if not os.path.exists(t["spec"]):
-                continue            # the task descriptions are added after the harness
+            self.assertTrue(os.path.exists(t["spec"]), t["spec"])
             for lang in P.load_languages():
                 for rung in t["rungs"]:
                     p = P.build_prompt(t["spec"], rung, lang)["prompt"]
                     self.assertTrue(p.startswith("Language: %s." % P.load_languages()[lang]["name"]))
                     self.assertNotIn("Part B", p)
                     self.assertNotIn("oracle", p.lower())
+                    self.assertNotIn("Harness notes", p)
                     self.assertNotIn("Use only your language's standard library", p)
                     self.assertNotIn("Use only\nyour language", p)
                     self.assertEqual(p.count("You may use your language's standard library and the packages listed with this task."), 1)
