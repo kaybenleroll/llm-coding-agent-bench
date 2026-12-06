@@ -1,0 +1,315 @@
+#!/usr/bin/env python3
+"""Single-shot run loop for the coding benchmark. Read harness/README.md first.
+
+    python3 -I harness/run.py --base-url http://HOST:PORT/v1 --model NAME \
+        --tasks recurrence,graph --languages python,go --rungs 0,1,2 --repeats 3 \
+        [--archive DIR] [--gate-cmd CMD] [--max-tokens N] [--temperature T] [--cap-s 1200] [--dry-run]
+
+One model at a time, one attempt at a time, no concurrency. Nothing is retried: an existing record (including an error
+record) is skipped, and a failed request is recorded as an error record. Exit codes: 0 done, 2 usage or corrupt archive,
+3 gate command failed (clean abort, nothing written for that attempt), 4 warm-up failed, 5 too many consecutive errors.
+"""
+import argparse
+import datetime
+import json
+import os
+import shlex
+import subprocess
+import sys
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import archive as A      # noqa: E402
+import client as C       # noqa: E402
+import extract as X      # noqa: E402
+import prompt as P       # noqa: E402
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+REPO = P.REPO
+DEFAULT_ARCHIVE = os.path.join(REPO, "results")
+DEFAULT_SANDBOX = os.path.join(REPO, "containers", "run_sandboxed.sh")
+GRADER = os.path.join(HERE, "grade.py")
+WARMUP_PROMPT = "Reply with the single word OK."
+
+
+def utc_now():
+    return datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="milliseconds")
+
+
+def run_gate(gate_cmd):
+    """True if the gate command passes (exit 0). No gate command means no gate."""
+    if not gate_cmd:
+        return True
+    rc = subprocess.run(shlex.split(gate_cmd), stdin=subprocess.DEVNULL).returncode
+    return rc == 0
+
+
+def select_test_names(tests_dir, rung, policy):
+    """Test base names for a prompt rung: own = rung only; nested = rungs 0..rung."""
+    names = []
+    for f in sorted(os.listdir(tests_dir)):
+        if not f.endswith(".in") or not f.startswith("r"):
+            continue
+        head = f[1:].split("_", 1)[0]
+        if not head.isdigit():
+            continue
+        r = int(head)
+        if (policy == "own" and r == rung) or (policy == "nested" and r <= rung):
+            if os.path.exists(os.path.join(tests_dir, f[:-3] + ".out")):
+                names.append(f[:-3])
+    return names
+
+
+def grade_attempt(cfg, task_cfg, language, rung, code, work_dir):
+    """Write the code, compile and run it through the sandbox wrapper under grade.py. Returns the grade dict."""
+    L = P.load_languages()[language]
+    src, build, tests = (os.path.join(work_dir, d) for d in ("src", "build", "tests"))
+    for d in (src, build, tests):
+        os.makedirs(d, exist_ok=True)
+    with open(os.path.join(src, L["entry_file"]), "w", encoding="utf-8", newline="") as fh:
+        fh.write(code)
+    names = select_test_names(task_cfg["tests_dir"], rung, task_cfg["rung_policy"])
+    if not names:
+        return {"status": "grade-error", "reason": "no test files for rung %d in %s" % (rung, task_cfg["tests_dir"])}
+    for n in names:
+        for ext in (".in", ".out"):
+            link = os.path.join(tests, n + ext)
+            if os.path.lexists(link):
+                os.remove(link)
+            os.symlink(os.path.abspath(os.path.join(task_cfg["tests_dir"], n + ext)), link)
+    sb = [cfg.sandbox, "--src", src, "--build", build]
+    if cfg.sandbox_mem_mb:
+        sb += ["--mem-mb", str(cfg.sandbox_mem_mb)]
+    if cfg.sandbox_cpus:
+        sb += ["--cpus", str(cfg.sandbox_cpus)]
+    cmd = [sys.executable, "-I", GRADER, "--tests", tests, "--time-limit-s", str(cfg.time_limit_s),
+           "--compile-cmd", " ".join(shlex.quote(a) for a in sb + [language, "compile"]),
+           "--cmd", " ".join(shlex.quote(a) for a in sb + [language, "run"]),
+           "--compile-timeout-s", str(cfg.compile_timeout_s)]
+    limits = cfg.limits_json or task_cfg.get("limits_json")
+    if limits:
+        cmd += ["--limits-json", limits]
+    t0 = time.monotonic()
+    started = utc_now()
+    try:
+        proc = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              timeout=cfg.grade_timeout_s)
+    except subprocess.TimeoutExpired:
+        return {"status": "grade-error", "reason": "grade.py exceeded %ss" % cfg.grade_timeout_s}
+    tests_out, summary, compile_rec = [], None, None
+    for line in proc.stdout.decode("utf-8", "replace").splitlines():
+        try:
+            o = json.loads(line)
+        except ValueError:
+            continue
+        if o.get("summary"):
+            summary = o
+        elif o.get("phase") == "compile":
+            compile_rec = o
+        else:
+            tests_out.append(o)
+    if summary is None:
+        return {"status": "grade-error", "reason": "grade.py exit %d, no summary" % proc.returncode,
+                "stderr_head": proc.stderr.decode("utf-8", "replace")[:500]}
+    return {"status": "graded", "all_pass": bool(summary.get("all_pass")), "summary": summary, "compile": compile_rec,
+            "tests": tests_out, "test_files": names, "rung_policy": task_cfg["rung_policy"], "grader_exit": proc.returncode,
+            "limits_json": limits, "time_limit_s": cfg.time_limit_s, "started_utc": started,
+            "grade_wall_s": round(time.monotonic() - t0, 3)}
+
+
+def not_graded(reason):
+    return {"status": "not-graded", "reason": reason}
+
+
+def write_grade(rec_path, record, grade):
+    grade = dict(grade, attempt_record_sha256=record[A.CHECKSUM_FIELD], harness_version=A.HARNESS_VERSION,
+                 attempt_id=record["attempt_id"])
+    A.write_record(A.grade_path(rec_path), grade)
+    return grade
+
+
+def build_record(cfg, spec, model, task, language, rung, repeat, seed):
+    """Make the request for one attempt and assemble the (unsealed) record."""
+    pr = P.build_prompt(spec, rung, language)
+    body = C.build_body(model, pr["prompt"], cfg.max_tokens, seed, cfg.temperature)
+    started = utc_now()
+    res = C.stream_chat(cfg.base_url, body, cfg.cap_s, cfg.api_key)
+    finished = utc_now()
+    ex = X.extract(res["content"], language) if not res["error"] else {
+        "rule_version": X.EXTRACT_VERSION, "status": "no-code", "branch": "request-error", "code": None}
+    pt, ct, rt, tsrc = C.token_counts(res)
+    settings = {k: v for k, v in body.items() if k != "messages"}
+    settings.update({"endpoint": cfg.base_url.rstrip("/") + "/chat/completions", "cap_s": cfg.cap_s,
+                     "temperature_sent": body.get("temperature"),
+                     "temperature_note": "server preset default" if cfg.temperature is None else "override",
+                     "thinking_control_sent": False})
+    outcome = "error" if res["error"] else ("capped" if res["capped"] else "ok")
+    return {
+        "kind": "attempt", "record_schema": A.RECORD_SCHEMA, "harness_version": A.HARNESS_VERSION,
+        "attempt_id": A.attempt_id(model, task, language, rung, repeat),
+        "model": model, "task": task, "language": language, "rung": rung, "repeat": repeat, "seed": seed,
+        "prompt": pr["prompt"], "prompt_sha256": pr["prompt_sha256"], "template": pr["template"],
+        "template_sha256": pr["template_sha256"], "languages_sha256": pr["languages_sha256"],
+        "spec_sha256": pr["spec_sha256"],
+        "settings": settings,
+        "outcome": outcome, "capped": res["capped"], "finish_reason": res["finish_reason"],
+        "error": ({"message": res["error"], "http_status": res["http_status"]} if res["error"] else None),
+        "raw_answer": res["content"], "reasoning_text": res["reasoning"],
+        "thinking": {"reasoning_content_seen": bool(res["reasoning"]), "reasoning_chars": len(res["reasoning"]),
+                     "reasoning_tokens": rt, "control_sent": False},
+        "extraction": ex, "code": ex.get("code"),
+        "tokens": {"prompt": pt, "completion": ct, "reasoning": rt, "source": tsrc},
+        "ttft_s": res["ttft_s"], "ttft_content_s": res["ttft_content_s"], "wall_s": res["wall_s"],
+        "timings": res["timings"], "speed": C.speed_summary(res["timings"]), "usage": res["usage"],
+        "started_utc": started, "finished_utc": finished,
+    }
+
+
+def warmup(cfg, model, seed):
+    body = C.build_body(model, WARMUP_PROMPT, 16, seed, cfg.temperature)
+    res = C.stream_chat(cfg.base_url, body, min(cfg.cap_s, 300), cfg.api_key)
+    rec = A.seal({"kind": "warmup", "harness_version": A.HARNESS_VERSION, "model": model, "started_utc": utc_now(),
+                  "scored": False, "error": res["error"], "capped": res["capped"], "wall_s": res["wall_s"],
+                  "ttft_s": res["ttft_s"], "answer_head": res["content"][:80], "timings": res["timings"]})
+    path = os.path.join(cfg.archive, A.slug(model), "warmup-%s.json" % time.strftime("%Y%m%dT%H%M%S"))
+    A.write_json_atomic(path, rec)
+    return res["error"] is None, path
+
+
+def matrix(cfg, tasks):
+    for task in cfg.tasks:
+        for language in cfg.languages:
+            for rung in cfg.rungs:
+                if rung not in tasks[task]["rungs"]:
+                    continue
+                for repeat in range(1, cfg.repeats + 1):
+                    yield task, language, rung, repeat
+
+
+def parse_args(argv):
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--base-url", required=True, help="OpenAI-compatible base, e.g. http://127.0.0.1:PORT/v1 (no default on purpose)")
+    ap.add_argument("--model", required=True)
+    ap.add_argument("--api-key", default=None)
+    ap.add_argument("--tasks", default="recurrence,aggregation,orderbook,graph")
+    ap.add_argument("--languages", default="python,go,rust,typescript,cpp")
+    ap.add_argument("--rungs", default="0,1,2")
+    ap.add_argument("--repeats", type=int, default=3)
+    ap.add_argument("--seed-base", type=int, default=1000, help="seed sent = seed-base + repeat")
+    ap.add_argument("--archive", default=DEFAULT_ARCHIVE,
+                    help="archive root (default results/ in the repository)")
+    ap.add_argument("--tasks-file", default=P.TASKS_PATH)
+    ap.add_argument("--max-tokens", type=int, default=32768)
+    ap.add_argument("--temperature", type=float, default=None, help="default: not sent (server preset)")
+    ap.add_argument("--cap-s", type=float, default=1200.0, help="wall-clock cap per attempt, seconds (default 1200)")
+    ap.add_argument("--no-warmup", action="store_true")
+    ap.add_argument("--gate-cmd", default=None, help="run before each attempt (and the warm-up); non-zero exit aborts the run")
+    ap.add_argument("--no-grade", action="store_true")
+    ap.add_argument("--sandbox", default=DEFAULT_SANDBOX)
+    ap.add_argument("--sandbox-mem-mb", type=int, default=None)
+    ap.add_argument("--sandbox-cpus", type=float, default=None)
+    ap.add_argument("--time-limit-s", type=float, default=10.0)
+    ap.add_argument("--limits-json", default=None)
+    ap.add_argument("--compile-timeout-s", type=float, default=120.0)
+    ap.add_argument("--grade-timeout-s", type=float, default=3600.0)
+    ap.add_argument("--max-consecutive-errors", type=int, default=3)
+    ap.add_argument("--dry-run", action="store_true", help="print the matrix, prompt hashes and archive state; no network, no gate")
+    cfg = ap.parse_args(argv)
+    cfg.tasks = [t for t in cfg.tasks.split(",") if t]
+    cfg.languages = [t for t in cfg.languages.split(",") if t]
+    cfg.rungs = [int(t) for t in cfg.rungs.split(",") if t]
+    return cfg
+
+
+def main(argv=None):
+    cfg = parse_args(argv if argv is not None else sys.argv[1:])
+    tasks = P.load_tasks(cfg.tasks_file)
+    langs = P.load_languages()
+    for t in cfg.tasks:
+        if t not in tasks:
+            print("unknown task %s" % t, file=sys.stderr)
+            return 2
+    for l in cfg.languages:
+        if l not in langs:
+            print("unknown language %s" % l, file=sys.stderr)
+            return 2
+    cfg.archive = os.path.abspath(cfg.archive)
+    done, skipped, regraded, errors, consecutive = [], [], [], 0, 0
+    first = True
+    for task, language, rung, repeat in matrix(cfg, tasks):
+        tcfg = tasks[task]
+        rec_path = A.record_path(cfg.archive, cfg.model, task, language, rung, repeat)
+        aid = A.attempt_id(cfg.model, task, language, rung, repeat)
+        exists = os.path.exists(rec_path)
+        if cfg.dry_run:
+            pr = P.build_prompt(tcfg["spec"], rung, language)
+            print("%s prompt=%s exists=%s" % (aid, pr["prompt_sha256"][:12], exists))
+            continue
+        if exists:
+            try:
+                rec = A.load_verified(rec_path)
+            except ValueError as exc:
+                print("ABORT: %s (corrupt record is never overwritten; move it aside)" % exc, file=sys.stderr)
+                return 2
+            gp = A.grade_path(rec_path)
+            if not os.path.exists(gp) and not cfg.no_grade:
+                # record exists, grading was interrupted: grade only, no new request
+                if not run_gate(cfg.gate_cmd):
+                    print("ABORT: gate failed before grading %s" % aid, file=sys.stderr)
+                    return 3
+                g = grade_one(cfg, tcfg, rec, rec_path, language, rung)
+                regraded.append(aid)
+                print("%s grade-only %s" % (aid, g.get("status")))
+            else:
+                skipped.append(aid)
+                print("%s skip (record exists)" % aid)
+            continue
+        if not run_gate(cfg.gate_cmd):
+            print("ABORT: gate command failed before %s; nothing written for it" % aid, file=sys.stderr)
+            return 3
+        if first and not cfg.no_warmup:
+            ok, wpath = warmup(cfg, cfg.model, cfg.seed_base)
+            print("warm-up %s -> %s" % ("ok" if ok else "FAILED", wpath))
+            if not ok:
+                return 4
+        first = False
+        seed = cfg.seed_base + repeat
+        rec = build_record(cfg, tcfg["spec"], cfg.model, task, language, rung, repeat, seed)
+        A.write_record(rec_path, rec)
+        rec = A.load_verified(rec_path)
+        print("%s %s extraction=%s/%s wall=%ss ttft=%s" % (aid, rec["outcome"], rec["extraction"]["status"],
+                                                          rec["extraction"]["branch"], rec["wall_s"], rec["ttft_s"]))
+        done.append(aid)
+        if rec["outcome"] == "error":
+            errors += 1
+            consecutive += 1
+            write_grade(rec_path, rec, not_graded("request-error"))
+            if consecutive >= cfg.max_consecutive_errors:
+                print("ABORT: %d consecutive request errors" % consecutive, file=sys.stderr)
+                return 5
+            continue
+        consecutive = 0
+        if not cfg.no_grade:
+            g = grade_one(cfg, tcfg, rec, rec_path, language, rung)
+            print("%s grade %s%s" % (aid, g.get("status"), "" if g.get("status") != "graded" else (" pass" if g["all_pass"] else " fail")))
+    if not cfg.dry_run:
+        summ = A.seal({"kind": "run-summary", "harness_version": A.HARNESS_VERSION, "model": cfg.model,
+                       "finished_utc": utc_now(), "attempted": done, "skipped": skipped, "grade_only": regraded,
+                       "errors": errors})
+        A.write_json_atomic(os.path.join(cfg.archive, A.slug(cfg.model), "run-%s.json" % time.strftime("%Y%m%dT%H%M%S")), summ)
+        print("done: %d attempted, %d skipped, %d grade-only, %d errors" % (len(done), len(skipped), len(regraded), errors))
+    return 0
+
+
+def grade_one(cfg, tcfg, rec, rec_path, language, rung):
+    if rec["extraction"]["status"] != "ok" or rec.get("code") is None:
+        return write_grade(rec_path, rec, not_graded("extraction-" + rec["extraction"]["status"]))
+    work = os.path.join(cfg.archive, ".work", rec["attempt_id"])
+    g = grade_attempt(cfg, tcfg, language, rung, rec["code"], work)
+    # the build dir is disposable; the source stays next to the record
+    subprocess.run(["rm", "-rf", os.path.join(work, "build"), os.path.join(work, "tests")], check=False)
+    return write_grade(rec_path, rec, g)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
