@@ -26,11 +26,13 @@ import grade as G        # noqa: E402
 import limits as LIM     # noqa: E402
 import prompt as P       # noqa: E402
 import timing           # noqa: E402
+import trusted as TR     # noqa: E402
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = P.REPO
 DEFAULT_ARCHIVE = os.path.join(REPO, "results")
 DEFAULT_LIMITS = os.path.join(REPO, "tasks", "limits.json")
+DEFAULT_TRUSTED = os.path.join(REPO, "tasks", "trusted.json")
 ENDPOINT_ERROR = "endpoint-error"   # the request failed: the endpoint is at fault, not the model
 WARMUP_PROMPT = "Reply with the single word OK."
 
@@ -128,7 +130,7 @@ def run_versions(cfg):
             "machine_factor": cfg.machine_factor}
 
 
-def build_record(cfg, tcfg, model, task, language, rung, repeat, seed, versions):
+def build_record(cfg, tcfg, model, task, language, rung, repeat, seed, versions, trusted_table):
     """Make the request for one attempt and assemble the (unsealed) record.
 
     "versions" is the record of the run: the version of the tests, the limits fingerprint, the container version and
@@ -154,6 +156,7 @@ def build_record(cfg, tcfg, model, task, language, rung, repeat, seed, versions)
         "kind": "attempt", "record_schema": A.RECORD_SCHEMA, "harness_version": A.HARNESS_VERSION,
         "attempt_id": A.attempt_id(model, task, language, rung, repeat),
         "model": model, "task": task, "language": language, "rung": rung, "repeat": repeat, "seed": seed,
+        "trusted": TR.flag(trusted_table, task, rung, language),
         "prompt": pr["prompt"], "prompt_sha256": pr["prompt_sha256"], "template": pr["template"],
         "template_sha256": pr["template_sha256"], "languages_sha256": pr["languages_sha256"],
         "spec_sha256": pr["spec_sha256"],
@@ -218,6 +221,7 @@ def parse_args(argv):
     ap.add_argument("--machine-factor", type=float, default=1.0,
                     help="this machine's timing program result / the published one (harness/tools/time_machine --published); "
                          "limit used = published limit x factor, at least 2 s; saved with every grade")
+    ap.add_argument("--trusted-json", default=DEFAULT_TRUSTED, help="the trusted table: task, level, language (harness/trusted.py)")
     ap.add_argument("--compile-timeout-s", type=float, default=120.0)
     ap.add_argument("--max-consecutive-errors", type=int, default=3)
     ap.add_argument("--dry-run", action="store_true", help="print the matrix, prompt hashes and archive state; no network, no gate")
@@ -240,6 +244,11 @@ def main(argv=None):
         if l not in langs:
             print("unknown language %s" % l, file=sys.stderr)
             return 2
+    try:
+        trusted_table = TR.load(cfg.trusted_json)
+    except (OSError, ValueError) as exc:
+        print("trusted table: %s" % exc, file=sys.stderr)
+        return 2
     cfg.archive = os.path.abspath(cfg.archive)
     versions = run_versions(cfg) if not cfg.dry_run else None
     done, skipped, regraded, errors, consecutive = [], [], [], 0, 0
@@ -282,7 +291,7 @@ def main(argv=None):
                 return 4
         first = False
         seed = cfg.seed_base + repeat
-        rec = build_record(cfg, tcfg, cfg.model, task, language, rung, repeat, seed, versions)
+        rec = build_record(cfg, tcfg, cfg.model, task, language, rung, repeat, seed, versions, trusted_table)
         A.write_record(rec_path, rec)
         rec = A.load_verified(rec_path)
         print("%s %s extraction=%s/%s wall=%ss ttft=%s" % (aid, rec["outcome"], rec["extraction"]["status"],
