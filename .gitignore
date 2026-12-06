@@ -22,6 +22,9 @@ node_modules/
 *.gguf
 *.gguf.part
 
+# Downloaded test files (harness/tools/fetch_tests); anchored, so harness/tests/ is not hidden
+/tests/
+
 # Run outputs
 results/
 archive/

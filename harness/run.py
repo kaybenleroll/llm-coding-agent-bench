@@ -25,6 +25,7 @@ import extract as X      # noqa: E402
 import grade as G        # noqa: E402
 import limits as LIM     # noqa: E402
 import prompt as P       # noqa: E402
+import testfiles        # noqa: E402
 import timing           # noqa: E402
 import trusted as TR     # noqa: E402
 
@@ -32,6 +33,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = P.REPO
 DEFAULT_ARCHIVE = os.path.join(REPO, "results")
 DEFAULT_LIMITS = os.path.join(REPO, "tasks", "limits.json")
+DEFAULT_TESTS_LIST = os.path.join(REPO, "tasks", "tests.json")
 DEFAULT_TRUSTED = os.path.join(REPO, "tasks", "trusted.json")
 ENDPOINT_ERROR = "endpoint-error"   # the request failed: the endpoint is at fault, not the model
 WARMUP_PROMPT = "Reply with the single word OK."
@@ -221,6 +223,9 @@ def parse_args(argv):
     ap.add_argument("--machine-factor", type=float, default=1.0,
                     help="this machine's timing program result / the published one (harness/tools/time_machine --published); "
                          "limit used = published limit x factor, at least 2 s; saved with every grade")
+    ap.add_argument("--tests-list", default=None,
+                    help="file list of the test files, checked before the first attempt (default with the shipped task registry: "
+                         "tasks/tests.json; none with another --tasks-file); download them with harness/tools/fetch_tests")
     ap.add_argument("--trusted-json", default=DEFAULT_TRUSTED, help="the trusted table: task, level, language (harness/trusted.py)")
     ap.add_argument("--compile-timeout-s", type=float, default=120.0)
     ap.add_argument("--max-consecutive-errors", type=int, default=3)
@@ -229,6 +234,8 @@ def parse_args(argv):
     cfg.tasks = [t for t in cfg.tasks.split(",") if t]
     cfg.languages = [t for t in cfg.languages.split(",") if t]
     cfg.rungs = [int(t) for t in cfg.rungs.split(",") if t]
+    if cfg.tests_list is None and os.path.abspath(cfg.tasks_file) == P.TASKS_PATH:
+        cfg.tests_list = DEFAULT_TESTS_LIST
     return cfg
 
 
@@ -249,6 +256,17 @@ def main(argv=None):
     except (OSError, ValueError) as exc:
         print("trusted table: %s" % exc, file=sys.stderr)
         return 2
+    if cfg.tests_list and not cfg.dry_run and not cfg.no_grade:
+        try:
+            folders = {os.path.basename(tasks[t]["tests_dir"]) for t in cfg.tasks}
+            roots = {os.path.dirname(tasks[t]["tests_dir"]) for t in cfg.tasks}
+            listing = testfiles.load_list(cfg.tests_list)
+            testfiles.check_versions(listing, {os.path.basename(t["tests_dir"]): t.get("tests_version") for t in tasks.values()})
+            for root in roots:
+                testfiles.verify(listing, root, folders)
+        except (OSError, ValueError) as exc:
+            print("test files: %s (download them with harness/tools/fetch_tests)" % exc, file=sys.stderr)
+            return 2
     cfg.archive = os.path.abspath(cfg.archive)
     versions = run_versions(cfg) if not cfg.dry_run else None
     done, skipped, regraded, errors, consecutive = [], [], [], 0, 0
