@@ -1,0 +1,174 @@
+{
+ "limits": {
+  "aggregation": {
+   "0": {
+    "cpp": 2.0,
+    "go": 2.0,
+    "python": 6.274,
+    "rust": 2.0,
+    "typescript": 4.984
+   },
+   "1": {
+    "cpp": 2.0,
+    "go": 2.0,
+    "python": 7.71,
+    "rust": 2.0,
+    "typescript": 5.768
+   },
+   "2": {
+    "cpp": 2.0,
+    "go": 2.0,
+    "python": 7.573,
+    "rust": 2.0,
+    "typescript": 5.628
+   }
+  }
+ },
+ "measured_s": {
+  "aggregation": {
+   "0": {
+    "cpp": {
+     "slowest_s": 0.130583,
+     "slowest_s_by_group": {
+      "edge": 0.004468,
+      "large": 0.130583,
+      "medium": 0.014001,
+      "small": 0.00475
+     }
+    },
+    "go": {
+     "slowest_s": 0.137624,
+     "slowest_s_by_group": {
+      "edge": 0.004767,
+      "large": 0.137624,
+      "medium": 0.012709,
+      "small": 0.004576
+     }
+    },
+    "python": {
+     "slowest_s": 0.627363,
+     "slowest_s_by_group": {
+      "edge": 0.018522,
+      "large": 0.627363,
+      "medium": 0.039426,
+      "small": 0.017736
+     }
+    },
+    "rust": {
+     "slowest_s": 0.171228,
+     "slowest_s_by_group": {
+      "edge": 0.006318,
+      "large": 0.171228,
+      "medium": 0.009818,
+      "small": 0.004989
+     }
+    },
+    "typescript": {
+     "slowest_s": 0.498353,
+     "slowest_s_by_group": {
+      "edge": 0.024249,
+      "large": 0.498353,
+      "medium": 0.047613,
+      "small": 0.048843
+     }
+    }
+   },
+   "1": {
+    "cpp": {
+     "slowest_s": 0.141847,
+     "slowest_s_by_group": {
+      "edge": 0.004955,
+      "large": 0.141847,
+      "medium": 0.010366,
+      "small": 0.004977
+     }
+    },
+    "go": {
+     "slowest_s": 0.178203,
+     "slowest_s_by_group": {
+      "edge": 0.004912,
+      "large": 0.178203,
+      "medium": 0.011488,
+      "small": 0.005115
+     }
+    },
+    "python": {
+     "slowest_s": 0.770962,
+     "slowest_s_by_group": {
+      "edge": 0.015366,
+      "large": 0.770962,
+      "medium": 0.044735,
+      "small": 0.019167
+     }
+    },
+    "rust": {
+     "slowest_s": 0.190659,
+     "slowest_s_by_group": {
+      "edge": 0.004227,
+      "large": 0.190659,
+      "medium": 0.011313,
+      "small": 0.00509
+     }
+    },
+    "typescript": {
+     "slowest_s": 0.576816,
+     "slowest_s_by_group": {
+      "edge": 0.024517,
+      "large": 0.576816,
+      "medium": 0.04667,
+      "small": 0.028223
+     }
+    }
+   },
+   "2": {
+    "cpp": {
+     "slowest_s": 0.146484,
+     "slowest_s_by_group": {
+      "edge": 0.005518,
+      "large": 0.146484,
+      "medium": 0.012431,
+      "small": 0.00624
+     }
+    },
+    "go": {
+     "slowest_s": 0.179403,
+     "slowest_s_by_group": {
+      "edge": 0.005826,
+      "large": 0.179403,
+      "medium": 0.01442,
+      "small": 0.005911
+     }
+    },
+    "python": {
+     "slowest_s": 0.757325,
+     "slowest_s_by_group": {
+      "edge": 0.017002,
+      "large": 0.757325,
+      "medium": 0.042482,
+      "small": 0.01758
+     }
+    },
+    "rust": {
+     "slowest_s": 0.186329,
+     "slowest_s_by_group": {
+      "edge": 0.004701,
+      "large": 0.186329,
+      "medium": 0.011652,
+      "small": 0.004668
+     }
+    },
+    "typescript": {
+     "slowest_s": 0.562819,
+     "slowest_s_by_group": {
+      "edge": 0.023113,
+      "large": 0.562819,
+      "medium": 0.055919,
+      "small": 0.025806
+     }
+    }
+   }
+  }
+ },
+ "method": "limit = 10 x the slowest test time of the old solution (median of 5 runs), at least 2 s; each test file has the limit of its own level",
+ "timing_program_s": 1.3653
+}
