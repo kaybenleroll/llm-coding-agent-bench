@@ -30,6 +30,15 @@ Levels nest or not by task (`rung_policy` in `tasks.json`): with `own`, a progra
 
 A run that stops half way is safe to start again. If an attempt has a record but no marking, only the marking is redone.
 
+## Marking one program by hand
+
+To mark a single program file without a model, put it in a folder as `solution.<ext>` (`py`, `go`, `rs`, `ts` or `cpp`), fetch the tests, and run `grade.py`. The folders `tests/T1` to `tests/T4` are the tasks `recurrence`, `aggregation`, `orderbook` and `graph`. This marks a Python program for `aggregation` on the small level-0 tests:
+
+    python3 -I harness/grade.py python --src my_src --build my_build \
+        --tests tests/T2 --limits-json tasks/limits.json --task aggregation --only 'r0_small_*'
+
+`--src` holds `solution.py`; `--build` is an empty folder for the build output. Leave out `--only` to mark every test in the folder. It prints one JSON line for the compile step, one per test, and a last line with the totals. The compile line has a `phase` key and no `test` key, so a script that reads these lines must not expect `test` on every line. The exit status is 0 only if every test passed.
+
 ## Records
 
 Each attempt record holds the prompt, the settings sent, the raw answer, the extracted program, token counts and timings, the trusted flag, and the versions it was made with: the test version, a fingerprint of the published limits, the machine factor, the container version and a fingerprint of the prompt. Each run also writes a summary. The record of an endpoint error is never marked.
