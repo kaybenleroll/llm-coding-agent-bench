@@ -23,7 +23,9 @@ Four tasks, T1 to T4, each with three levels (0, 1, 2) and five languages (Pytho
 
 The text a model receives is in `tasks/T<n>/SPEC.md`, with a small worked example for each level in `tasks/T<n>/examples/`. More on the harness is in [harness/README.md](harness/README.md).
 
-The published time limits (`tasks/limits.json`), the trusted flags (`tasks/trusted.json`) and the list of test files with a checksum for each (`tasks/tests.json`, 470 files) are in the repository. A combination of task, level and language is marked trusted only if its limit is above the 2 second floor and the slowest run is at most a fifth of the limit. The hidden test files themselves are not in the repository: they will be a release asset (issue #16), checked file by file against the list. Until that archive is published, a run can fetch and mark nothing; see [Status](#status).
+The published time limits (`tasks/limits.json`), the trusted flags (`tasks/trusted.json`) and the list of test files with a checksum for each (`tasks/tests.json`, 470 files) are in the repository. A combination of task, level and language is marked trusted only if its limit is above the 2 second floor and the slowest run is at most a fifth of the limit. The hidden test files themselves are not in the repository: test version 1 is published as the release `tests-v1`, and each file is checked against the list.
+
+The folders `tests/T1` to `tests/T4` hold the test files for `recurrence`, `aggregation`, `orderbook` and `graph`, in that order.
 
 ## What you need
 
@@ -41,11 +43,11 @@ The published time limits (`tasks/limits.json`), the trusted flags (`tasks/trust
 
    `check_limits` must say that limits are applied and cannot be raised. Do not run model-written code until it does.
 
-2. Fetch the test files. Pending: the archive is not published yet (issue #16). When it is, the file list in `tasks/tests.json` will name the archive and the sha256 of every file, and
+2. Fetch the test files. The file list in `tasks/tests.json` names the archive (release `tests-v1`) and the sha256 of every file. Then
 
        harness/tools/fetch_tests
 
-   will download it into the git-ignored `tests/` folder and refuse a missing, extra or changed file. A run that marks attempts checks the same list first.
+   downloads it into the git-ignored `tests/` folder and refuses a missing, extra or changed file. A run that marks attempts checks the same list first.
 
 3. Time your machine. The limit used is the published limit times a machine factor, and at least 2 seconds.
 
@@ -69,7 +71,7 @@ The published time limits (`tasks/limits.json`), the trusted flags (`tasks/trust
 
 ## Status
 
-Early. In place: the language containers and the program timing, the harness, the task texts and examples, and the tool that fetches and checks the test files. Also in place: the published limits, the trusted flags and the list of test files. Not yet: the published test archive (issue #16), the final checks (issue #17) and HTTPS endpoints (issue #2). Until the archive is published, `--dry-run` works and marking does not.
+Early. In place: the language containers and the program timing, the harness, the task texts and examples, and the tool that fetches and checks the test files. Also in place: the published limits, the trusted flags and the list of test files. Also in place: the published test archive (test version 1). Not yet: the final checks (issue #17) and HTTPS endpoints (issue #2).
 
 ## Maintainers
 
