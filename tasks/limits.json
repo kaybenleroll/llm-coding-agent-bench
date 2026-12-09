@@ -68,6 +68,29 @@
     "rust": 2.0,
     "typescript": 2.698
    }
+  },
+  "recurrence": {
+   "0": {
+    "cpp": 2.0,
+    "go": 2.0,
+    "python": 20.405,
+    "rust": 2.0,
+    "typescript": 4.848
+   },
+   "1": {
+    "cpp": 2.0,
+    "go": 2.0,
+    "python": 6.636,
+    "rust": 2.0,
+    "typescript": 2.184
+   },
+   "2": {
+    "cpp": 2.559,
+    "go": 2.484,
+    "python": 115.889,
+    "rust": 3.903,
+    "typescript": 32.412
+   }
   }
  },
  "measured_s": {
@@ -499,8 +522,161 @@
      }
     }
    }
+  },
+  "recurrence": {
+   "0": {
+    "cpp": {
+     "slowest_s": 0.088633,
+     "slowest_s_by_group": {
+      "edge": 0.004593,
+      "large": 0.088633,
+      "medium": 0.005577,
+      "small": 0.005223
+     }
+    },
+    "go": {
+     "slowest_s": 0.067966,
+     "slowest_s_by_group": {
+      "edge": 0.004371,
+      "large": 0.067966,
+      "medium": 0.005801,
+      "small": 0.004846
+     }
+    },
+    "python": {
+     "slowest_s": 2.040456,
+     "slowest_s_by_group": {
+      "edge": 0.016192,
+      "large": 2.040456,
+      "medium": 0.063337,
+      "small": 0.037788
+     }
+    },
+    "rust": {
+     "slowest_s": 0.076863,
+     "slowest_s_by_group": {
+      "edge": 0.006085,
+      "large": 0.076863,
+      "medium": 0.007331,
+      "small": 0.005394
+     }
+    },
+    "typescript": {
+     "slowest_s": 0.484827,
+     "slowest_s_by_group": {
+      "edge": 0.043936,
+      "large": 0.484827,
+      "medium": 0.053821,
+      "small": 0.0494
+     }
+    }
+   },
+   "1": {
+    "cpp": {
+     "slowest_s": 0.03861,
+     "slowest_s_by_group": {
+      "edge": 0.006137,
+      "large": 0.03861,
+      "medium": 0.010386,
+      "small": 0.006521
+     }
+    },
+    "go": {
+     "slowest_s": 0.028454,
+     "slowest_s_by_group": {
+      "edge": 0.004362,
+      "large": 0.028454,
+      "medium": 0.006974,
+      "small": 0.006202
+     }
+    },
+    "python": {
+     "slowest_s": 0.663621,
+     "slowest_s_by_group": {
+      "edge": 0.023985,
+      "large": 0.663621,
+      "medium": 0.083477,
+      "small": 0.050332
+     }
+    },
+    "rust": {
+     "slowest_s": 0.040612,
+     "slowest_s_by_group": {
+      "edge": 0.004533,
+      "large": 0.040612,
+      "medium": 0.00618,
+      "small": 0.005743
+     }
+    },
+    "typescript": {
+     "slowest_s": 0.218371,
+     "slowest_s_by_group": {
+      "edge": 0.04924,
+      "large": 0.218371,
+      "medium": 0.070186,
+      "small": 0.068001
+     }
+    }
+   },
+   "2": {
+    "cpp": {
+     "gap": 65.58,
+     "slow_program_slowest_s": 20.724775,
+     "slowest_s": 0.316043,
+     "slowest_s_by_group": {
+      "edge": 0.00567,
+      "large": 0.316043,
+      "medium": 0.014705,
+      "small": 0.008236
+     }
+    },
+    "go": {
+     "gap": 64.22,
+     "slow_program_slowest_s": 19.909221,
+     "slowest_s": 0.309998,
+     "slowest_s_by_group": {
+      "edge": 0.007125,
+      "large": 0.309998,
+      "medium": 0.011577,
+      "small": 0.007782
+     }
+    },
+    "python": {
+     "gap": 75.87,
+     "slow_program_slowest_s": 1009.42298,
+     "slowest_s": 13.304964,
+     "slowest_s_by_group": {
+      "edge": 0.125293,
+      "large": 13.304964,
+      "medium": 0.265076,
+      "small": 0.092984
+     }
+    },
+    "rust": {
+     "gap": 24.06,
+     "slow_program_slowest_s": 19.145084,
+     "slowest_s": 0.795809,
+     "slowest_s_by_group": {
+      "edge": 0.008386,
+      "large": 0.795809,
+      "medium": 0.024954,
+      "small": 0.009023
+     }
+    },
+    "typescript": {
+     "gap": 77.37,
+     "slow_program_slowest_s": 285.099436,
+     "slowest_s": 3.684843,
+     "slowest_s_by_group": {
+      "edge": 0.063667,
+      "large": 3.684843,
+      "medium": 0.112905,
+      "small": 0.08732
+     }
+    }
+   }
   }
  },
- "method": "limit = 10 x the slowest test time of the old solution (median of 5 runs), at least 2 s; each test file has the limit of its own level",
- "timing_program_s": 1.5145
+ "method": "limit = 10 x the slowest test time of the old solution (median of 5 runs), at least 2 s; each test file has the limit of its own level; T1 level 2 is the square root of (slowest time of a fast program x slowest time of a slow program), the gap at least 16",
+ "timing_program_s": 1.4684
 }

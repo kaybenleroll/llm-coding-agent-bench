@@ -2,25 +2,25 @@
  "trusted": {
   "recurrence": {
    "0": {
-    "python": "no",
+    "python": "yes",
     "go": "no",
     "rust": "no",
-    "typescript": "no",
+    "typescript": "yes",
     "cpp": "no"
    },
    "1": {
-    "python": "no",
+    "python": "yes",
     "go": "no",
     "rust": "no",
-    "typescript": "no",
+    "typescript": "yes",
     "cpp": "no"
    },
    "2": {
-    "python": "no",
-    "go": "no",
+    "python": "yes",
+    "go": "yes",
     "rust": "no",
-    "typescript": "no",
-    "cpp": "no"
+    "typescript": "yes",
+    "cpp": "yes"
    }
   },
   "aggregation": {
