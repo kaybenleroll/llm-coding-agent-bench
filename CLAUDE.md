@@ -28,7 +28,15 @@ Run from the repo root:
     python3 -m unittest discover -s harness/tests -p 'test_trusted.py'
     python3 -m unittest discover -s harness/tests -p 'test_pre_merge_check.py'
 
-Every commit leaves these green. CI uses public gitleaks rules only.
+Every commit leaves these five fast tests green. CI uses public gitleaks rules only.
+
+Other tests in `harness/tests/`:
+
+- `test_timing.py` takes about 7 minutes. It is opt-in: `pre_merge_check --full` runs it. Run it when a change touches timing or limits.
+- `test_containers.py` needs podman and the built images for some tests (they skip without them). Run it when a change touches `containers/`.
+- `test_secret_check.py` needs real git and gitleaks. Run it when a change touches the pre-push hook or `check_text`.
+
+`test_containers.py` and `test_secret_check.py` are not part of `pre_merge_check` and do not count toward the merge gate. `pre_merge_check` itself runs `test_trusted`, `test_testfiles`, `test_grade` and `test_harness`; `test_pre_merge_check` is for changes to that tool.
 
 ## Pull requests
 
@@ -47,7 +55,7 @@ An autonomous run may merge a PR without asking, but only after ALL of these pas
 4. `harness/tools/check_text` is clean on the PR text.
 5. An independent read-only subagent review of the diff and PR text finds nothing.
 
-Any finding stops the merge.
+Any finding stops the merge. A gate that fails, is skipped or is unavailable also means no merge: do not merge until it passes.
 
 ## Stop and report
 
@@ -57,6 +65,7 @@ Stop when:
 - any leak hit;
 - a podman or sudo problem (the maintainer runs the podman fix script once);
 - a design change the plan does not settle, for example a limit that breaks the 2 s floor or the gap-of-16 rule;
+- anything that would touch something outside this repo or global config;
 - the step that deletes the old benchmark (it needs the maintainer's own yes).
 
 ## Caps
