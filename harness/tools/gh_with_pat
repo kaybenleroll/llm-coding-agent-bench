@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+# Run gh with the fine-grained token from the token file as GH_TOKEN.
+#   harness/tools/gh_with_pat pr merge 12 --squash
+set -u
+file="${LLMCAB_TOKEN_FILE:-$HOME/.config/llm-coding-agent-bench/token}"
+[ -r "$file" ] || { echo "gh_with_pat: no token file; run harness/tools/setup_pat" >&2; exit 2; }
+IFS= read -r GH_TOKEN < "$file" || true
+[ -n "$GH_TOKEN" ] || { echo "gh_with_pat: token file is empty" >&2; exit 2; }
+export GH_TOKEN
+exec gh "$@"
