@@ -61,7 +61,7 @@ Maintainers, on a machine that holds the private lists (see [../.githooks/README
 
     harness/tools/pre_merge_check [--full] PR_NUMBER
 
-It fetches the pull request with `gh` and checks the diff, title, body and commit messages against the private word list and the leave-out list, runs `check_text` and gitleaks, runs the fast harness tests (`--full` adds `test_timing`, about 7 minutes), and checks that the body has a `Unit size:` line that matches the diff and, for every PR, one closing keyword and one issue per line. An empty diff, or one that disagrees with the PR's file and line totals, fails. Hits are shown as file and line plus the list line, never as the word. Exit status: 0 clean, 1 a problem found, 2 the check could not be completed (for example a list is missing). Merge only on 0.
+It fetches the pull request with `gh` and checks the diff, title, body and commit messages against the private word list and the leave-out list, runs `check_text` and gitleaks, runs the fast harness tests (`--full` adds `test_timing`, about 7 minutes), and checks that the body has a `Unit size:` line that matches the diff and, for every PR, one closing keyword and one issue per line (a number or an issue URL), in the body and in every commit message. An empty diff, or one that disagrees with the PR's file and line totals, fails. Hits are shown as file and line plus the list line, never as the word. Exit status: 0 clean, 1 a problem found, 2 the check could not be completed (for example a list is missing). Merge only on 0.
 
 It does not replace the independent read-only subagent review of the diff and text. A finding from either stops the merge.
 

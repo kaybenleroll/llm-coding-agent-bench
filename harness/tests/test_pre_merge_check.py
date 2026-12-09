@@ -4,8 +4,10 @@ No network: a fake `gh` (PRE_MERGE_GH) serves a fixture PR. Words and left-out
 names are invented at run time, so this file holds none. Real gitleaks runs.
 """
 
+import contextlib
 import importlib.machinery
 import importlib.util
+import io
 import json
 import os
 import random
@@ -71,14 +73,15 @@ class PreMergeCheck(unittest.TestCase):
         (self.tree / name).write_text(text)
 
     def run_check(self, *, title="Add a thing", body=None, diff=None, commits=1, stat=None,
-                  number="7", fail=False):
+                  number="7", fail=False, messages=None):
         diff = diff if diff is not None else diff_of("src/a.py", ["x = 1", "y = 2"])
         body = body if body is not None else f"Adds a thing.\n\nCloses #1\n\n{unit_line()}\n"
         files, adds, dels = stat or (1, 2, 0)
         view = {"title": title, "body": body, "additions": adds, "deletions": dels,
                 "changedFiles": files,
                 "commits": [{"oid": f"{i:040x}", "messageHeadline": f"commit {i}",
-                             "messageBody": "Refs #1"} for i in range(commits)]}
+                             "messageBody": (messages[i] if messages else "Refs #1")}
+                            for i in range(commits)]}
         fixture = self.tmp / "pr.json"
         fixture.write_text(json.dumps({"view": view, "diff": diff}))
         env = dict(os.environ, PRE_MERGE_GH=str(self.gh), FAKE_PR=str(fixture))
@@ -161,6 +164,58 @@ class PreMergeCheck(unittest.TestCase):
         body = f"Fixes o/r#1\nresolved #2\nRefs #3, #4\n\n{unit_line()}\n"
         code, out = self.run_check(body=body)
         self.assertEqual(code, 0, out)
+
+    def test_url_refs_count_as_issues(self):
+        for line in ("Closes #1, closes https://github.com/o/r/issues/2",
+                     "Closes https://github.com/o/r/issues/1 and https://github.com/o/r/issues/2"):
+            code, out = self.run_check(body=f"{line}\n\n{unit_line()}\n")
+            self.assertEqual(code, 1, line + out)
+            self.assertIn("one closing keyword", out)
+        code, out = self.run_check(body=f"Closes https://github.com/o/r/issues/1\n\n{unit_line()}\n")
+        self.assertEqual(code, 0, out)
+
+    def test_commit_message_closing_keywords(self):
+        code, out = self.run_check(messages=["Closes #1, #2"])
+        self.assertEqual(code, 1, out)
+        self.assertIn("commit", out)
+        self.assertIn("one closing keyword", out)
+        code, out = self.run_check(messages=["Closes #1\nCloses #2\nRefs #3, #4"])
+        self.assertEqual(code, 0, out)
+
+    def test_added_line_starting_plus_plus_is_not_a_header(self):
+        lines = ["x = 1", "++ b/other.py", f"# {self.word}"]
+        code, out = self.run_check(diff=diff_of("src/a.py", lines), stat=(1, 3, 0),
+                                   body=f"Closes #1\n\n{unit_line(adds=3)}\n")
+        self.assertEqual(code, 1, out)
+        self.assertIn("src/a.py:3", out)
+        self.assertNotIn("other.py", out)
+
+    def test_missing_gitleaks_exits_2(self):
+        loader = importlib.machinery.SourceFileLoader(
+            "tool_under_test", str(self.tree / "harness" / "tools" / "pre_merge_check"))
+        spec = importlib.util.spec_from_loader("tool_under_test", loader)
+        tool = importlib.util.module_from_spec(spec)
+        loader.exec_module(tool)
+        self.addCleanup(sys.path.remove, str(self.tree / "harness" / "tools"))
+        real_run = subprocess.run
+
+        def fake_run(command, *args, **kwargs):
+            if isinstance(command, list) and command[-1:] == ["version"]:
+                raise FileNotFoundError(command[0])  # the gitleaks lookup only
+            return real_run(command, *args, **kwargs)
+
+        view = {"title": "t", "body": f"Closes #1\n\n{unit_line()}\n", "additions": 2,
+                "deletions": 0, "changedFiles": 1,
+                "commits": [{"oid": "0" * 40, "messageHeadline": "c", "messageBody": ""}]}
+        fixture = self.tmp / "pr.json"
+        fixture.write_text(json.dumps({"view": view, "diff": diff_of("src/a.py", ["x = 1", "y = 2"])}))
+        err = io.StringIO()
+        env = {"PRE_MERGE_GH": str(self.gh), "FAKE_PR": str(fixture)}
+        with mock.patch.dict(os.environ, env), mock.patch.object(subprocess, "run", fake_run), \
+                contextlib.redirect_stderr(err):
+            code = tool.main(["--skip-tests", "7"])
+        self.assertEqual(code, 2, err.getvalue())
+        self.assertIn("gitleaks is not available", err.getvalue())
 
     def test_gh_failure_exits_non_zero(self):
         code, out = self.run_check(fail=True)
