@@ -1,0 +1,13 @@
+Language: {language_name}.
+
+{task_text}
+
+## Environment
+
+Toolchain: {toolchain}.
+{build_run}
+Installed packages (offline; nothing else can be installed): {packages}.
+{also_installed}
+## Answer form
+
+Reply with one complete program, in one single fenced code block whose opening line is ```{fence}. The program must be one source file: it is saved as `{entry_file}` and built and run exactly as described above. Do not split it over several files or several code blocks. The code in the block is used exactly as written, with no edits, so it must compile (where applicable) and run as it stands. Anything outside the code block is ignored.

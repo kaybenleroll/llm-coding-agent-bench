@@ -1,0 +1,46 @@
+# Harness
+
+Runs one model through the tasks, one attempt at a time, and marks each program. Python 3.11 or newer, standard library only. Programs run only inside the containers (see [../containers/README.md](../containers/README.md)); the harness itself needs a plain `http://` endpoint (HTTPS is issue #2).
+
+## Parts
+
+| File | What it does |
+|---|---|
+| `run.py` | The run loop: prompt, request, extract the program, mark it, save the records |
+| `prompt.py`, `templates/single_shot_v2.txt`, `languages.json` | Build the prompt from a task text and a language |
+| `tasks.json` | The task registry: text file, test folder, test version, levels, which test files each level is marked on |
+| `client.py` | One streaming chat request. No retries. A failed request is an endpoint error |
+| `extract.py` | Takes the program out of the answer |
+| `grade.py` | Compiles and runs a program in the container and compares its output byte for byte |
+| `timing.py`, `limits.py` | Program time as recorded by the timer in the container; published limits and the limit used on a machine |
+| `testfiles.py`, `tools/fetch_tests` | Download the test archive and check every file against the list in git |
+| `trusted.py` | The trusted table (task, level, language): whether the marking of that combination has been checked |
+| `archive.py` | Attempt records: one sealed JSON file per attempt |
+| `tools/` | `time_machine`, `measure_limits`, `check_text`, `fetch_tests` |
+
+## Prompt
+
+A prompt is a line naming the language, the task text (the common block and the block for the level), a short description of the environment (toolchain, how a program is built and run, the libraries on offer) and the form of the answer, filled into the template. The text of each task is in `../tasks/T<n>/SPEC.md`; only the marked blocks are read. The request asks for one source file in a single code block.
+
+## Marking
+
+Statuses of a test: `pass`, `wrong-answer`, `over-limit`, `timeout`, `crash`, `oom`, `no-result`, `compile-error`. Only a program that exits with status 0, prints exactly the expected bytes and finishes within the limit passes. A wrong answer whose output is right apart from formatting is flagged `format_only`, and still fails.
+
+Levels nest or not by task (`rung_policy` in `tasks.json`): with `own`, a program for level r is marked on the files of level r; with `nested`, on the files of levels 0 to r. Each file keeps the limit of its own level. Test files are named `r<level>_<group>_<number>`, where the group is edge, small, medium or large, and the marking records the share passed in each group.
+
+A run that stops half way is safe to start again. If an attempt has a record but no marking, only the marking is redone.
+
+## Records
+
+Each attempt record holds the prompt, the settings sent, the raw answer, the extracted program, token counts and timings, the trusted flag, and the versions it was made with: the test version, a fingerprint of the published limits, the machine factor, the container version and a fingerprint of the prompt. Each run also writes a summary. The record of an endpoint error is never marked.
+
+Exit codes of `run.py`: 0 done, 2 usage error or corrupt archive or test files that do not match the list, 3 the gate command failed, 4 the warm-up request failed, 5 too many endpoint errors in a row.
+
+## Tests
+
+    python3 -m unittest discover -s harness/tests -p 'test_harness.py'
+    python3 -m unittest discover -s harness/tests -p 'test_grade.py'
+    python3 -m unittest discover -s harness/tests -p 'test_testfiles.py'
+    python3 -m unittest discover -s harness/tests -p 'test_trusted.py'
+
+The container and timing tests are described in [../containers/README.md](../containers/README.md). Tests that need an image are skipped when the image is missing. `tests/tiny_task/` is a small task with good, wrong, slow and crashing programs, used by the tests.

@@ -1,0 +1,96 @@
+{
+ "trusted": {
+  "recurrence": {
+   "0": {
+    "python": "yes",
+    "go": "no",
+    "rust": "no",
+    "typescript": "yes",
+    "cpp": "no"
+   },
+   "1": {
+    "python": "yes",
+    "go": "no",
+    "rust": "no",
+    "typescript": "yes",
+    "cpp": "no"
+   },
+   "2": {
+    "python": "yes",
+    "go": "yes",
+    "rust": "no",
+    "typescript": "yes",
+    "cpp": "yes"
+   }
+  },
+  "aggregation": {
+   "0": {
+    "python": "yes",
+    "go": "no",
+    "rust": "no",
+    "typescript": "yes",
+    "cpp": "no"
+   },
+   "1": {
+    "python": "yes",
+    "go": "no",
+    "rust": "no",
+    "typescript": "yes",
+    "cpp": "no"
+   },
+   "2": {
+    "python": "yes",
+    "go": "no",
+    "rust": "no",
+    "typescript": "yes",
+    "cpp": "no"
+   }
+  },
+  "orderbook": {
+   "0": {
+    "python": "yes",
+    "go": "no",
+    "rust": "no",
+    "typescript": "yes",
+    "cpp": "no"
+   },
+   "1": {
+    "python": "yes",
+    "go": "no",
+    "rust": "no",
+    "typescript": "yes",
+    "cpp": "no"
+   },
+   "2": {
+    "python": "yes",
+    "go": "no",
+    "rust": "no",
+    "typescript": "yes",
+    "cpp": "yes"
+   }
+  },
+  "graph": {
+   "0": {
+    "python": "yes",
+    "go": "no",
+    "rust": "no",
+    "typescript": "yes",
+    "cpp": "no"
+   },
+   "1": {
+    "python": "yes",
+    "go": "no",
+    "rust": "no",
+    "typescript": "yes",
+    "cpp": "no"
+   },
+   "2": {
+    "python": "yes",
+    "go": "no",
+    "rust": "no",
+    "typescript": "yes",
+    "cpp": "no"
+   }
+  }
+ }
+}

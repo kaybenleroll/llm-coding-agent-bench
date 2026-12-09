@@ -1,0 +1,7 @@
+{
+  "_comment": "Task registry. spec: file with COMMON/RUNG markers. tests_version: version of the test files (the file list that is checked before a run); tests_dir: test files r<rung>_<group>_<idx>.in/.out in a git-ignored folder, downloaded for the test version. rung_policy: own = a solution to rung r is graded on rung r files only; nested = graded on the files of rungs 0..r. Time limits are in one file, not here (harness/limits.py).",
+  "recurrence": {"spec": "tasks/T1/SPEC.md", "tests_dir": "tests/T1", "tests_version": "1", "rungs": [0, 1, 2], "rung_policy": "own"   },
+  "aggregation":{"spec": "tasks/T2/SPEC.md", "tests_dir": "tests/T2", "tests_version": "1", "rungs": [0, 1, 2], "rung_policy": "nested"},
+  "orderbook":  {"spec": "tasks/T3/SPEC.md", "tests_dir": "tests/T3", "tests_version": "1", "rungs": [0, 1, 2], "rung_policy": "nested"},
+  "graph":      {"spec": "tasks/T4/SPEC.md", "tests_dir": "tests/T4", "tests_version": "1", "rungs": [0, 1, 2], "rung_policy": "nested"}
+}

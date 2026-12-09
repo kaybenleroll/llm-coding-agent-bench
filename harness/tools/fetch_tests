@@ -1,0 +1,49 @@
+#!/usr/bin/env -S python3 -I
+"""Download the test files for the current test version, or check the ones already here.
+
+    harness/tools/fetch_tests [--list tasks/tests.json] [--dest tests] [--url URL]
+    harness/tools/fetch_tests --check [--list tasks/tests.json] [--dest tests]
+
+The archive is unpacked and every file is checked against the sha256 in the list before it replaces the folder.
+--check only compares the folder with the list. Exit status: 0 the files match, 2 they do not or could not be fetched.
+"""
+
+import argparse
+import json
+import sys
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+REPO = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(REPO / "harness"))
+import testfiles  # noqa: E402
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__.split("\n", 1)[0])
+    parser.add_argument("--list", default=str(REPO / "tasks" / "tests.json"), help="the file list")
+    parser.add_argument("--dest", default=str(REPO / "tests"), help="the folder for the test files")
+    parser.add_argument("--url", help="use this archive instead of archive_url in the list (https://, http:// or file://)")
+    parser.add_argument("--tasks-file", default=str(REPO / "harness" / "tasks.json"), help="the task registry")
+    parser.add_argument("--check", action="store_true", help="check the folder, download nothing")
+    args = parser.parse_args(argv)
+    try:
+        listing = testfiles.load_list(args.list)
+        with open(args.tasks_file, encoding="utf-8") as fh:
+            registry = json.load(fh)
+        versions = {Path(t["tests_dir"]).name: t.get("tests_version")
+                    for k, t in registry.items() if not k.startswith("_")}
+        testfiles.check_versions(listing, versions)
+        if args.check:
+            testfiles.verify(listing, args.dest)
+        else:
+            testfiles.fetch(listing, args.dest, args.url)
+    except (OSError, ValueError) as exc:
+        print("fetch_tests: %s" % exc, file=sys.stderr)
+        return 2
+    print("test files, version %s: every file matches the list" % listing["tests_version"])
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

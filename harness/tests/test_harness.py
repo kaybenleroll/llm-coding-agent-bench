@@ -1,0 +1,479 @@
+"""Harness tests (stdlib unittest, mock server only). Run: python3 -I harness/tests/test_harness.py
+Work files go to .scratch/harness-tests/. The sandbox end-to-end test needs podman and the python image of the
+current container version (containers/build python); it is skipped otherwise."""
+import json
+import os
+import shutil
+import socket
+import subprocess
+import sys
+import time
+import unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+HARNESS = os.path.dirname(HERE)
+sys.path.insert(0, HARNESS)
+sys.path.insert(0, HERE)
+import archive as A      # noqa: E402
+import client as C       # noqa: E402
+import extract as X      # noqa: E402
+import limits as L       # noqa: E402
+import prompt as P       # noqa: E402
+import run as R          # noqa: E402
+from mock_server import MockServer   # noqa: E402
+
+WORK = os.path.join(P.REPO, ".scratch", "harness-tests")
+TINY = os.path.join(HERE, "tiny_task")
+GOOD = "import sys\nprint(sum(int(x) for x in sys.stdin.read().split()))\n"
+WRONG = "print(0)\n"
+
+
+def fence(code, tag="python"):
+    return "Here you go.\n\n```%s\n%s```\n" % (tag, code)
+
+
+def have_sandbox():
+    if shutil.which("podman") is None:
+        return False
+    version = subprocess.run([os.path.join(P.REPO, "containers", "fingerprint")], capture_output=True, text=True)
+    if version.returncode != 0:
+        return False
+    image = "localhost/coding-sandbox-python:" + version.stdout.strip()[:12]
+    return subprocess.run(["podman", "image", "exists", image], capture_output=True).returncode == 0
+
+
+class PromptTests(unittest.TestCase):
+    def test_all_real_specs_all_languages(self):
+        tasks = P.load_tasks()
+        for name, t in tasks.items():
+            self.assertTrue(os.path.exists(t["spec"]), t["spec"])
+            for lang in P.load_languages():
+                for rung in t["rungs"]:
+                    p = P.build_prompt(t["spec"], rung, lang)["prompt"]
+                    self.assertTrue(p.startswith("Language: %s." % P.load_languages()[lang]["name"]))
+                    self.assertNotIn("Part B", p)
+                    self.assertNotIn("oracle", p.lower())
+                    self.assertNotIn("Harness notes", p)
+                    self.assertNotIn("Use only your language's standard library", p)
+                    self.assertNotIn("Use only\nyour language", p)
+                    self.assertEqual(p.count("You may use your language's standard library and the packages listed with this task."), 1)
+                    self.assertIn("```" + P.load_languages()[lang]["fence"], p)
+
+    def test_packages_toolchain_and_no_part_b_leak(self):
+        r = P.build_prompt(os.path.join(TINY, "SPEC.md"), 0, "python")
+        p = r["prompt"]
+        for s in ("numpy 2.5.5", "sortedcontainers 2.4.0", "CPython 3.14.8", "python solution.py", "one single fenced code block"):
+            self.assertIn(s, p)
+        self.assertNotIn("SECRET-RATIONALE", p)
+        self.assertNotIn("larger sums", p)           # only the requested rung
+        self.assertNotIn("Use only your language's standard library", p)
+        self.assertNotIn("spec_edits", r)
+        self.assertEqual(p.count("You may use your language's standard library and the packages listed with this task."), 1)
+
+    def test_hash_stable_and_sensitive(self):
+        a = P.build_prompt(os.path.join(TINY, "SPEC.md"), 0, "go")
+        b = P.build_prompt(os.path.join(TINY, "SPEC.md"), 0, "go")
+        c = P.build_prompt(os.path.join(TINY, "SPEC.md"), 1, "go")
+        self.assertEqual(a["prompt_sha256"], b["prompt_sha256"])
+        self.assertNotEqual(a["prompt_sha256"], c["prompt_sha256"])
+        self.assertEqual(len(a["template_sha256"]), 64)
+
+    def test_languages_match_packages_json(self):
+        with open(os.path.join(P.REPO, "containers", "packages.json"), encoding="utf-8") as fh:
+            installed = {k: v for k, v in json.load(fh).items() if not k.startswith("_") and k != "container_version"}
+        languages = P.load_languages()
+        self.assertEqual(sorted(languages), sorted(installed))
+        for lang, L in languages.items():
+            self.assertEqual(L["toolchain"], installed[lang]["toolchain"], lang)
+            self.assertEqual(L["also_installed"], [], lang)
+            self.assertEqual(len(L["packages"]), len(installed[lang]["packages"]), lang)
+            for given, want in zip(L["packages"], installed[lang]["packages"]):
+                # a prompt entry is the name and version of the image, and may add a hint after it
+                self.assertTrue(given == want or given.startswith(want + " ("), "%s: %r is not %r" % (lang, given, want))
+
+    def test_unknown_language(self):
+        with self.assertRaises(ValueError):
+            P.build_prompt(os.path.join(TINY, "SPEC.md"), 0, "cobol")
+
+
+class ExtractTests(unittest.TestCase):
+    def ex(self, text, lang="python"):
+        return X.extract(text, lang)
+
+    def test_single_block(self):
+        r = self.ex(fence("print(1)\n"))
+        self.assertEqual((r["status"], r["branch"], r["code"]), ("ok", "last-lang-match", "print(1)\n"))
+
+    def test_last_matching_block_wins_and_code_untouched(self):
+        t = "```python\nprint(1)\n```\ntext\n```py\n  print( 2 )  \n\n```\n```bash\nls\n```\n"
+        r = self.ex(t)
+        self.assertEqual(r["code"], "  print( 2 )  \n\n")
+        self.assertEqual((r["n_blocks"], r["n_matching"]), (3, 2))
+
+    def test_aliases(self):
+        for lang, tags in {"python": ["py", "Python", "python3"], "typescript": ["ts", "TypeScript"], "cpp": ["c++", "cpp", "cxx"],
+                           "rust": ["rs", "rust"], "go": ["go", "golang", "Golang"]}.items():
+            for tag in tags:
+                r = self.ex("```%s\ncode\n```\n" % tag, lang)
+                self.assertEqual(r["branch"], "last-lang-match", (lang, tag))
+
+    def test_info_string_decorations(self):
+        for info in ("python title=\"x\"", "{.python}", "Python:solution", "c++ {1}"):
+            lang = "cpp" if info.startswith("c++") else "python"
+            self.assertEqual(self.ex("```%s\nx\n```\n" % info, lang)["branch"], "last-lang-match", info)
+
+    def test_other_language_matching_only_fallback_largest(self):
+        t = "```\nshort\n```\n```text\nmuch longer text block here\n```\n```\nmedium one\n```\n"
+        r = self.ex(t)
+        self.assertEqual((r["branch"], r["code"]), ("largest-block", "medium one\n"))     # text block is excluded as non-code
+
+    def test_wrong_language_tag_is_fallback_not_match(self):
+        r = self.ex("```cpp\nint main(){}\n```\n", "python")
+        self.assertEqual((r["status"], r["branch"]), ("ok", "largest-block"))
+
+    def test_no_fence_and_empty(self):
+        self.assertEqual(self.ex("just prose")["branch"], "no-fence")
+        self.assertEqual(self.ex("")["branch"], "empty-answer")
+        self.assertEqual(self.ex(None)["status"], "no-code")
+        self.assertEqual(self.ex("```text\nonly output\n```\n")["branch"], "only-non-code-blocks")
+        self.assertEqual(self.ex("```python\n\n```\n")["branch"], "empty-block")
+
+    def test_unterminated(self):
+        r = self.ex("intro\n```python\nprint(1)\nprint(2")
+        self.assertEqual((r["status"], r["branch"], r["terminated"], r["code"]), ("ok", "unterminated-lang-match", False, "print(1)\nprint(2"))
+        r = self.ex("```\nabc\n")
+        self.assertEqual(r["branch"], "unterminated-largest")
+        # a terminated match beats a later unterminated one
+        r = self.ex("```python\nA\n```\n```python\nB")
+        self.assertEqual((r["branch"], r["code"]), ("last-lang-match", "A\n"))
+
+    def test_longer_fence_and_nested_backticks(self):
+        t = "````python\nx = '''\n```\n'''\n````\n"
+        self.assertEqual(self.ex(t)["code"], "x = '''\n```\n'''\n")
+        r = self.ex("~~~python\nprint(1)\n~~~\n")
+        self.assertEqual(r["code"], "print(1)\n")
+
+    def test_crlf_preserved(self):
+        r = self.ex("```python\r\nprint(1)\r\n```\r\n")
+        self.assertEqual(r["code"], "print(1)\r\n")
+
+    def test_multi_file(self):
+        t = "main.go:\n```go\npackage main\n```\nutil.go:\n```go\npackage main\n```\n"
+        r = self.ex(t, "go")
+        self.assertEqual((r["status"], r["branch"], r["code"]), ("multi-file", "multi-file", None))
+        self.assertEqual(r["labels"], ["main.go", "util.go"])
+        t = "```rust\nfn main(){}\n```\n`Cargo.toml`:\n```toml\n[package]\n```\n"
+        self.assertEqual(self.ex(t, "rust")["status"], "ok")        # one label only (Cargo.toml): not enough on its own
+        t = "src/main.rs\n```rust\nfn main(){}\n```\nCargo.toml\n```toml\n[package]\n```\n"
+        self.assertEqual(self.ex(t, "rust")["status"], "multi-file")
+
+    def test_same_file_twice_is_a_revision(self):
+        t = "solution.py\n```python\nA\n```\nsolution.py (fixed)\n```python\nB\n```\n"
+        r = self.ex(t)
+        self.assertEqual((r["status"], r["code"]), ("ok", "B\n"))
+
+    def test_data_file_label_not_multi_file(self):
+        t = "input.txt\n```text\n1 2\n```\nsolution.py\n```python\nprint(1)\n```\n"
+        self.assertEqual(self.ex(t)["status"], "ok")
+
+    def test_reasoning_never_searched(self):
+        # extraction takes the answer only; reasoning is a separate argument the caller never passes
+        self.assertEqual(self.ex("", "python")["branch"], "empty-answer")
+
+
+class ClientTests(unittest.TestCase):
+    def test_body_fields(self):
+        b = C.build_body("m", "p", 100, 7)
+        self.assertIs(b["cache_prompt"], False)
+        self.assertEqual((b["seed"], b["max_tokens"], b["stream"]), (7, 100, True))
+        self.assertNotIn("temperature", b)
+        self.assertNotIn("chat_template_kwargs", b)
+        self.assertEqual(C.build_body("m", "p", 1, 1, 0.3)["temperature"], 0.3)
+
+    def test_stream_ok_with_reasoning_and_timings(self):
+        with MockServer() as s:
+            s.script = [{"reasoning": "think think", "content": "answer", "usage": {
+                "prompt_tokens": 11, "completion_tokens": 9, "completion_tokens_details": {"reasoning_tokens": 4}}}]
+            r = C.stream_chat(s.base_url, C.build_body("m", "p", 10, 1), 30)
+        self.assertEqual((r["content"], r["reasoning"], r["finish_reason"]), ("answer", "think think", "stop"))
+        self.assertIsNotNone(r["ttft_s"])
+        self.assertLessEqual(r["ttft_s"], r["ttft_content_s"])
+        self.assertEqual(C.token_counts(r), (11, 9, 4, "usage"))
+        self.assertEqual(C.speed_summary(r["timings"])["decode_tok_s"], 20.0)
+        self.assertIsNone(r["error"])
+
+    def test_http_error_and_truncated_stream(self):
+        with MockServer() as s:
+            s.script = [{"status": 500}, {"content": "partial", "drop": True}]
+            r1 = C.stream_chat(s.base_url, C.build_body("m", "p", 10, 1), 30)
+            r2 = C.stream_chat(s.base_url, C.build_body("m", "p", 10, 1), 30)
+        self.assertIn("HTTP 500", r1["error"])
+        self.assertIn("truncated", r2["error"])
+        self.assertEqual(r2["content"], "partial")
+
+    def test_refused_connection_is_an_endpoint_error_and_does_not_hang(self):
+        with socket.socket() as probe:               # a local port that was free a moment ago, and is closed now
+            probe.bind(("127.0.0.1", 0))
+            port = probe.getsockname()[1]
+        started = time.monotonic()
+        r = C.stream_chat("http://127.0.0.1:%d/v1" % port, C.build_body("m", "p", 10, 1), 30, connect_s=5)
+        self.assertLess(time.monotonic() - started, 10)
+        self.assertIn("ConnectionRefusedError", r["error"])
+        self.assertIsNone(r["http_status"])
+        self.assertFalse(r["capped"])
+
+    def test_connection_that_never_opens_ends_at_the_connect_timeout(self):
+        started = time.monotonic()
+        r = C.stream_chat("http://127.0.0.1:1/v1", C.build_body("m", "p", 10, 1), 30, connect_s=1)
+        self.assertLess(time.monotonic() - started, 10)
+        self.assertIsNotNone(r["error"])
+
+    def test_cap_keeps_partial_output(self):
+        with MockServer() as s:
+            s.script = [{"endless": True}]
+            r = C.stream_chat(s.base_url, C.build_body("m", "p", 10, 1), 1.0)
+        self.assertTrue(r["capped"])
+        self.assertIsNone(r["error"])
+        self.assertTrue(r["content"].startswith("xxx"))
+        self.assertLess(r["wall_s"], 6)
+
+
+class RunBase(unittest.TestCase):
+    def setUp(self):
+        self.dir = os.path.join(WORK, self.id().split(".")[-1])
+        shutil.rmtree(self.dir, ignore_errors=True)
+        os.makedirs(self.dir)
+
+    def args(self, s, *extra, tasks="tiny", rungs="0", lang="python"):
+        return ["--base-url", s.base_url, "--model", "mock/model:1", "--tasks", tasks, "--languages", lang, "--rungs", rungs,
+                "--repeats", "1", "--archive", self.dir, "--tasks-file", os.path.join(TINY, "tasks.json"), "--cap-s", "30",
+                "--no-grade"] + list(extra)
+
+    def rec(self, rung=0, rep=1, task="tiny", lang="python"):
+        return A.load_verified(A.record_path(self.dir, "mock/model:1", task, lang, rung, rep))
+
+
+class RunTests(RunBase):
+    def test_record_fields_and_request_settings(self):
+        with MockServer() as s:
+            s.script = [{"content": "OK"}, {"reasoning": "hmm", "content": fence(GOOD)}]
+            self.assertEqual(R.main(self.args(s, "--max-tokens", "999", "--seed-base", "50")), 0)
+            warm, req = s.requests
+        self.assertEqual(warm["messages"][0]["content"], R.WARMUP_PROMPT)
+        self.assertIs(req["cache_prompt"], False)
+        self.assertEqual((req["seed"], req["max_tokens"]), (51, 999))
+        self.assertNotIn("temperature", req)
+        self.assertNotIn("chat_template_kwargs", req)
+        r = self.rec()
+        for k in ("harness_version", "prompt", "prompt_sha256", "template_sha256", "raw_answer", "reasoning_text", "code", "settings",
+                  "seed", "model", "started_utc", "finished_utc", "tokens", "ttft_s", "wall_s", "capped", "extraction", "record_sha256",
+                  "timings", "thinking", "outcome"):
+            self.assertIn(k, r)
+        self.assertEqual(r["prompt_sha256"], P.sha256_text(r["prompt"]))
+        self.assertEqual(r["code"], GOOD)
+        self.assertEqual(r["extraction"]["branch"], "last-lang-match")
+        self.assertEqual(r["reasoning_text"], "hmm")
+        self.assertTrue(r["thinking"]["reasoning_content_seen"])
+        self.assertFalse(r["thinking"]["control_sent"])
+        self.assertIsNone(r["settings"]["temperature_sent"])
+        self.assertEqual(r["tokens"]["prompt"], 10)
+        self.assertEqual(r["outcome"], "ok")
+        self.assertFalse(r["capped"])
+        # warm-up is archived separately and is not an attempt
+        names = os.listdir(os.path.join(self.dir, "mock_model_1"))
+        self.assertTrue(any(n.startswith("warmup-") for n in names))
+
+    def test_run_record_holds_the_versions_and_is_stable(self):
+        limits_file = os.path.join(TINY, "limits.json")
+        container = subprocess.run([os.path.join(P.REPO, "containers", "fingerprint")], capture_output=True, text=True).stdout.strip()
+        with MockServer() as s:
+            s.default = {"content": fence(GOOD)}
+            R.main(self.args(s, "--no-warmup", "--rungs", "0,1", "--limits-json", limits_file, "--machine-factor", "1.25"))
+        first, second = self.rec(0)["versions"], self.rec(1)["versions"]
+        self.assertEqual(first, second)
+        self.assertEqual(first, {"test_version": "tiny-1", "limits_sha256": L.fingerprint(limits_file),
+                                 "container_version": container, "machine_factor": 1.25})
+        self.assertEqual(len(first["container_version"]), 64)
+        self.assertEqual(self.rec(0)["prompt_sha256"], P.sha256_text(self.rec(0)["prompt"]))
+        summaries = [n for n in os.listdir(os.path.join(self.dir, "mock_model_1")) if n.startswith("run-")]
+        self.assertEqual(len(summaries), 1)
+        summary = A.load_verified(os.path.join(self.dir, "mock_model_1", summaries[0]))
+        self.assertEqual(summary["versions"]["limits_sha256"], first["limits_sha256"])
+        self.assertEqual(summary["versions"]["test_versions"], {"tiny": "tiny-1"})
+
+    def test_no_limits_file_leaves_its_fingerprint_empty(self):
+        with MockServer() as s:
+            s.default = {"content": fence(GOOD)}
+            R.main(self.args(s, "--no-warmup", "--limits-json", os.path.join(self.dir, "none.json")))
+        self.assertIsNone(self.rec()["versions"]["limits_sha256"])
+        self.assertEqual(self.rec()["versions"]["machine_factor"], 1.0)
+
+    def test_temperature_recorded(self):
+        with MockServer() as s:
+            s.default = {"content": fence(GOOD)}
+            R.main(self.args(s, "--temperature", "0.6", "--no-warmup"))
+            self.assertEqual(s.requests[0]["temperature"], 0.6)
+        self.assertEqual(self.rec()["settings"]["temperature_sent"], 0.6)
+
+    def test_capped_attempt(self):
+        with MockServer() as s:
+            s.script = [{"endless": True}]
+            self.assertEqual(R.main(self.args(s, "--no-warmup", "--cap-s", "1")), 0)
+        r = self.rec()
+        self.assertTrue(r["capped"])
+        self.assertEqual(r["outcome"], "capped")
+        self.assertTrue(r["raw_answer"].startswith("xxx"))
+        self.assertEqual(r["extraction"]["status"], "no-code")
+        self.assertTrue(os.path.exists(A.grade_path(A.record_path(self.dir, "mock/model:1", "tiny", "python", 0, 1))) is False)
+
+    def test_error_record_and_no_retry(self):
+        with MockServer() as s:
+            s.script = [{"status": 500}]
+            self.assertEqual(R.main(self.args(s, "--no-warmup")), 0)
+            n = len(s.requests)
+            r = self.rec()
+            self.assertEqual(r["outcome"], R.ENDPOINT_ERROR)
+            self.assertEqual(r["extraction"]["branch"], R.ENDPOINT_ERROR)
+            self.assertIn("HTTP 500", r["error"]["message"])
+            g = A.load_verified(A.grade_path(A.record_path(self.dir, "mock/model:1", "tiny", "python", 0, 1)))
+            self.assertEqual((g["status"], g["reason"]), ("not-graded", R.ENDPOINT_ERROR))
+            self.assertEqual(R.main(self.args(s, "--no-warmup")), 0)       # second run: the error record counts, no retry
+            self.assertEqual(len(s.requests), n)
+
+    def test_consecutive_errors_abort(self):
+        with MockServer() as s:
+            s.default = {"status": 500}
+            rc = R.main(self.args(s, "--no-warmup", "--rungs", "0,1", "--repeats", "3"))
+            self.assertEqual(rc, 5)
+            self.assertEqual(len(s.requests), 3)
+
+    def test_resume_skips_existing(self):
+        with MockServer() as s:
+            s.default = {"content": fence(GOOD)}
+            R.main(self.args(s, "--no-warmup", "--rungs", "0,1"))
+            self.assertEqual(len(s.requests), 2)
+            R.main(self.args(s, "--no-warmup", "--rungs", "0,1"))
+            self.assertEqual(len(s.requests), 2)
+            R.main(self.args(s, "--no-warmup", "--rungs", "0,1", "--repeats", "2"))
+            self.assertEqual(len(s.requests), 4)
+
+    def test_checksum_verification(self):
+        with MockServer() as s:
+            s.default = {"content": fence(GOOD)}
+            R.main(self.args(s, "--no-warmup"))
+            path = A.record_path(self.dir, "mock/model:1", "tiny", "python", 0, 1)
+            rec = A.read_json(path)
+            self.assertTrue(A.verify(rec))
+            rec["code"] = "tampered"
+            self.assertFalse(A.verify(rec))
+            A.write_json_atomic(path, rec)
+            with self.assertRaises(ValueError):
+                A.load_verified(path)
+            n = len(s.requests)
+            self.assertEqual(R.main(self.args(s, "--no-warmup")), 2)       # corrupt record: abort, never overwrite
+            self.assertEqual(len(s.requests), n)
+            self.assertEqual(A.read_json(path)["code"], "tampered")
+
+    def test_gate_failure_aborts_cleanly(self):
+        with MockServer() as s:
+            self.assertEqual(R.main(self.args(s, "--gate-cmd", "false")), 3)
+            self.assertEqual(s.requests, [])
+            self.assertFalse(os.path.exists(A.record_path(self.dir, "mock/model:1", "tiny", "python", 0, 1)))
+            self.assertEqual(R.main(self.args(s, "--gate-cmd", "true", "--no-warmup")), 0)
+            self.assertEqual(len(s.requests), 1)
+
+    def test_gate_between_attempts(self):
+        marker = os.path.join(self.dir, "gate-count")
+        gate = "sh -c 'echo x >> %s; test $(wc -l < %s) -lt 2'" % (marker, marker)
+        with MockServer() as s:
+            rc = R.main(self.args(s, "--gate-cmd", gate, "--no-warmup", "--rungs", "0,1"))
+            self.assertEqual(rc, 3)
+            self.assertEqual(len(s.requests), 1)           # first attempt ran, the gate stopped the second
+
+    def test_warmup_failure(self):
+        with MockServer() as s:
+            s.script = [{"status": 500}]
+            self.assertEqual(R.main(self.args(s)), 4)
+            self.assertEqual(len(s.requests), 1)
+
+    def test_dry_run_no_network(self):
+        rc = R.main(["--base-url", "http://127.0.0.1:1/v1", "--model", "m", "--tasks", "tiny", "--languages", "python,go",
+                     "--rungs", "0,1", "--repeats", "2", "--archive", self.dir, "--tasks-file", os.path.join(TINY, "tasks.json"),
+                     "--dry-run"])
+        self.assertEqual(rc, 0)
+
+    def test_rung_policy(self):
+        tests = os.path.join(TINY, "tests")
+        self.assertEqual(R.select_test_names(tests, 0, "nested"), ["r0_a", "r0_b"])
+        self.assertEqual(R.select_test_names(tests, 1, "nested"), ["r0_a", "r0_b", "r1_a"])
+        self.assertEqual(R.select_test_names(tests, 1, "own"), ["r1_a"])
+        tasks = P.load_tasks()
+        self.assertEqual(tasks["recurrence"]["rung_policy"], "own")
+        for t in ("aggregation", "orderbook", "graph"):
+            self.assertEqual(tasks[t]["rung_policy"], "nested")
+            self.assertEqual(os.path.dirname(os.path.dirname(tasks[t]["spec"])), os.path.join(P.REPO, "tasks"))
+
+    def test_multi_file_not_graded(self):
+        with MockServer() as s:
+            s.default = {"content": "a.py\n```python\nA\n```\nb.py\n```python\nB\n```\n"}
+            R.main(self.args(s, "--no-warmup", "--no-grade"))
+        self.assertEqual(self.rec()["extraction"]["status"], "multi-file")
+
+
+@unittest.skipUnless(have_sandbox(), "needs podman and localhost/coding-sandbox-python:1")
+class EndToEnd(RunBase):
+    def args(self, s, *extra, **kw):
+        base = super().args(s, *extra, **kw)
+        base.remove("--no-grade")
+        return base + ["--limits-json", os.path.join(TINY, "limits.json")]
+
+    def test_graded_through_sandbox(self):
+        with MockServer() as s:
+            s.default = {"reasoning": "sum them", "content": fence(GOOD)}
+            self.assertEqual(R.main(self.args(s, "--no-warmup", rungs="0,1")), 0)
+        for rung, n in ((0, 2), (1, 3)):
+            rec = self.rec(rung)
+            g = A.load_verified(A.grade_path(A.record_path(self.dir, "mock/model:1", "tiny", "python", rung, 1)))
+            self.assertEqual(g["status"], "graded")
+            self.assertTrue(g["all_pass"], g)
+            self.assertEqual(len(g["test_files"]), n)
+            self.assertEqual(g["summary"]["grader_version"], "3")
+            self.assertEqual(g["attempt_record_sha256"], rec["record_sha256"])
+
+    def test_each_file_is_judged_by_its_own_levels_limit_and_the_factor_is_saved(self):
+        with MockServer() as s:
+            s.default = {"content": fence(GOOD)}
+            self.assertEqual(R.main(self.args(s, "--no-warmup", "--machine-factor", "1.5", rungs="1")), 0)
+        g = A.load_verified(A.grade_path(A.record_path(self.dir, "mock/model:1", "tiny", "python", 1, 1)))
+        self.assertEqual({t["test"]: (t["published_s"], t["limit_s"]) for t in g["tests"]},
+                         {"r0_a": (2.0, 3.0), "r0_b": (2.0, 3.0), "r1_a": (6.0, 9.0)})
+        self.assertEqual(g["machine_factor"], 1.5)
+        self.assertEqual(g["group_shares"], {"a": {"pass": 2, "total": 2, "share": 1.0},
+                                             "b": {"pass": 1, "total": 1, "share": 1.0}})
+
+    def test_a_missing_limit_is_a_grade_error_not_a_model_failure(self):
+        with MockServer() as s:
+            s.default = {"content": fence(GOOD, "go")}
+            self.assertEqual(R.main(self.args(s, "--no-warmup", lang="rust")), 0)
+        g = A.load_verified(A.grade_path(A.record_path(self.dir, "mock/model:1", "tiny", "rust", 0, 1)))
+        self.assertEqual(g["status"], "grade-error")
+        self.assertIn("no limit for tiny, level 0, rust", g["reason"])
+
+    def test_wrong_answer_graded_and_grade_only_resume(self):
+        with MockServer() as s:
+            s.default = {"content": fence(WRONG)}
+            self.assertEqual(R.main(self.args(s, "--no-warmup", "--no-grade")[:-2] + ["--no-grade"]), 0)
+            gp = A.grade_path(A.record_path(self.dir, "mock/model:1", "tiny", "python", 0, 1))
+            self.assertFalse(os.path.exists(gp))
+            n = len(s.requests)
+            self.assertEqual(R.main(self.args(s, "--no-warmup")), 0)       # grade only: no new request
+            self.assertEqual(len(s.requests), n)
+        g = A.load_verified(gp)
+        self.assertEqual((g["status"], g["all_pass"]), ("graded", False))
+        self.assertEqual(g["summary"]["wrong-answer"], 2)
+        self.assertEqual(g["group_shares"], {"a": {"pass": 0, "total": 1, "share": 0.0},
+                                             "b": {"pass": 0, "total": 1, "share": 0.0}})
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=1)
