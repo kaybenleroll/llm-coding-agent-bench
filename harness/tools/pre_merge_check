@@ -1,0 +1,276 @@
+#!/usr/bin/env -S python3 -I
+"""Check a pull request before it is merged. Run from the maintainer's machine only.
+
+    harness/tools/pre_merge_check [--full] [--repo OWNER/NAME] PR_NUMBER
+
+Fetches the PR with `gh`, then checks, reusing the pre-push hook's code:
+  - the private words and the leave-out list, on the diff, title, body and
+    commit messages (file:line and list line only; no private word is shown);
+  - check_text on the title and body;
+  - gitleaks on the diff, title, body and commit messages;
+  - the diff against the PR's own file and line totals (an empty or
+    mismatched diff fails), the `Unit size:` line of the body against that
+    stat, and, for every PR, one closing keyword and one issue per line;
+  - the fast harness tests (--full adds test_timing, about 7 minutes).
+
+Exit status: 0 clean, 1 something found, 2 the check could not be completed
+(for example a private list is missing). It does not replace the independent
+read-only subagent review of the diff and text.
+
+Set PRE_MERGE_GH to use another `gh` program (the tests do).
+"""
+
+import argparse
+import importlib.machinery
+import importlib.util
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parent.parent
+sys.path.insert(0, str(HERE))
+import secretcheck  # noqa: E402
+from secretcheck import CheckError  # noqa: E402
+
+FAST_TESTS = ("test_trusted.py", "test_testfiles.py", "test_grade.py", "test_harness.py")
+FULL_TESTS = ("test_timing.py",)
+MAX_SHOWN = 100
+CLOSING_WORD = re.compile(r"\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\b", re.IGNORECASE)
+ISSUE_REF = re.compile(r"(?:[\w.-]+/[\w.-]+)?#[0-9]+")
+UNIT_SIZE = re.compile(r"^\s*Unit size:\s*(\d+) files?, \+(\d+)/-(\d+)\s*$", re.MULTILINE)
+
+
+def load_hook():
+    """The pre-push hook's own Gitleaks class (the file has no .py suffix)."""
+    path = ROOT / ".githooks" / "pre-push"
+    loader = importlib.machinery.SourceFileLoader("pre_push_hook", str(path))
+    spec = importlib.util.spec_from_loader("pre_push_hook", loader)
+    module = importlib.util.module_from_spec(spec)
+    try:
+        loader.exec_module(module)
+    except OSError:
+        raise CheckError("cannot load .githooks/pre-push") from None
+    return module
+
+
+def gh(*args):
+    command = os.environ.get("PRE_MERGE_GH", "gh")
+    try:
+        result = subprocess.run([command, *args], capture_output=True, cwd=ROOT, timeout=300)
+    except (OSError, subprocess.TimeoutExpired):
+        raise CheckError("cannot run gh") from None
+    if result.returncode != 0:
+        raise CheckError(f"gh {args[0]} {args[1]} failed with status {result.returncode}")
+    return result.stdout
+
+
+def fetch(number, repo):
+    extra = ["-R", repo] if repo else []
+    try:
+        info = json.loads(gh("pr", "view", number, *extra, "--json",
+                             "title,body,commits,additions,deletions,changedFiles"))
+        commits = info["commits"]
+        for key in ("title", "body"):
+            if not isinstance(info[key], str):
+                raise TypeError
+        for key in ("additions", "deletions", "changedFiles"):
+            int(info[key])
+    except (ValueError, KeyError, TypeError):
+        raise CheckError("unexpected output from gh pr view") from None
+    diff = gh("pr", "diff", number, *extra).decode("utf-8", "surrogateescape")
+    messages = []
+    for commit in commits:
+        try:
+            messages.append((commit["oid"][:12], f"{commit['messageHeadline']}\n"
+                             f"{commit.get('messageBody') or ''}\n"))
+        except (KeyError, TypeError):
+            raise CheckError("unexpected commit data from gh pr view") from None
+    return info, diff, messages
+
+
+def diff_lines(diff):
+    """Yield (diff line index, file, line number in the new file or None)."""
+    name, line_no = "(diff header)", None
+    for index, text in enumerate(diff.split("\n")):
+        if text.startswith("diff --git "):
+            name, line_no = text.split(" b/", 1)[-1], None
+        elif text.startswith("+++ "):
+            if text[4:] != "/dev/null":
+                name = text[4:].removeprefix("b/")
+        elif text.startswith("@@"):
+            m = re.match(r"@@ -\d+(?:,\d+)? \+(\d+)", text)
+            line_no = int(m.group(1)) if m else None
+        elif line_no is not None and not text.startswith("-"):
+            yield index, name, line_no
+            line_no += 1
+            continue
+        yield index, name, None
+
+
+def check_diff(diff, findings, leave_out):
+    where = {i: (n, ln) for i, n, ln in diff_lines(diff)}
+    first = {}
+    for index in sorted(where):
+        first.setdefault(where[index][0], index + 1)
+    for name, start in first.items():
+        # A left-out file name is itself private: say where, not what.
+        findings.words_in_name(name, f"diff path at diff line {start}")
+        for what, list_line in leave_out.match_path(name):
+            findings.add(what, secretcheck.LEAVE_OUT_FILE, list_line,
+                         f"diff path at diff line {start}")
+
+    def place(view, offset):
+        index = view.count("\n", 0, offset)
+        name, line = where.get(index, ("diff", None))
+        if list(leave_out.match_path(name)):
+            name = "a left-out file"
+        return f"{name}:{line}" if line else f"{name} (diff line {index + 1})"
+
+    for view in secretcheck.text_views(diff.encode("utf-8", "surrogateescape")):
+        for list_line, offset in findings.words.search(view):
+            findings.add("private word", secretcheck.WORDS_FILE, list_line, place(view, offset))
+        for list_line, offset in leave_out.search_functions(view):
+            findings.add("left-out function name", secretcheck.LEAVE_OUT_FILE, list_line,
+                         place(view, offset))
+
+
+def check_unit_size(info, findings):
+    body = info["body"]
+    matches = UNIT_SIZE.findall(body)
+    if len(matches) != 1:
+        findings.note("PR body needs exactly one 'Unit size: <files> files, +<adds>/-<dels>' line")
+        return
+    stated = tuple(int(v) for v in matches[0])
+    real = (int(info["changedFiles"]), int(info["additions"]), int(info["deletions"]))
+    if stated != real:
+        findings.note("Unit size line does not match the diff: "
+                      f"body says {stated[0]} files, +{stated[1]}/-{stated[2]}; "
+                      f"diff is {real[0]} files, +{real[1]}/-{real[2]}")
+
+
+def check_closing(info, findings):
+    """Every PR: a closing keyword line holds one issue ref (a squash PR too)."""
+    for number, line in enumerate(info["body"].split("\n"), 1):
+        if CLOSING_WORD.search(line) and len(ISSUE_REF.findall(line)) > 1:
+            findings.note(f"PR body line {number}: one closing keyword and one issue per line")
+
+
+def check_diff_matches(info, diff):
+    """Fail closed on an empty diff or one that disagrees with the PR's own totals."""
+    if not diff.strip():
+        raise CheckError("gh pr diff returned an empty diff")
+    files = adds = dels = 0
+    in_hunk = False
+    for text in diff.split("\n"):
+        if text.startswith("diff --git "):
+            files, in_hunk = files + 1, False
+        elif text.startswith("@@"):
+            in_hunk = True
+        elif in_hunk and text.startswith("+"):
+            adds += 1
+        elif in_hunk and text.startswith("-"):
+            dels += 1
+    real = (int(info["changedFiles"]), int(info["additions"]), int(info["deletions"]))
+    if (files, adds, dels) != real:
+        raise CheckError("the diff does not match the PR's file and line counts "
+                         f"(diff: {files} files, +{adds}/-{dels}; PR: {real[0]} files, "
+                         f"+{real[1]}/-{real[2]})")
+
+
+def run_check_text(title, body, findings):
+    folder = ROOT / ".scratch"
+    folder.mkdir(exist_ok=True)
+    work = Path(tempfile.mkdtemp(prefix="pre-merge-", dir=folder))
+    try:
+        (work / "title.txt").write_text(title, encoding="utf-8", errors="surrogateescape")
+        (work / "body.txt").write_text(body, encoding="utf-8", errors="surrogateescape")
+        result = subprocess.run([str(HERE / "check_text"), str(work / "title.txt"),
+                                 str(work / "body.txt")], capture_output=True)
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+    if result.returncode == 2:
+        raise CheckError("check_text could not complete")
+    if result.returncode != 0:
+        findings.note("check_text found private words in the PR title or body "
+                      f"({len(result.stderr.splitlines()) - 1} problem(s); rerun it by hand)")
+
+
+def run_tests(full):
+    failed = []
+    for name in FAST_TESTS + (FULL_TESTS if full else ()):
+        result = subprocess.run([sys.executable, "-I", "-m", "unittest", "discover", "-s",
+                                 str(ROOT / "harness" / "tests"), "-p", name, "-t",
+                                 str(ROOT / "harness" / "tests")],
+                                cwd=ROOT, capture_output=True,
+                                env=dict(os.environ, PYTHONDONTWRITEBYTECODE="1"))
+        if result.returncode != 0:
+            failed.append(name)
+    return failed
+
+
+def main(argv):
+    parser = argparse.ArgumentParser(prog="pre_merge_check", description=__doc__.split("\n")[0])
+    parser.add_argument("number", metavar="PR_NUMBER")
+    parser.add_argument("--repo", help="OWNER/NAME (default: the current repository)")
+    parser.add_argument("--full", action="store_true", help="also run test_timing (about 7 minutes)")
+    parser.add_argument("--skip-tests", action="store_true", help="for this tool's own tests only")
+    args = parser.parse_args(argv)
+    if not (args.number.isascii() and args.number.isdigit()):
+        parser.error("PR_NUMBER must be a number")
+    words = None
+    try:
+        words = secretcheck.WordList(secretcheck.find_list(ROOT, secretcheck.WORDS_FILE))
+        leave_out = secretcheck.LeaveOutList(secretcheck.find_list(ROOT, secretcheck.LEAVE_OUT_FILE))
+        findings = secretcheck.Findings(words)
+        hook = load_hook()
+        info, diff, messages = fetch(args.number, args.repo)
+        check_diff_matches(info, diff)
+        workdir = Path(tempfile.mkdtemp(prefix="pre-merge-gl-", dir=ROOT / ".scratch"
+                                        if (ROOT / ".scratch").is_dir() else None))
+        try:
+            gitleaks = hook.Gitleaks(workdir)
+            check_diff(diff, findings, leave_out)
+            texts = [("PR title", info["title"]), ("PR body", info["body"])]
+            texts += [(f"commit {sha} message", text) for sha, text in messages]
+            for where, text in texts:
+                raw = text.encode("utf-8", "surrogateescape")
+                findings.words_in(raw, where)
+                findings.leave_out_in(leave_out, where, raw, where)
+                gitleaks.add(where, "message.txt", raw)
+            gitleaks.add("PR diff", "diff.txt", diff.encode("utf-8", "surrogateescape"))
+            gitleaks.run(findings)
+        finally:
+            shutil.rmtree(workdir, ignore_errors=True)
+        run_check_text(info["title"], info["body"], findings)
+        check_unit_size(info, findings)
+        check_closing(info, findings)
+        if not args.skip_tests:
+            for name in run_tests(args.full):
+                findings.note(f"harness test file failed: {name}")
+    except CheckError as exc:
+        reason = words.redact(str(exc)) if words else secretcheck.printable(str(exc))
+        print(f"pre_merge_check: FAILED, the check could not be completed: {reason}",
+              file=sys.stderr)
+        return 2
+    except BaseException as exc:  # fail closed, and do not echo content
+        print(f"pre_merge_check: FAILED, the check crashed ({type(exc).__name__}).",
+              file=sys.stderr)
+        return 2
+    if findings.items:
+        for item in findings.items[:MAX_SHOWN]:
+            print(f"pre_merge_check: {item}", file=sys.stderr)
+        print(f"pre_merge_check: FAILED: {len(findings.items)} problem(s).", file=sys.stderr)
+        return 1
+    print(f"pre_merge_check: PR {args.number} passed ({len(messages)} commit(s)).")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
