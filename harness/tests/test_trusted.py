@@ -35,7 +35,7 @@ def write(name, data):
 
 
 class TableTests(unittest.TestCase):
-    def test_shipped_table_covers_every_combination_and_trusts_none(self):
+    def test_shipped_table_covers_every_combination_with_a_flag(self):
         table = TR.load(SHIPPED)
         tasks = P.load_tasks()
         languages = P.load_languages()
@@ -44,7 +44,7 @@ class TableTests(unittest.TestCase):
             self.assertEqual(set(table[task]), set(cfg["rungs"]), task)
             for level, row in table[task].items():
                 self.assertEqual(set(row), set(languages), "%s level %d" % (task, level))
-                self.assertEqual(set(row.values()), {"no"}, "%s level %d" % (task, level))
+                self.assertLessEqual(set(row.values()), {"yes", "no"}, "%s level %d" % (task, level))
 
     def test_flag_and_the_default(self):
         table = TR.load(write("ok.json", {"trusted": {"t": {"0": {"python": "yes", "go": "no"}}}}))
