@@ -52,6 +52,7 @@ Exit codes of `run.py`: 0 done, 2 usage error or corrupt archive or test files t
     python3 -m unittest discover -s harness/tests -p 'test_testfiles.py'
     python3 -m unittest discover -s harness/tests -p 'test_trusted.py'
     python3 -m unittest discover -s harness/tests -p 'test_pre_merge_check.py'
+    python3 -m unittest discover -s harness/tests -p 'test_setup_pat.py'
 
 The container and timing tests are described in [../containers/README.md](../containers/README.md). Tests that need an image are skipped when the image is missing. `tests/tiny_task/` is a small task with good, wrong, slow and crashing programs, used by the tests.
 
@@ -66,3 +67,27 @@ It fetches the pull request with `gh` and checks the diff, title, body and commi
 It does not replace the independent read-only subagent review of the diff and text. A finding from either stops the merge.
 
 CI (`.github/workflows/gitleaks.yml`, job `gitleaks`) runs gitleaks 8.30.1 with its public default rules only. The private word list and the leave-out list never leave the maintainer's machine, so the private-word check stays local: `harness/tools/pre_merge_check`.
+
+## Maintainer: unattended runs
+
+Unattended runs push, open pull requests, file issues and merge with a fine-grained token, not your SSH key.
+
+Create the token in a browser: GitHub Settings, Developer settings, Fine-grained tokens, Generate new token.
+
+- Resource owner: you.
+- Repository access: only this repository.
+- Expiry: 30 days.
+- Permissions: Contents read and write, Pull requests read and write, Issues read and write, Metadata read.
+- Do not grant: Administration, Workflows, Actions, Secrets.
+
+Run, in a terminal (the token is typed hidden):
+
+    harness/tools/setup_pat --switch-remote
+
+Without a terminal, put the token in a file outside the repo and pass `--token-file FILE`; delete that file afterwards. The script checks the `github_pat_` prefix, asks the GitHub API to accept the token, warns if it reaches other repositories, and stores it in `~/.config/llm-coding-agent-bench/token` (folder mode 700, file mode 600). It refuses a path inside a git repo and any token with characters outside letters, digits and underscore, and it writes the file atomically with mode 600. The API address is fixed to `https://api.github.com`. `--switch-remote` acts on the repo that holds the script (not your current folder), only if its `origin` is this project's repo, and sets `origin` to HTTPS and a repo-local credential helper (`harness/tools/pat_credential_helper`). The helper answers only `get` for `https://github.com`, and says nothing if the token file is missing, empty, not a regular file, not yours, not mode 600 or in a folder that is not mode 700. `gh_with_pat` applies the same checks and refuses otherwise. The token file is never committed and the script never prints the token.
+
+Agents run `gh` through `harness/tools/gh_with_pat`, for example `harness/tools/gh_with_pat pr merge 12 --squash`.
+
+Rotate every 30 days: create a new token, run `setup_pat` again, then delete the old token in GitHub settings. To revoke at once, delete the token in GitHub settings and remove the token file. To go back to SSH: `git remote set-url origin git@github.com:kaybenleroll/llm-coding-agent-bench.git`.
+
+Pushes that touch `.github/workflows/*` need the Workflows permission, which the token does not have. Push workflow files yourself over SSH.

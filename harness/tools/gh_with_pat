@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+# Run gh with the fine-grained token from the token file as GH_TOKEN.
+#   harness/tools/gh_with_pat pr merge 12 --squash
+# Fails closed unless the token file is a non-empty regular file owned by you,
+# mode 600, in a directory of mode 700.
+set -u
+file="${LLMCAB_TOKEN_FILE:-$HOME/.config/llm-coding-agent-bench/token}"
+me="$(id -u)"
+[ -e "$file" ] || { echo "gh_with_pat: no token file; run harness/tools/setup_pat" >&2; exit 2; }
+if [ ! -f "$file" ] || [ -L "$file" ] || [ ! -s "$file" ] \
+  || [ "$(stat -c '%u %a' "$file" 2>/dev/null)" != "$me 600" ] \
+  || [ "$(stat -c '%u %a' "$(dirname "$file")" 2>/dev/null)" != "$me 700" ]; then
+  echo "gh_with_pat: token file refused (needs a non-empty regular file, owner you, mode 600, folder mode 700)" >&2
+  exit 2
+fi
+IFS= read -r GH_TOKEN < "$file" || true
+[ -n "$GH_TOKEN" ] || { echo "gh_with_pat: token file is empty" >&2; exit 2; }
+export GH_TOKEN
+exec gh "$@"
