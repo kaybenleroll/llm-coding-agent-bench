@@ -6,13 +6,14 @@
 # With a terminal the token is read silently. Without one, give --token-file
 # (the token is never taken from arguments or the environment).
 # --switch-remote changes origin to HTTPS and sets a repo-local credential
-# helper (git config --local). The maintainer runs this, not the agent.
+# helper (git config --local) on the repo holding this script, and only when
+# its origin is the project repo. The maintainer runs this, not the agent.
 # Exit: 0 done, 1 refused or token rejected, 2 usage error.
 set -u
 
 REPO_SLUG="kaybenleroll/llm-coding-agent-bench"
 HTTPS_URL="https://github.com/$REPO_SLUG.git"
-API="${SETUP_PAT_API:-https://api.github.com}"
+API="https://api.github.com"
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 dir="$HOME/.config/llm-coding-agent-bench"
 file="$dir/token"
@@ -26,6 +27,16 @@ while [ $# -gt 0 ]; do
     *) echo "usage: setup_pat [--token-file FILE] [--switch-remote]" >&2; exit 2 ;;
   esac
 done
+
+# --switch-remote acts on the repo that holds this script, never the caller's cwd.
+if [ "$switch" = 1 ]; then
+  repo="$(git -C "$HERE" rev-parse --show-toplevel 2>/dev/null)" || { echo "refusing: this script is not inside a git repository" >&2; exit 1; }
+  origin_url="$(git -C "$repo" remote get-url origin 2>/dev/null || true)"
+  case "$origin_url" in
+    "git@github.com:$REPO_SLUG"|"git@github.com:$REPO_SLUG.git"|"ssh://git@github.com/$REPO_SLUG"|"ssh://git@github.com/$REPO_SLUG.git"|"https://github.com/$REPO_SLUG"|"https://github.com/$REPO_SLUG.git") ;;
+    *) echo "refusing: origin of the repo holding this script is not $REPO_SLUG" >&2; exit 1 ;;
+  esac
+fi
 
 # Refuse a store path inside a git repo (check the nearest existing parent).
 probe="$dir"
@@ -50,6 +61,9 @@ fi
 case "$token" in
   github_pat_?*) ;;
   *) echo "not a fine-grained token (expected prefix github_pat_)" >&2; exit 1 ;;
+esac
+case "$token" in
+  *[!A-Za-z0-9_]*) echo "token has characters outside A-Z a-z 0-9 _" >&2; exit 1 ;;
 esac
 
 # The token goes to curl on stdin as a config line, never in argv.
@@ -77,12 +91,17 @@ else
 fi
 
 umask 077
-mkdir -p "$dir" && chmod 700 "$dir"
-printf '%s\n' "$token" > "$file" && chmod 600 "$file"
+mkdir -p "$dir" && chmod 700 "$dir" || { echo "cannot prepare $dir" >&2; exit 1; }
+tmpf="$(mktemp "$dir/.token.XXXXXX")" || { echo "cannot create a temp file in $dir" >&2; exit 1; }
+if ! { printf '%s\n' "$token" > "$tmpf" && chmod 600 "$tmpf" && mv -f "$tmpf" "$file"; }; then
+  rm -f "$tmpf"
+  echo "could not store the token" >&2
+  exit 1
+fi
 echo "stored in $file"
 
 if [ "$switch" = 1 ]; then
-  git remote set-url origin "$HTTPS_URL"
-  git config --local "credential.https://github.com.helper" "!$HERE/pat_credential_helper"
+  git -C "$repo" remote set-url origin "$HTTPS_URL"
+  git -C "$repo" config --local "credential.https://github.com.helper" "!$HERE/pat_credential_helper"
   echo "origin is now $HTTPS_URL, using the token helper"
 fi
