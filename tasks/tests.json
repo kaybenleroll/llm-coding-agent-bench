@@ -471,5 +471,7 @@
   "T4/r2_small_06.in": "a3189b5b6b87521f8584fc0af247aa2e5b6e3f74aa26869a0e4b27e5529b7f7e",
   "T4/r2_small_06.out": "ce216c29433fdbbd835c3edc0f2fa25ba5880f667027aa1190c84dcf9119a261"
  },
- "tests_version": "1"
+ "tests_version": "1",
+ "archive_url": "https://github.com/kaybenleroll/llm-coding-agent-bench/releases/download/tests-v1/tests-v1.tar.gz",
+ "archive_sha256": "980d362634f9de178d534d830e891796085edaaf18855d45b08326fdac628ba1"
 }
