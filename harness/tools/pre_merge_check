@@ -43,7 +43,8 @@ FAST_TESTS = ("test_trusted.py", "test_testfiles.py", "test_grade.py", "test_har
 FULL_TESTS = ("test_timing.py",)
 MAX_SHOWN = 100
 CLOSING_WORD = re.compile(r"\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\b", re.IGNORECASE)
-ISSUE_REF = re.compile(r"(?:[\w.-]+/[\w.-]+)?#[0-9]+")
+ISSUE_REF = re.compile(r"https?://(?:www\.)?github\.com/[\w.-]+/[\w.-]+/issues/[0-9]+"
+                       r"|(?:[\w.-]+/[\w.-]+)?#[0-9]+", re.IGNORECASE)
 UNIT_SIZE = re.compile(r"^\s*Unit size:\s*(\d+) files?, \+(\d+)/-(\d+)\s*$", re.MULTILINE)
 
 
@@ -98,13 +99,17 @@ def fetch(number, repo):
 def diff_lines(diff):
     """Yield (diff line index, file, line number in the new file or None)."""
     name, line_no = "(diff header)", None
+    in_hunk, previous = False, ""
     for index, text in enumerate(diff.split("\n")):
+        was, previous = previous, text
         if text.startswith("diff --git "):
-            name, line_no = text.split(" b/", 1)[-1], None
-        elif text.startswith("+++ "):
+            name, line_no, in_hunk = text.split(" b/", 1)[-1], None, False
+        elif not in_hunk and text.startswith("+++ ") and was.startswith("--- "):
+            # A file header only: never inside a hunk, only right after '--- '.
             if text[4:] != "/dev/null":
                 name = text[4:].removeprefix("b/")
         elif text.startswith("@@"):
+            in_hunk = True
             m = re.match(r"@@ -\d+(?:,\d+)? \+(\d+)", text)
             line_no = int(m.group(1)) if m else None
         elif line_no is not None and not text.startswith("-"):
@@ -155,11 +160,12 @@ def check_unit_size(info, findings):
                       f"diff is {real[0]} files, +{real[1]}/-{real[2]}")
 
 
-def check_closing(info, findings):
-    """Every PR: a closing keyword line holds one issue ref (a squash PR too)."""
-    for number, line in enumerate(info["body"].split("\n"), 1):
+def check_closing(text, label, findings):
+    """A closing keyword line holds one issue ref (number or URL), in the body
+    and in every commit message (a squash message could close several)."""
+    for number, line in enumerate(text.split("\n"), 1):
         if CLOSING_WORD.search(line) and len(ISSUE_REF.findall(line)) > 1:
-            findings.note(f"PR body line {number}: one closing keyword and one issue per line")
+            findings.note(f"{label} line {number}: one closing keyword and one issue per line")
 
 
 def check_diff_matches(info, diff):
@@ -250,7 +256,9 @@ def main(argv):
             shutil.rmtree(workdir, ignore_errors=True)
         run_check_text(info["title"], info["body"], findings)
         check_unit_size(info, findings)
-        check_closing(info, findings)
+        check_closing(info["body"], "PR body", findings)
+        for sha, text in messages:
+            check_closing(text, f"commit {sha} message", findings)
         if not args.skip_tests:
             for name in run_tests(args.full):
                 findings.note(f"harness test file failed: {name}")
