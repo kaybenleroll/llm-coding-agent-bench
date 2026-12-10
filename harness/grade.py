@@ -215,7 +215,7 @@ def grade_dir(language, src, build, tests_dir, limits, emit=print, names=None, o
 def main(argv=None):
     ap = argparse.ArgumentParser(description="Mark a program in the sandbox against a folder of .in/.out tests.")
     ap.add_argument("language", choices=sorted(timing.SUFFIX))
-    ap.add_argument("--src", required=True, help="folder with the source (solution.<ext>)")
+    ap.add_argument("--src", required=True, help="folder with the source (solution.<ext>; Main.java for java)")
     ap.add_argument("--build", required=True, help="folder for the build output")
     ap.add_argument("--tests", required=True, help="folder with <name>.in and <name>.out")
     ap.add_argument("--limits-json", required=True, help="the published limits (harness/limits.py)")

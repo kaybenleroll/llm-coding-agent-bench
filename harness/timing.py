@@ -39,7 +39,7 @@ REPO = Path(__file__).resolve().parents[1]
 SANDBOX = REPO / "containers" / "run_sandboxed.sh"
 FINGERPRINT = REPO / "containers" / "fingerprint"
 TIMING_PROGRAM = REPO / "harness" / "timing_program"
-SUFFIX = {"python": "py", "go": "go", "rust": "rs", "typescript": "ts", "cpp": "cpp"}
+SUFFIX = {"python": "py", "go": "go", "rust": "rs", "typescript": "ts", "cpp": "cpp", "java": "java"}
 
 FLOOR_S = 2.0
 NORMAL_MULTIPLE = 10.0
@@ -60,6 +60,11 @@ OUTPUT_ALLOWANCE = 1 << 20      # beyond the size of the right answer
 SHORT_VERSION = 12              # of the container version: the image tag
 # Options of the sandbox script that run() sets itself.
 OWN_OPTIONS = ("--tag", "--src", "--build", "--stop-s", "--backstop-s", "--result", "--")
+
+
+def entry_file(language):
+    """The name of the source file that the sandbox compiles or runs."""
+    return "Main.java" if language == "java" else f"solution.{SUFFIX[language]}"
 
 
 def output_cap(expected):
@@ -329,7 +334,7 @@ def compile_source(language, source, folder, work_dir=None, version=None):
     src, build = Path(folder) / "src", Path(folder) / "build"
     src.mkdir()
     build.mkdir()
-    shutil.copyfile(source, src / f"solution.{SUFFIX[language]}")
+    shutil.copyfile(source, src / entry_file(language))
     done = run(language, "compile", src=src, build=build, stop_s=COMPILE_STOP_S, work_dir=work_dir,
                version=version)
     found = verdict(done, COMPILE_STOP_S)

@@ -1,6 +1,6 @@
 # Language containers
 
-One image for each language: Python, Go, Rust, TypeScript and C++. Model-written
+One image for each language: Python, Go, Rust, TypeScript, C++ and Java. Model-written
 programs are compiled and run inside them, with no network.
 
 Only podman is supported.
@@ -17,7 +17,7 @@ Built and tested on x86_64.
 
 ## Build
 
-    containers/build                 all five, one at a time
+    containers/build                 all six, one at a time
     containers/build python go       only these (the gcc base image is still fetched)
 
 Images are tagged `localhost/coding-sandbox-<lang>:<short container version>`.
@@ -42,6 +42,7 @@ the model.
 | Rust | rustc 1.100.0 | csv, itertools, petgraph |
 | TypeScript | tsc 7.0.2, Node 24.16.0 | lodash, csv-parse, @datastructures-js/priority-queue, sorted-btree |
 | C++ | g++ 15.3.0, `-std=c++23` | Boost 1.83 (headers only), Eigen 3.4.0 |
+| Java | OpenJDK 25.0.5.1 | fastutil, Guava, commons-math3, commons-lang3, commons-collections4, JGraphT |
 
 ## What is fixed
 
@@ -52,7 +53,7 @@ the model.
 | Go modules | `image/go/go.mod` and `go.sum` |
 | Rust crates | `image/rust/Cargo.lock` |
 | npm packages | `image/typescript/package-lock.json` |
-| Debian packages (C++ only) | a dated snapshot.debian.org address in `image/cpp/snapshot.sources`, and a version for each in `apt-packages.txt` |
+| Debian packages (C++ and Java) | a dated snapshot.debian.org address in `image/cpp/snapshot.sources` and `image/java/snapshot.sources`, and a version for each in the `apt-packages.txt` beside it |
 
 ## Container version
 
@@ -70,7 +71,7 @@ run `containers/build` and `containers/list_packages` again.
     containers/run_sandboxed.sh --src SRC --build BUILD LANG compile
     containers/run_sandboxed.sh --src SRC --build BUILD LANG run < input
 
-`SRC` holds `solution.py`, `.go`, `.rs`, `.ts` or `.cpp`. The container has no
+`SRC` holds `solution.py`, `.go`, `.rs`, `.ts` or `.cpp`, or `Main.java`. The container has no
 network, a read-only root, no capabilities, and your own user id. A program can
 write files only to `/tmp` (size set by `--tmpfs-mb`) and `/dev/shm` (16 MB).
 Defaults are 1024 MB of memory and 128 processes to run, and 3072 MB and

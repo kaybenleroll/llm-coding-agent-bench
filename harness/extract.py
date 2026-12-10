@@ -5,7 +5,7 @@ written between the fences. Nothing is ever fixed up.
 """
 import re
 
-EXTRACT_VERSION = "1"
+EXTRACT_VERSION = "2"
 
 ALIASES = {
     "python": {"python", "py", "python3", "py3"},
@@ -13,13 +13,14 @@ ALIASES = {
     "rust": {"rust", "rs"},
     "typescript": {"typescript", "ts"},
     "cpp": {"cpp", "c++", "cxx", "cc", "cplusplus"},
+    "java": {"java"},
 }
 # Info strings that are certainly not the program: skipped by the largest-block fallback.
 NON_CODE_INFO = {"text", "txt", "plaintext", "output", "console", "shell", "bash", "sh", "zsh", "json", "diff", "input",
                  "stdout", "stdin", "markdown", "md", "csv", "log", "terminal"}
 # File names that label a block (info string or the line before the fence). Bare data files such as input.txt are not counted.
 LABEL_RE = re.compile(
-    r"(?<![\w./-])((?:[\w.-]+/)*(?:[\w-]+\.(?:py|go|rs|ts|tsx|js|mjs|cpp|cc|cxx|c|h|hpp|hh|toml|mod|sum|lock)"
+    r"(?<![\w./-])((?:[\w.-]+/)*(?:[\w-]+\.(?:py|go|rs|ts|tsx|js|mjs|cpp|cc|cxx|c|h|hpp|hh|java|toml|mod|sum|lock)"
     r"|go\.mod|go\.sum|Cargo\.toml|Cargo\.lock|package\.json|tsconfig\.json|Makefile|CMakeLists\.txt))(?![\w-])")
 OPEN_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
 

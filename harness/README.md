@@ -32,7 +32,7 @@ A run that stops half way is safe to start again. If an attempt has a record but
 
 ## Marking one program by hand
 
-To mark a single program file without a model, put it in a folder as `solution.<ext>` (`py`, `go`, `rs`, `ts` or `cpp`), fetch the tests, and run `grade.py`. The folders `tests/T1` to `tests/T4` are the tasks `recurrence`, `aggregation`, `orderbook` and `graph`. This marks a Python program for `aggregation` on the small level-0 tests:
+To mark a single program file without a model, put it in a folder as `solution.<ext>` (`py`, `go`, `rs`, `ts` or `cpp`), or as `Main.java` for Java, fetch the tests, and run `grade.py`. The folders `tests/T1` to `tests/T4` are the tasks `recurrence`, `aggregation`, `orderbook` and `graph`. This marks a Python program for `aggregation` on the small level-0 tests:
 
     python3 -I harness/grade.py python --src my_src --build my_build \
         --tests tests/T2 --limits-json tasks/limits.json --task aggregation --only 'r0_small_*'

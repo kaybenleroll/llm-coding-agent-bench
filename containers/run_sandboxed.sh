@@ -2,12 +2,12 @@
 # Run a compile, run or arbitrary command for model-written code inside a locked-down per-language container.
 # Needs podman, and images built by containers/build.
 # Usage: run_sandboxed.sh [options] LANG MODE [-- CMD...]
-#   LANG  python | go | rust | typescript | cpp
+#   LANG  python | go | rust | typescript | cpp | java
 #   MODE  compile  built-in compile step: SRC/<entry file> -> BUILD (python: syntax check only)
-#         run      built-in run step: stdin/stdout pass through (python runs SRC/solution.py, others BUILD/solution[.js])
+#         run      built-in run step: stdin/stdout pass through (python runs SRC/solution.py, java class Main from BUILD, others BUILD/solution[.js])
 #         exec     run CMD (after --) in the container; SRC at /work/src, BUILD at /work/build (for probes and tests)
 # Options (env var in brackets):
-#   --src DIR       solution dir, mounted read-only at /work/src            [SANDBOX_SRC]  (entry: solution.py|.go|.rs|.ts|.cpp)
+#   --src DIR       solution dir, mounted read-only at /work/src            [SANDBOX_SRC]  (entry: solution.py|.go|.rs|.ts|.cpp, Main.java)
 #   --build DIR     writable build dir (compile: rw, exec allowed; run: read-only) at /work/build   [SANDBOX_BUILD]
 #   --mem-mb N      memory limit, swap disabled (--memory-swap equal)       [SANDBOX_MEM_MB]  default run 1024, compile 3072
 #   --pids N        --pids-limit                                            [SANDBOX_PIDS]    default run 128, compile 512
@@ -59,7 +59,7 @@ seconds "$BACKSTOP" || { echo "run_sandboxed: the backstop must be a number of s
 BACKSTOP=$(awk -v n="$BACKSTOP" 'BEGIN { w = int(n); print (n > w) ? w + 1 : w }')   # podman takes whole seconds
 LANGN=${1:-}; MODE=${2:-}; [ $# -ge 2 ] || { echo "usage: run_sandboxed.sh [options] LANG compile|run|exec [-- CMD...]" >&2; exit 125; }
 shift 2; [ "${1:-}" = "--" ] && shift
-case "$LANGN" in python|go|rust|typescript|cpp) ;; *) echo "run_sandboxed: unknown language $LANGN" >&2; exit 125;; esac
+case "$LANGN" in python|go|rust|typescript|cpp|java) ;; *) echo "run_sandboxed: unknown language $LANGN" >&2; exit 125;; esac
 case "$MODE" in compile) : "${MEM:=3072}" "${PIDS:=512}" "${TMPMB:=1024}"; TMPOPT="rw,exec,nosuid,nodev";;
   run|exec) : "${MEM:=1024}" "${PIDS:=128}" "${TMPMB:=64}"; TMPOPT="rw,noexec,nosuid,nodev";;
   *) echo "run_sandboxed: MODE must be compile, run or exec" >&2; exit 125;; esac
@@ -67,7 +67,7 @@ case "$MODE" in compile) : "${MEM:=3072}" "${PIDS:=512}" "${TMPMB:=1024}"; TMPOP
 [ -n "$TAG" ] || TAG=$("$HERE/fingerprint" --short) || { echo "run_sandboxed: cannot work out the container version" >&2; exit 125; }
 
 if [ "$MODE" != exec ]; then
-  case "$LANGN" in python) E=solution.py;; go) E=solution.go;; rust) E=solution.rs;; typescript) E=solution.ts;; cpp) E=solution.cpp;; esac
+  case "$LANGN" in python) E=solution.py;; go) E=solution.go;; rust) E=solution.rs;; typescript) E=solution.ts;; cpp) E=solution.cpp;; java) E=Main.java;; esac
   { [ "$MODE" = run ] && [ "$LANGN" != python ]; } || [ -n "$SRC" ] || { echo "run_sandboxed: --src required" >&2; exit 125; }
 fi
 # --log-driver=none: by default podman also copies all output to the system log, which is slow
@@ -94,7 +94,9 @@ case "$MODE:$LANGN" in
   compile:rust) CMD=(sh -c 'set -e; mkdir -p /tmp/p/src; cp /opt/rustproj/Cargo.toml /opt/rustproj/Cargo.lock /tmp/p; cp /work/src/solution.rs /tmp/p/src/main.rs; cd /tmp/p; cargo build --release --offline --locked -j 2 --target-dir /tmp/t; cp /tmp/t/release/solution /work/build/solution');;
   compile:typescript) CMD=(sh -c 'set -e; printf "{\"extends\":\"/opt/ts/tsconfig.base.json\",\"compilerOptions\":{\"outDir\":\"/work/build\",\"rootDir\":\"/work/src\"},\"files\":[\"/work/src/solution.ts\"]}" > /tmp/tsconfig.json; tsc -p /tmp/tsconfig.json');;
   compile:cpp) CMD=(g++ -O2 -std=c++23 -isystem /usr/include/eigen3 -o /work/build/solution /work/src/solution.cpp);;
+  compile:java) CMD=(javac -cp '/usr/share/java/*' -d /work/build /work/src/Main.java);;
   run:typescript) CMD=(node /work/build/solution.js);;
+  run:java) CMD=(java -XX:+UseSerialGC -XX:MaxRAMPercentage=75 -Xss512m -XX:-UsePerfData -cp '/work/build:/usr/share/java/*' Main);;
   run:*) CMD=(/work/build/solution);;
 esac
 

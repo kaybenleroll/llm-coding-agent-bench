@@ -1,0 +1,8 @@
+# The packages asked for by name. The rest in apt-packages.txt come with them.
+libcommons-collections4-java
+libcommons-lang3-java
+libcommons-math3-java
+libfastutil-java
+libguava-java
+libjgrapht-java
+openjdk-25-jdk-headless
