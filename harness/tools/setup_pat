@@ -111,7 +111,7 @@ check_reach() {
   if [ "$checked" != 1 ]; then
     echo "note: the repository reach check could not run in full; check the token's scope by hand" >&2
   elif [ -z "$others" ]; then
-    echo "reach check passed: no other non-public repository listed"
+    echo "note: no other non-public repository was listed; write access to public repositories is not checked"
   fi
   echo "note: confirm \"Only select repositories\" in the token settings" >&2
 }

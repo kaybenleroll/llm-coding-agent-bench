@@ -3,6 +3,7 @@
 Tokens are made up at run time.
 """
 
+import json
 import os
 import random
 import shutil
@@ -25,7 +26,9 @@ printf '%s\\n' "$@" >> "$CURL_ARGV_LOG"
 for last; do :; done
 case "$last" in
   */user) echo '{"login": "someone"}' ;;
-  */user/repos*) echo "$FAKE_REPOS" ;;
+  */user/repos*'&page=1') echo "$FAKE_REPOS" ;;
+  */user/repos*'&page=2') [ -n "${FAKE_REPOS_2+x}" ] || exit 22; echo "$FAKE_REPOS_2" ;;
+  *) exit 22 ;;
 esac
 """
 
@@ -33,6 +36,16 @@ esac
 def fake_token(prefix="github_pat_"):
     rng = random.SystemRandom()
     return prefix + "".join(rng.choice(string.ascii_letters + string.digits) for _ in range(40))
+
+
+def repo_entry(name, private=True):
+    return {"full_name": name, "private": private}
+
+
+OWN = repo_entry(SLUG)
+CLEAN = "no other non-public repository was listed"
+NOT_RUN = "could not run in full"
+WARNING = "WARNING: the token can reach other non-public repositories"
 
 
 class SetupPatTests(unittest.TestCase):
@@ -52,10 +65,13 @@ class SetupPatTests(unittest.TestCase):
         self.tfile.write_text(self.token + "\n")
 
     def run_tool(self, *args, home=None, tool=TOOL, cwd=None, fail=False,
-                 repos='{"full_name": "kaybenleroll/llm-coding-agent-bench"}'):
+                 repos=json.dumps([OWN]), repos2=None):
         env = dict(os.environ, HOME=str(home or self.home), FAKE_REPOS=repos,
                    CURL_ARGV_LOG=str(self.tmp / "argv.log"),
                    PATH=f"{self.bin}:{os.environ['PATH']}")
+        env.pop("FAKE_REPOS_2", None)
+        if repos2 is not None:
+            env["FAKE_REPOS_2"] = repos2
         if fail:
             env["FAKE_CURL_FAIL"] = "1"
         return subprocess.run([str(tool), *args], capture_output=True, text=True,
@@ -97,12 +113,54 @@ class SetupPatTests(unittest.TestCase):
         self.assertEqual((d / "token").read_text().strip(), self.token)
         self.assertNoToken(r)
 
-    def test_warns_about_other_repos(self):
-        r = self.run_tool("--token-file", str(self.tfile),
-                          repos='{"full_name": "a/b"}, {"full_name": "kaybenleroll/llm-coding-agent-bench"}')
-        self.assertEqual(r.returncode, 0)
-        self.assertIn("a/b", r.stderr)
+    def check_reach(self, repos, repos2=None):
+        r = self.run_tool("--token-file", str(self.tfile), repos=repos, repos2=repos2)
+        self.assertEqual(r.returncode, 0, r.stderr)
         self.assertNoToken(r)
+        return r.stdout + r.stderr
+
+    def full_page(self):
+        return json.dumps([repo_entry(f"pub/r{i}", False) for i in range(100)])
+
+    def test_only_public_others_is_clean(self):
+        err = self.check_reach(json.dumps([OWN, repo_entry("a/pub", False)]))
+        self.assertIn(CLEAN, err)
+        self.assertIn("public repositories is not checked", err)
+        self.assertNotIn("a/pub", err)
+        self.assertNotIn(WARNING, err)
+        self.assertNotIn(NOT_RUN, err)
+
+    def test_warns_about_other_repos(self):
+        err = self.check_reach(json.dumps([OWN, repo_entry("a/b"), repo_entry("a/pub", False)]))
+        self.assertIn(WARNING, err)
+        self.assertIn("a/b", err)
+        self.assertNotIn("a/pub", err)
+        self.assertNotIn(CLEAN, err)
+
+    def test_missing_private_field_warns(self):
+        err = self.check_reach(json.dumps([OWN, {"full_name": "a/unknown"}]))
+        self.assertIn(WARNING, err)
+        self.assertIn("a/unknown", err)
+        self.assertNotIn(CLEAN, err)
+
+    def test_private_repo_on_page_2_warns(self):
+        err = self.check_reach(self.full_page(), json.dumps([repo_entry("a/second")]))
+        self.assertIn(WARNING, err)
+        self.assertIn("a/second", err)
+        self.assertNotIn(CLEAN, err)
+        self.assertNotIn(NOT_RUN, err)
+
+    def test_failing_second_page_is_not_clean(self):
+        err = self.check_reach(self.full_page())
+        self.assertIn(NOT_RUN, err)
+        self.assertNotIn(CLEAN, err)
+
+    def test_garbage_reply_is_not_clean(self):
+        for repos, repos2 in (("not json", None), ('{"full_name": "a/b"}', None),
+                              (self.full_page(), "<html>")):
+            err = self.check_reach(repos, repos2)
+            self.assertIn(NOT_RUN, err)
+            self.assertNotIn(CLEAN, err)
 
     def test_refuses_path_inside_git_repo(self):
         home = self.tmp / "repohome"
