@@ -27,9 +27,9 @@
       "Bash(containers/*)"
     ],
     "deny": [
-      "Bash(git push --force:*)",
-      "Bash(git push -f:*)",
-      "Bash(git push --force-with-lease:*)",
+      "Bash(git push --force*)",
+      "Bash(git push -f*)",
+      "Bash(git push --force-with-lease*)",
       "Bash(git push * --force*)",
       "Bash(git push * -f*)",
       "Bash(git push * --no-verify*)",
