@@ -69,7 +69,7 @@
       "Bash(git push * main)",
       "Bash(git push * *:main)",
       "Bash(git push * main:**)",
-      "Bash(git push * *refs/heads/main*)",
+      "Bash(git push * *heads/main*)",
       "Bash(git push --all*)",
       "Bash(git push * --all*)",
       "Bash(git push --branches*)",
