@@ -1,6 +1,8 @@
 """Harness tests (stdlib unittest, mock server only). Run: python3 -I harness/tests/test_harness.py
 Work files go to .scratch/harness-tests/. The sandbox end-to-end test needs podman and the python image of the
 current container version (containers/build python); it is skipped otherwise."""
+import contextlib
+import io
 import json
 import os
 import shutil
@@ -26,6 +28,7 @@ WORK = os.path.join(P.REPO, ".scratch", "harness-tests")
 TINY = os.path.join(HERE, "tiny_task")
 GOOD = "import sys\nprint(sum(int(x) for x in sys.stdin.read().split()))\n"
 WRONG = "print(0)\n"
+KEY = "fake/key+not.real=x"       # not a secret; / + . = exercise literal matching and JSON's \/ form
 
 
 def fence(code, tag="python"):
@@ -419,6 +422,140 @@ class RunTests(RunBase):
             s.default = {"content": "a.py\n```python\nA\n```\nb.py\n```python\nB\n```\n"}
             R.main(self.args(s, "--no-warmup", "--no-grade"))
         self.assertEqual(self.rec()["extraction"]["status"], "multi-file")
+
+
+class EndpointTests(RunBase):
+    def refused(self, s, url, key=None, hidden=()):
+        """main exits 2 and stream_chat raises, with no request, nothing written and no secret in the output."""
+        argv = self.args(s) + ["--base-url", url] + ([] if key is None else ["--api-key", key])
+        for extra in ([], ["--dry-run"]):
+            out, err = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                self.assertEqual(R.main(argv + extra), 2)
+            self.assertTrue(err.getvalue().startswith("endpoint: "), err.getvalue())
+            self.assertEqual(out.getvalue(), "")
+            for secret in hidden:
+                self.assertNotIn(secret, err.getvalue())
+        with self.assertRaises(ValueError) as caught:
+            C.stream_chat(url, C.build_body("m", "p", 10, 1), 5, key, connect_s=2)
+        for secret in hidden:
+            self.assertNotIn(secret, str(caught.exception))
+        self.assertEqual(s.requests, [])
+        self.assertEqual(os.listdir(self.dir), [])
+
+    def test_https_is_refused(self):
+        with MockServer() as s:
+            for url in ("https://127.0.0.1:%d/v1" % s.port, "HTTPS://127.0.0.1:%d/v1" % s.port):
+                with self.subTest(url=url):
+                    self.refused(s, url)
+
+    def test_unsafe_urls_are_refused(self):
+        with MockServer() as s:
+            at = "127.0.0.1:%d" % s.port
+            for url in ("http://user:zqsecret@%s/v1" % at, "http://user:zq/secret@%s/v1" % at, "http://127.0.0.1 :%d/v1" % s.port,
+                        "http://%s/v1 " % at, "http://%s/v1\n" % at, "http://%s/v1?k=zqsecret" % at, "http://%s/v1#zqsecret" % at,
+                        "http://127.0.0.1:zqsecret/v1", "http://127.0.0.1:99999/v1", "http://[::1/v1", "http:///v1",
+                        "http:/%s/v1" % at, "%s/v1" % at, "localhost:%d/v1" % s.port, "//%s/v1" % at, "ftp://%s/v1" % at):
+                with self.subTest(url=url):
+                    self.refused(s, url, hidden=("zq",))
+
+    def test_malformed_keys_are_refused(self):
+        with MockServer() as s:
+            for key in ("zqfake-value\n", "zqfake value", "zqfake-valu\u00e9", "zqshort", "zqfake\"value"):
+                with self.subTest(key=key):
+                    self.refused(s, s.base_url, key=key, hidden=("zq",))
+
+    def test_plain_http_urls_are_accepted(self):
+        for url in ("http://127.0.0.1:8080/v1", "http://127.0.0.1/v1/", "http://[::1]:8080/v1", "http://localhost/v1",
+                    "HTTP://192.168.1.20:8080/v1"):
+            C.check_endpoint(url, KEY)
+            C.check_endpoint(url, "")
+            C.check_endpoint(url)
+
+    def test_key_is_sent_as_bearer_and_an_empty_key_sends_no_header(self):
+        with MockServer() as s:
+            results = [C.stream_chat(s.base_url, C.build_body("m", "p", 10, 1), 30, k) for k in (KEY, "", None)]
+        self.assertEqual([h.get("Authorization") for h in s.headers_seen], ["Bearer " + KEY, None, None])
+        for r in results:
+            self.assertNotIn("redactions", r)
+            self.assertEqual(r["content"], "OK")
+
+
+class RedactionTests(RunBase):
+    ECHOES = {"body": {"echo": "body", "status": 500}, "body_escaped": {"echo": "body", "status": 500, "escape_slash": True},
+              "error_line": {"echo": "error_line"}, "error_line_escaped": {"echo": "error_line", "escape_slash": True},
+              "error_object": {"echo": "error_object"}, "status_line": {"echo": "status_line"},
+              "content": {"echo": "content"}, "reasoning": {"echo": "reasoning"}, "finish_reason": {"echo": "finish_reason"},
+              "usage": {"echo": "usage"}, "timings": {"echo": "timings"}, "timings_key": {"echo": "timings_key"}}
+
+    def run_echo(self, name, step, warm):
+        """Run one attempt against an echoing server. Returns every byte written and printed, and the records."""
+        archive = os.path.join(self.dir, "%s-%d" % (name, warm))
+        out, err = io.StringIO(), io.StringIO()
+        with MockServer() as s:
+            s.default = step
+            argv = self.args(s, "--archive", archive, "--api-key", KEY, *([] if warm else ["--no-warmup"]))
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                rc = R.main(argv)
+        written, records = out.getvalue() + err.getvalue(), {}
+        for folder, _, files in os.walk(archive):
+            for f in files:
+                with open(os.path.join(folder, f), encoding="utf-8") as fh:
+                    text = fh.read()
+                written += text
+                kind = json.loads(text).get("kind")
+                if kind in ("attempt", "warmup"):
+                    records[kind] = json.loads(text)
+        return rc, written, records
+
+    def test_echoed_key_is_never_written(self):
+        for name, step in self.ECHOES.items():
+            for warm in (False, True):
+                with self.subTest(name=name, warm=warm):
+                    rc, written, records = self.run_echo(name, step, warm)
+                    self.assertNotIn(KEY, written)
+                    self.assertNotIn(KEY.replace("/", "\\/"), written)
+                    self.assertNotIn(KEY.replace("/", "\\\\/"), written)      # as saved in a JSON file
+                    self.assertIn("[api-key]", written)
+                    for rec in records.values():
+                        self.assertGreaterEqual(rec["redactions"], 1)
+                    failed = warm and records["warmup"]["error"] is not None
+                    self.assertEqual(rc, 4 if failed else 0)
+                    self.assertEqual(sorted(records), sorted((["warmup"] if warm else []) + ([] if failed else ["attempt"])))
+
+    def test_echo_across_a_cut_leaves_no_part_of_the_key(self):
+        # the key starts five characters before the cut: 500 for a body, 300 for a line and an error object
+        for name, step, cut, lead in (("body", {"echo": "body", "status": 500}, 500, ""),
+                                      ("error_line", {"echo": "error_line"}, 300, "error: "),
+                                      ("error_object", {"echo": "error_object"}, 300, "{'message': '")):
+            with self.subTest(name=name):
+                pad = cut - len(lead) - len("Bearer ") - 5
+                _, written, records = self.run_echo(name, dict(step, pad=pad), False)
+                self.assertNotIn(KEY[:4], written)
+                self.assertEqual(records["attempt"]["redactions"], 1)
+
+    def test_several_echoes_pull_no_part_of_the_key_into_the_kept_text(self):
+        # each replacement shortens the text, which brings the end of what was read (part of a key) inside the cut
+        for escape in (False, True):
+            for pad in range(len(KEY) + 1):
+                with self.subTest(escape=escape, pad=pad), MockServer() as s:
+                    s.default = {"echo": "body", "status": 500, "escape_slash": escape, "times": 40, "pad": pad}
+                    r = C.stream_chat(s.base_url, C.build_body("m", "p", 10, 1), 30, KEY)
+                    self.assertIn("[api-key]", r["error"])
+                    self.assertNotIn("fake", r["error"])
+                    self.assertLessEqual(len(r["error"]), len("HTTP 500: ") + 500)
+
+    def test_held_open_error_is_reported_promptly(self):
+        # no Content-Length and no close: more than 500 + the margin, and just over 500 (inside the margin)
+        for size in (2000, 510):
+            for key in (KEY, None):
+                with self.subTest(size=size, key=key), MockServer() as s:
+                    s.default = {"hold": size}
+                    started = time.monotonic()
+                    r = C.stream_chat(s.base_url, C.build_body("m", "p", 10, 1), 20, key)
+                    self.assertLess(time.monotonic() - started, 10)
+                    self.assertEqual(r["error"], "HTTP 500: " + "x" * 500)
+                    self.assertEqual((r["http_status"], r["capped"]), (500, False))
 
 
 @unittest.skipUnless(have_sandbox(), "needs podman and localhost/coding-sandbox-python:1")

@@ -1,6 +1,6 @@
 # Harness
 
-Runs one model through the tasks, one attempt at a time, and marks each program. Python 3.11 or newer, standard library only. Programs run only inside the containers (see [../containers/README.md](../containers/README.md)); the harness itself needs a plain `http://` endpoint (HTTPS is issue #2).
+Runs one model through the tasks, one attempt at a time, and marks each program. Python 3.11 or newer, standard library only. Programs run only inside the containers (see [../containers/README.md](../containers/README.md)); the harness itself needs a plain `http://` endpoint (HTTPS is issue #2). The URL may not hold credentials, a query or a fragment; an `--api-key` needs at least 8 characters from `A-Z a-z 0-9 . _ ~ + / = -`; a key that the server sends back is stored as `[api-key]`.
 
 ## Parts
 

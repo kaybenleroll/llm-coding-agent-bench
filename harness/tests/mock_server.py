@@ -14,7 +14,9 @@ class MockServer:
     def __init__(self):
         self.script = []          # one dict per expected request, consumed in order; empty -> default OK reply
         self.requests = []        # request bodies received
+        self.headers_seen = []    # request headers received, one dict per request
         self.default = {"content": "OK"}
+        self.release = threading.Event()      # ends every "hold" when the server stops
         outer = self
 
         class H(BaseHTTPRequestHandler):
@@ -27,10 +29,28 @@ class MockServer:
                 n = int(self.headers.get("Content-Length", 0))
                 body = json.loads(self.rfile.read(n))
                 outer.requests.append(body)
+                outer.headers_seen.append(dict(self.headers))
                 step = outer.script.pop(0) if outer.script else outer.default
-                if step.get("status", 200) != 200:
-                    data = json.dumps({"error": {"message": "boom"}}).encode()
-                    self.send_response(step["status"])
+                # "echo": send the received Authorization value back in the named place
+                echo, auth = step.get("echo"), self.headers.get("Authorization", "")
+                if step.get("escape_slash"):
+                    auth = auth.replace("/", "\\/")
+                auth = "." * step.get("pad", 0) + auth * step.get("times", 1)
+                if "hold" in step:            # an error with no Content-Length, on a connection left open
+                    self.send_response(500)
+                    self.end_headers()
+                    self.wfile.write(b"x" * step["hold"])
+                    self.wfile.flush()
+                    outer.release.wait(60)
+                    self.close_connection = True
+                    return
+                if echo == "status_line":
+                    self.wfile.write(("NOPE %s\r\n\r\n" % auth).encode())
+                    self.close_connection = True
+                    return
+                if echo == "body" or step.get("status", 200) != 200:
+                    data = auth.encode() if echo == "body" else json.dumps({"error": {"message": "boom"}}).encode()
+                    self.send_response(step.get("status", 500))
                     self.send_header("Content-Length", str(len(data)))
                     self.end_headers()
                     self.wfile.write(data)
@@ -57,17 +77,28 @@ class MockServer:
                         while True:
                             send(chunk({"content": "x"}))
                             time.sleep(0.05)
-                    for r in _split(step.get("reasoning", "")):
+                    if echo == "error_line":
+                        send("error: " + auth)
+                    if echo == "error_object":
+                        send({"error": {"message": auth}})
+                    for r in _split(auth if echo == "reasoning" else step.get("reasoning", "")):
                         send(chunk({"reasoning_content": r}))
-                    for c in _split(step.get("content", "")):
+                    for c in _split("```python\n# %s\n```\n" % auth if echo == "content" else step.get("content", "")):
                         send(chunk({"content": c}))
                     if step.get("drop"):
                         self.close_connection = True
                         return
-                    send(chunk({}, "stop", timings=step.get("timings", {"prompt_n": 10, "prompt_per_second": 100.0,
-                                                                         "predicted_n": 5, "predicted_per_second": 20.0})))
-                    send({"choices": [], "usage": step.get("usage", {"prompt_tokens": 10, "completion_tokens": 5,
-                                                                    "total_tokens": 15})})
+                    timings = step.get("timings", {"prompt_n": 10, "prompt_per_second": 100.0,
+                                                   "predicted_n": 5, "predicted_per_second": 20.0})
+                    usage = step.get("usage", {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15})
+                    if echo == "timings":
+                        timings = dict(timings, echo=auth)
+                    if echo == "timings_key":
+                        timings = dict(timings, **{auth: 1})
+                    if echo == "usage":
+                        usage = dict(usage, echo=[auth])
+                    send(chunk({}, auth if echo == "finish_reason" else "stop", timings=timings))
+                    send({"choices": [], "usage": usage})
                     send("data: [DONE]")
                     self.wfile.write(b"0\r\n\r\n")
                 except (BrokenPipeError, ConnectionResetError):
@@ -84,6 +115,7 @@ class MockServer:
         return self
 
     def __exit__(self, *a):
+        self.release.set()
         self.httpd.shutdown()
         self.httpd.server_close()
 
