@@ -71,5 +71,21 @@
       "Eigen 3.4.0 (include as <Eigen/...>)"
     ],
     "also_installed": []
+  },
+  "java": {
+    "name": "Java",
+    "fence": "java",
+    "entry_file": "Main.java",
+    "toolchain": "OpenJDK 25.0.5.1",
+    "build_run": "The file is `Main.java`: it must declare `class Main` with the `main` method and have no `package` line. It is compiled with `javac -cp '/usr/share/java/*' -d build Main.java`, then run with `java -XX:+UseSerialGC -XX:MaxRAMPercentage=75 -Xss512m -XX:-UsePerfData -cp 'build:/usr/share/java/*' Main`.",
+    "packages": [
+      "commons-collections4 4.4 (org.apache.commons.collections4)",
+      "commons-lang3 3.17.0 (org.apache.commons.lang3)",
+      "commons-math3 3.6.1 (org.apache.commons.math3)",
+      "fastutil 8.5.15 (it.unimi.dsi.fastutil)",
+      "Guava 32.0.1 (com.google.common)",
+      "JGraphT 1.5.2 (org.jgrapht)"
+    ],
+    "also_installed": []
   }
 }

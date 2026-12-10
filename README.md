@@ -12,7 +12,7 @@ Benchmark language models on coding tasks and as coding agents, against any endp
 
 ## What is here now
 
-Four tasks, T1 to T4, each with three levels (0, 1, 2) and five languages (Python, Go, Rust, TypeScript, C++). The harness asks a model for one complete program per attempt (single shot, no tools), compiles and runs it in a container against hidden test files, and saves a record of each attempt.
+Four tasks, T1 to T4, each with three levels (0, 1, 2) and six languages (Python, Go, Rust, TypeScript, C++, Java). The harness asks a model for one complete program per attempt (single shot, no tools), compiles and runs it in a container against hidden test files, and saves a record of each attempt.
 
 | Task | Name in the harness | What the program does |
 |---|---|---|
@@ -62,7 +62,7 @@ The folders `tests/T1` to `tests/T4` hold the test files for `recurrence`, `aggr
 5. Run it:
 
        python3 -I harness/run.py --base-url http://127.0.0.1:8080/v1 --model NAME \
-           --tasks recurrence,aggregation,orderbook,graph --languages python,go,rust,typescript,cpp \
+           --tasks recurrence,aggregation,orderbook,graph --languages python,go,rust,typescript,cpp,java \
            --rungs 0,1,2 --repeats 3
 
    The command line says `--rungs`; a rung is a level. One model and one attempt at a time. Nothing is retried: a request that fails is saved as an endpoint error, which is not a failure of the model, and an attempt that already has a record is skipped, so a stopped run can be started again.

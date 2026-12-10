@@ -2,7 +2,7 @@
 """Write the list of installed packages that is given to the model.
 
 Every entry is read from inside the built images (with no network), not from
-the lock files. Needs the five images (containers/build) and Python 3.11+.
+the lock files. Needs the six images (containers/build) and Python 3.11+.
 
     containers/list_packages            write containers/packages.json
     containers/list_packages --check    exit 1 if that file differs from the images
@@ -152,6 +152,30 @@ def cpp_entry():
     return result
 
 
+def java_entry():
+    out = probe("java", "sh", "-c",
+                f"javac -version; echo {MARK}; cat /opt/apt-added.txt; echo {MARK}; "
+                "cat /opt/build/apt-direct.txt")
+    version, added, direct = (part.strip() for part in out.split(MARK))
+    added = [tuple(line.split("=", 1)) for line in added.splitlines()]
+    direct = [line for line in direct.splitlines() if not line.startswith("#")]
+    names = {
+        "libcommons-collections4-java": "commons-collections4",
+        "libcommons-lang3-java": "commons-lang3",
+        "libcommons-math3-java": "commons-math3",
+        "libfastutil-java": "fastutil",
+        "libguava-java": "Guava",
+        "libjgrapht-java": "JGraphT",
+    }
+    result = entry(f"OpenJDK {version.split()[-1]}", added, direct)
+    releases = dict(added)
+    # The library's own version is the Debian version up to the first "+" or "-".
+    result["packages"] = [f"{names[name]} {re.split('[+-]', releases[name])[0]}"
+                          for name in sorted(direct) if name in names]
+    result["debian_packages"] = [f"{name}={release}" for name, release in sorted(added)]
+    return result
+
+
 def generate():
     version = subprocess.run([str(HERE / "fingerprint")], capture_output=True, text=True,
                              check=True).stdout.strip()
@@ -164,6 +188,7 @@ def generate():
         "rust": rust_entry(),
         "typescript": typescript_entry(),
         "cpp": cpp_entry(),
+        "java": java_entry(),
     }
 
 

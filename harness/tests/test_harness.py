@@ -112,7 +112,8 @@ class ExtractTests(unittest.TestCase):
 
     def test_aliases(self):
         for lang, tags in {"python": ["py", "Python", "python3"], "typescript": ["ts", "TypeScript"], "cpp": ["c++", "cpp", "cxx"],
-                           "rust": ["rs", "rust"], "go": ["go", "golang", "Golang"]}.items():
+                           "rust": ["rs", "rust"], "go": ["go", "golang", "Golang"],
+                           "java": ["java", "Java"]}.items():
             for tag in tags:
                 r = self.ex("```%s\ncode\n```\n" % tag, lang)
                 self.assertEqual(r["branch"], "last-lang-match", (lang, tag))

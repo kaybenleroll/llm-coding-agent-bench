@@ -23,7 +23,12 @@ CONTAINERS = REPO / "containers"
 IMAGE = CONTAINERS / "image"
 SMOKE = CONTAINERS / "smoke"
 WORK = REPO / ".scratch" / "container-tests"
-LANGUAGES = {"python": "py", "go": "go", "rust": "rs", "typescript": "ts", "cpp": "cpp"}
+LANGUAGES = {"python": "py", "go": "go", "rust": "rs", "typescript": "ts", "cpp": "cpp", "java": "java"}
+
+
+def entry_file(language):
+    languages = json.loads((REPO / "harness" / "languages.json").read_text())
+    return languages[language]["entry_file"]
 
 
 def read(*parts):
@@ -128,18 +133,21 @@ class PinTests(unittest.TestCase):
                 self.assertIn(f"RUN chmod -R u=rw,go=r,a+X {copied[0]} \\\n", image)
 
     def test_debian_packages_come_from_a_dated_snapshot_at_fixed_versions(self):
-        addresses = re.findall(r"^URIs:\s*(\S+)", read("cpp", "snapshot.sources"), re.M)
-        self.assertTrue(addresses)
-        for address in addresses:
-            self.assertRegex(address, r"^http://snapshot\.debian\.org/archive/[a-z-]+/\d{8}T\d{6}Z$")
-        packages = entries(read("cpp", "apt-packages.txt"))
-        for line in packages:
-            self.assertRegex(line, r"^[a-z0-9.+-]+=\S+$")
-        self.assertLessEqual(set(entries(read("cpp", "apt-direct.txt"))),
-                             {line.split("=")[0] for line in packages})
+        for language in ("cpp", "java"):
+            with self.subTest(language):
+                addresses = re.findall(r"^URIs:\s*(\S+)", read(language, "snapshot.sources"), re.M)
+                self.assertTrue(addresses)
+                for address in addresses:
+                    self.assertRegex(
+                        address, r"^http://snapshot\.debian\.org/archive/[a-z-]+/\d{8}T\d{6}Z$")
+                packages = entries(read(language, "apt-packages.txt"))
+                for line in packages:
+                    self.assertRegex(line, r"^[a-z0-9.+-]+=\S+$")
+                self.assertLessEqual(set(entries(read(language, "apt-direct.txt"))),
+                                     {line.split("=")[0] for line in packages})
         for language in LANGUAGES:
             installs = "apt-get install" in read(f"Containerfile.{language}")
-            self.assertEqual(installs, language == "cpp", language)
+            self.assertEqual(installs, language in ("cpp", "java"), language)
 
 
 class ListTests(unittest.TestCase):
@@ -155,6 +163,8 @@ class ListTests(unittest.TestCase):
         self.assertEqual(pairs("rust"), sorted((p["name"], p["version"]) for p in rust_locked()))
         self.assertEqual(listed()["cpp"]["debian_packages"],
                          sorted(entries(read("cpp", "apt-packages.txt"))))
+        self.assertEqual(listed()["java"]["debian_packages"],
+                         sorted(entries(read("java", "apt-packages.txt"))))
         lock = json.loads(read("typescript", "package-lock.json"))["packages"]
         required = {(path.rsplit("node_modules/", 1)[1], p["version"])
                     for path, p in lock.items() if path and not p.get("optional")}
@@ -177,6 +187,8 @@ class ListTests(unittest.TestCase):
             "typescript": set(json.loads(read("typescript", "package.json"))["dependencies"])
             - {"typescript"},
             "cpp": {"Boost", "Eigen"},
+            "java": {"commons-collections4", "commons-lang3", "commons-math3", "fastutil",
+                     "Guava", "JGraphT"},
         }
         for language in LANGUAGES:
             with self.subTest(language):
@@ -187,8 +199,8 @@ class ListTests(unittest.TestCase):
                 self.assertFalse(set(data["packages"]) & set(data["not_offered"]))
 
     def test_smoke_programs_name_every_listed_library(self):
-        for language, suffix in LANGUAGES.items():
-            source = (SMOKE / language / f"solution.{suffix}").read_text()
+        for language in LANGUAGES:
+            source = (SMOKE / language / entry_file(language)).read_text()
             for item in listed()[language]["packages"]:
                 name = item.split(" ")[0]
                 if language == "python":
@@ -201,6 +213,13 @@ class ListTests(unittest.TestCase):
                     # Type packages are named by what they type.
                     used_as = {"@types/node": "fs", "@types/lodash": "lodash"}
                     pattern = rf'from "{re.escape(used_as.get(name, name))}[/"]'
+                elif language == "java":
+                    package = {"commons-collections4": "org.apache.commons.collections4",
+                               "commons-lang3": "org.apache.commons.lang3",
+                               "commons-math3": "org.apache.commons.math3",
+                               "fastutil": "it.unimi.dsi.fastutil",
+                               "Guava": "com.google.common", "JGraphT": "org.jgrapht"}[name]
+                    pattern = rf"^import {re.escape(package)}\."
                 else:
                     pattern = {"Boost": r"#include <boost/", "Eigen": r"#include <Eigen/"}[name]
                 with self.subTest(language=language, library=name):
@@ -382,10 +401,10 @@ class Sandbox(unittest.TestCase):
 
 class ImageTests(Sandbox):
     def test_each_smoke_program_compiles_and_runs_with_no_network(self):
-        for language, suffix in LANGUAGES.items():
+        for language in LANGUAGES:
             with self.subTest(language):
                 source, build = self.folder(), self.folder()
-                shutil.copy(SMOKE / language / f"solution.{suffix}", source)
+                shutil.copy(SMOKE / language / entry_file(language), source)
                 options = ("--src", source, "--build", build, language)
                 compiled = self.sandbox(*options, "compile")
                 self.assertEqual(compiled.returncode, 0, compiled.stdout + compiled.stderr)
@@ -407,6 +426,7 @@ class ImageTests(Sandbox):
     def test_the_files_of_the_images_have_fixed_modes(self):
         places = {"python": ["/opt/build"], "go": ["/opt/gomod"], "cpp": ["/opt/build", "/opt/apt-added.txt"],
                   "rust": ["/opt/rustproj"],
+                  "java": ["/opt/build", "/opt/apt-added.txt"],
                   "typescript": ["/opt/ts/package.json", "/opt/ts/package-lock.json",
                                  "/opt/ts/tsconfig.base.json"]}
         for language, paths in places.items():

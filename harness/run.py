@@ -204,7 +204,7 @@ def parse_args(argv):
     ap.add_argument("--model", required=True)
     ap.add_argument("--api-key", default=None)
     ap.add_argument("--tasks", default="recurrence,aggregation,orderbook,graph")
-    ap.add_argument("--languages", default="python,go,rust,typescript,cpp")
+    ap.add_argument("--languages", default="python,go,rust,typescript,cpp,java")
     ap.add_argument("--rungs", default="0,1,2")
     ap.add_argument("--repeats", type=int, default=3)
     ap.add_argument("--seed-base", type=int, default=1000, help="seed sent = seed-base + repeat")
