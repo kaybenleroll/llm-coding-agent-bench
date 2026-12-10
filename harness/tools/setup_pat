@@ -79,16 +79,43 @@ fi
 login="$(printf '%s' "$user_json" | grep -o '"login": *"[^"]*"' | head -1 | sed 's/.*: *"\(.*\)"/\1/')"
 echo "token accepted for user: ${login:-unknown}"
 
-# Best effort: a fine-grained token lists only repos it can reach.
-if repos_json="$(api_get '/user/repos?per_page=100' 2>/dev/null)"; then
-  others="$(printf '%s' "$repos_json" | grep -o '"full_name": *"[^"]*"' | sed 's/.*: *"\(.*\)"/\1/' | grep -vxF "$REPO_SLUG" || true)"
+# Any token can see public repos, so only repos not marked private=false count.
+# Reads one page on stdin; prints its size, then the names to warn about.
+page_summary() {
+  python3 -I -c '
+import json, sys
+repos = json.load(sys.stdin)
+if not isinstance(repos, list) or not all(isinstance(r, dict) and isinstance(r.get("full_name"), str) for r in repos):
+    sys.exit(1)
+print(len(repos))
+for r in repos:
+    if r["full_name"] != sys.argv[1] and r.get("private") is not False:
+        print(r["full_name"])
+' "$REPO_SLUG" 2>/dev/null
+}
+
+check_reach() {
+  local page=1 json summary count others="" checked=0
+  while [ "$page" -le 100 ]; do
+    json="$(api_get "/user/repos?per_page=100&page=$page" 2>/dev/null)" || break
+    summary="$(page_summary <<< "$json")" || break
+    count="${summary%%$'\n'*}"
+    [ "$summary" = "$count" ] || others+="${summary#*$'\n'}"$'\n'
+    if [ "$count" -lt 100 ]; then checked=1; break; fi
+    page=$((page + 1))
+  done
   if [ -n "$others" ]; then
-    echo "WARNING: the token can reach other repositories; limit it to $REPO_SLUG:" >&2
-    printf '  %s\n' $others >&2
+    echo "WARNING: the token can reach other non-public repositories; limit it to $REPO_SLUG:" >&2
+    printf '%s' "$others" | sed 's/^/  /' >&2
   fi
-else
-  echo "note: could not list reachable repositories; check the token's scope by hand" >&2
-fi
+  if [ "$checked" != 1 ]; then
+    echo "note: the repository reach check could not run in full; check the token's scope by hand" >&2
+  elif [ -z "$others" ]; then
+    echo "note: no other non-public repository was listed; write access to public repositories is not checked"
+  fi
+  echo "note: confirm \"Only select repositories\" in the token settings" >&2
+}
+check_reach
 
 umask 077
 mkdir -p "$dir" && chmod 700 "$dir" || { echo "cannot prepare $dir" >&2; exit 1; }
