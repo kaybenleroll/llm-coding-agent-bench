@@ -23,7 +23,8 @@ Every deny rule here is best-effort text matching on the command line. None of t
 
 ## Deny (best effort, text match only)
 
-- Git push: `--force`, `-f`, `--force-with-lease`, `+` refspecs, `--delete`, `-d`, `:ref` delete refspecs, and the `-uf` and `-fu` combined forms. Other combinations of short flags (for example `-ud` or `-fv`) are not covered. The `:ref` rules match only a space followed by a colon, so `git push origin HEAD :x` is caught but other spellings may not be.
+- Git push: `--force`, `-f`, `--force-with-lease`, `+` refspecs, `--delete`, `-d`, `:ref` delete refspecs, and the `-uf` and `-fu` combined forms. After other arguments, any flag starting `-f` or `-d` is covered (for example `git push origin x -fv`). Straight after `push`, `-f` is matched only on its own (or as `-fu`), so `git push -fv` is not covered; `-d...` and `-uf...` are. Combinations such as `-ud` or `-vf` are not covered. The `:ref` rules match only a space followed by a colon, so `git push origin HEAD :x` is caught but other spellings may not be.
+- Pushes to `main` are denied (`git push * main`, `*:main`, `main:...`, `refs/heads/main`); pushes of other branches are allowed. This is a stop-gap until branch protection (#24). The `refs/heads/main` rule also blocks a longer name such as `refs/heads/maintenance`. A bare `git push` on `main`, or arguments after `main`, are not caught.
 - `git -C * push` and `git -c *`: stop the push rules and hooks being sidestepped by a path or config override. Other global git options placed before the subcommand (for example `git --no-pager push -f` or `git --git-dir=.. push`) are not matched by the push denies and bypass them.
 - `git push --mirror` and `--prune`: denied, because they delete remote refs.
 - `--no-verify` on any git command, and `git commit -n`: the pre-push hook must always run. The `git commit * -n*` rule also blocks any commit whose message contains ` -n`; this false positive is accepted, so reword the message.
@@ -32,7 +33,7 @@ Every deny rule here is best-effort text matching on the command line. None of t
 - `gh pr merge --admin`: no bypass of merge checks. `gh repo delete`, `gh secret`, and `gh api` with a DELETE method: no destructive remote actions. Other `gh api` write verbs are not denied.
 - `podman run` with `--privileged`, `--cap-add`, any `--mount`, or a `-v`/`--volume` mount of a host path starting `/`, whether the flag comes first after `run` or later. The `-v` and `--volume` rules match only the forms `-v /`, `--volume /` and `--volume=/`; `-v=/`, relative host paths and named volumes are not matched. Other options remain open, so `run` is still broad.
 - `sudo`, `rm -rf` on `/`, `~`, `..` and `$HOME`, `curl` or `wget` piped to a shell. The global `rm -rf*` deny is the wider rule.
-- `Read`, `Edit` and `Write` of the `.local` word lists, and any Bash command naming them.
+- `Read` and `Edit` of the `.local` word lists, and any Bash command naming them. `Edit` rules also cover the Write tool; the two `Write` rules were removed because they never match.
 
 ## History rewrites
 
