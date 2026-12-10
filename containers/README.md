@@ -121,6 +121,9 @@ time of a good program, at least 2 s. Machines differ, so a small timing program
 which solves no task, is run on both: the limit used is the published limit times
 (your result / the published result), and at least 2 s.
 
+Java has a measured program for T1 level 2 only. Its other 11 limits are twice the
+largest Go, Rust or C++ limit for that task and level.
+
     harness/tools/time_machine [--published SECONDS]
     harness/tools/measure_limits LANG SOURCE TESTS [--only GLOB] [--slow SOURCE]
 
