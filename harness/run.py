@@ -154,7 +154,7 @@ def build_record(cfg, tcfg, model, task, language, rung, repeat, seed, versions,
                      "temperature_note": "server preset default" if cfg.temperature is None else "override",
                      "thinking_control_sent": False})
     outcome = ENDPOINT_ERROR if res["error"] else ("capped" if res["capped"] else "ok")
-    return {
+    record = {
         "kind": "attempt", "record_schema": A.RECORD_SCHEMA, "harness_version": A.HARNESS_VERSION,
         "attempt_id": A.attempt_id(model, task, language, rung, repeat),
         "model": model, "task": task, "language": language, "rung": rung, "repeat": repeat, "seed": seed,
@@ -175,14 +175,20 @@ def build_record(cfg, tcfg, model, task, language, rung, repeat, seed, versions,
         "timings": res["timings"], "speed": C.speed_summary(res["timings"]), "usage": res["usage"],
         "started_utc": started, "finished_utc": finished,
     }
+    if "redactions" in res:                 # an answer altered by redaction must be visible
+        record["redactions"] = res["redactions"]
+    return record
 
 
 def warmup(cfg, model, seed):
     body = C.build_body(model, WARMUP_PROMPT, 16, seed, cfg.temperature)
     res = C.stream_chat(cfg.base_url, body, min(cfg.cap_s, 300), cfg.api_key)
-    rec = A.seal({"kind": "warmup", "harness_version": A.HARNESS_VERSION, "model": model, "started_utc": utc_now(),
-                  "scored": False, "error": res["error"], "capped": res["capped"], "wall_s": res["wall_s"],
-                  "ttft_s": res["ttft_s"], "answer_head": res["content"][:80], "timings": res["timings"]})
+    rec = {"kind": "warmup", "harness_version": A.HARNESS_VERSION, "model": model, "started_utc": utc_now(),
+           "scored": False, "error": res["error"], "capped": res["capped"], "wall_s": res["wall_s"],
+           "ttft_s": res["ttft_s"], "answer_head": res["content"][:80], "timings": res["timings"]}
+    if "redactions" in res:
+        rec["redactions"] = res["redactions"]
+    rec = A.seal(rec)
     path = os.path.join(cfg.archive, A.slug(model), "warmup-%s.json" % time.strftime("%Y%m%dT%H%M%S"))
     A.write_json_atomic(path, rec)
     return res["error"] is None, path
@@ -241,6 +247,11 @@ def parse_args(argv):
 
 def main(argv=None):
     cfg = parse_args(argv if argv is not None else sys.argv[1:])
+    try:
+        C.check_endpoint(cfg.base_url, cfg.api_key)     # before anything is written: resume treats a record as done
+    except ValueError as exc:
+        print("endpoint: %s" % exc, file=sys.stderr)
+        return 2
     tasks = P.load_tasks(cfg.tasks_file)
     langs = P.load_languages()
     for t in cfg.tasks:

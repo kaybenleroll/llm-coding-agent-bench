@@ -1,10 +1,12 @@
 """Streaming chat-completion client for llama-server (OpenAI-compatible), stdlib only.
 
-One request, no retries. Errors are captured into the returned dict, never raised. The wall-clock cap is enforced by a
-watchdog that shuts the socket down at the deadline (a plain socket timeout would only bound silence), keeping the partial output.
+One request, no retries. Errors are captured into the returned dict, never raised, with one exception: a refused URL or API
+key raises ValueError before any connection. The wall-clock cap is enforced by a watchdog that shuts the socket down at the
+deadline (a plain socket timeout would only bound silence), keeping the partial output.
 """
 import http.client
 import json
+import re
 import socket
 import threading
 import time
@@ -22,14 +24,94 @@ def build_body(model, prompt, max_tokens, seed, temperature=None, system=None):
 
 
 CONNECT_S = 30.0
+REDACTED = "[api-key]"
+ERROR_CHARS = 500           # how much of a non-200 body is kept
+MARGIN_S = 1.0              # the longest wait for the bytes past that, wanted only to redact a key that straddles the cut
+# Neither repr nor JSON quoting changes these (but for the optional \/), and 8 characters keeps redaction off ordinary output.
+KEY_PATTERN = r"[A-Za-z0-9._~+/=-]{8,}"
+
+
+def check_endpoint(base_url, api_key=None):
+    """Raise ValueError unless the URL and key are safe to use. The messages never contain either of them."""
+    if not re.fullmatch(r"[!-~]*", base_url):
+        raise ValueError("the URL may hold only printable ASCII, with no spaces")
+    if any(ch in base_url for ch in "@?#"):
+        raise ValueError("the URL must not hold credentials, a query or a fragment")
+    try:
+        u = urllib.parse.urlparse(base_url)
+        scheme, host, _ = u.scheme.lower(), u.hostname, u.port       # .port raises on a bad port
+    except ValueError:
+        raise ValueError("the URL cannot be parsed (check the host and port)") from None
+    if scheme == "https":
+        raise ValueError("https is not supported yet (issue #2)")
+    if scheme != "http":
+        raise ValueError("the URL must start with http://")
+    if not host:
+        raise ValueError("the URL has no host")
+    if api_key and not re.fullmatch(KEY_PATTERN, api_key):
+        raise ValueError("the API key must be at least 8 characters from A-Z a-z 0-9 . _ ~ + / = -")
+
+
+class _Redactor:
+    """Replaces the key, plain or with JSON's \\/ for /, in strings, lists and dicts. `count` is the replacements made."""
+
+    def __init__(self, key):
+        self.forms = list(dict.fromkeys((key.replace("/", "\\/"), key))) if key else []
+        self.count = 0
+
+    def __call__(self, value):
+        if isinstance(value, str):
+            for form in self.forms:
+                self.count += value.count(form)
+                value = value.replace(form, REDACTED)
+            return value
+        if isinstance(value, list):
+            return [self(v) for v in value]
+        if isinstance(value, dict):
+            return {self(k): self(v) for k, v in value.items()}
+        return value
+
+    def drop_partial(self, text):
+        """`text` without a trailing start of the key, left where a read stopped part-way through an echo."""
+        n = max((n for form in self.forms for n in range(1, len(form)) if text.endswith(form[:n])), default=0)
+        return text[:len(text) - n]
+
+
+def _error_body(resp, sock, redact):
+    """The start of a non-200 body, redacted and cut. Without a key, one read of ERROR_CHARS bytes."""
+    data = resp.read(ERROR_CHARS)
+    if not redact.forms:
+        return data.decode("utf-8", "replace")
+    # A key that starts before the cut, in its longest (escaped) form, ends within this margin. The server may hold the
+    # connection open with less than that to send, so the extra bytes get a short timeout.
+    want = ERROR_CHARS + 2 * max(map(len, redact.forms))
+    sock.settimeout(MARGIN_S)
+    try:
+        while len(data) < want:
+            piece = resp.read1(want - len(data))
+            if not piece:
+                break
+            data += piece
+    except (OSError, http.client.HTTPException):
+        pass                                    # what has arrived is enough to report the error
+    text = redact(data.decode("utf-8", "replace"))
+    if not resp.isclosed():                     # more was to come: the end may be part of a key
+        text = redact.drop_partial(text)
+    return text[:ERROR_CHARS]                   # redaction shortens the text, so the cut comes last
 
 
 def stream_chat(base_url, body, cap_s, api_key=None, now=time.perf_counter, connect_s=CONNECT_S):
     """POST {base_url}/chat/completions with `body`. Returns a dict (see keys below).
 
     Plain http only. A connection that is refused, does not open within connect_s seconds or breaks, and any HTTP or
-    stream error, is an endpoint error: `error` is set. It says nothing about the model.
+    stream error, is an endpoint error: `error` is set. It says nothing about the model. Errors are data, except a URL
+    or key refused by check_endpoint, which raises ValueError before any connection.
+
+    An API key the server sends back is replaced by [api-key] throughout, and `redactions` (present only then) counts
+    the replacements.
     """
+    check_endpoint(base_url, api_key)
+    redact = _Redactor(api_key)
     out = {"http_status": None, "error": None, "capped": False, "content": "", "reasoning": "", "finish_reason": None,
            "usage": None, "timings": None, "ttft_s": None, "ttft_content_s": None, "wall_s": None, "n_chunks": 0,
            "done_marker": False}
@@ -55,16 +137,17 @@ def stream_chat(base_url, body, cap_s, api_key=None, now=time.perf_counter, conn
     try:
         conn.connect()
         conn.sock.settimeout(cap_s + 30)
+        sock = conn.sock                       # getresponse drops conn.sock when the response ends only at close
         conn.request("POST", u.path, json.dumps(body).encode("utf-8"), headers)
         resp = conn.getresponse()
         out["http_status"] = resp.status
         if resp.status != 200:
-            out["error"] = "HTTP %d: %s" % (resp.status, resp.read(500).decode("utf-8", "replace"))
+            out["error"] = "HTTP %d: %s" % (resp.status, _error_body(resp, sock, redact))
         else:
             for raw in resp:
                 line = raw.decode("utf-8", "replace").strip()
                 if line.startswith("error"):                 # llama-server can emit `error: {...}` mid-stream
-                    out["error"] = "server error line: " + line[:300]
+                    out["error"] = "server error line: " + redact(line)[:300]
                     break
                 if not line.startswith("data:"):
                     continue
@@ -75,7 +158,7 @@ def stream_chat(base_url, body, cap_s, api_key=None, now=time.perf_counter, conn
                 ch = json.loads(payload)
                 out["n_chunks"] += 1
                 if ch.get("error"):
-                    out["error"] = "stream error: " + str(ch["error"])[:300]
+                    out["error"] = "stream error: " + str(redact(ch["error"]))[:300]
                     break
                 if ch.get("usage"):
                     out["usage"] = ch["usage"]
@@ -108,6 +191,9 @@ def stream_chat(base_url, body, cap_s, api_key=None, now=time.perf_counter, conn
         out["error"] = None            # a cap is an outcome, not an error; partial output is kept
         out["finish_reason"] = out["finish_reason"] or "capped"
     out["wall_s"] = round(now() - t0, 3)
+    out = {k: redact(v) for k, v in out.items()}     # the fixed result keys stay as they are
+    if redact.count:
+        out["redactions"] = redact.count
     return out
 
 
