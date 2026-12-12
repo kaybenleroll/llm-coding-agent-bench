@@ -27,12 +27,11 @@ Runs one model through the tasks, one attempt at a time, and marks each program.
 
 `kind` is `openai` or `openrouter`. `key` (optional) is the name of a key file.
 
-A run file says what to run. Pass it with `--run-file`; its name must end `.local.json`, which git ignores. Copy `run.example.json` to start:
+A run file says what to run. Pass it with `--run-file`; its name must end `.local.json`, which git ignores. `run.example.json` is an example for [OpenRouter](#a-run-through-openrouter). A run file for a local server is:
 
-    cp harness/run.example.json run.local.json
-    python3 -I harness/run.py --run-file run.local.json --dry-run
+    {"endpoint": "local", "models": ["NAME"], "tasks": ["recurrence"], "languages": ["python"], "rungs": [0], "repeats": 1}
 
-Its fields, all optional except as said below: `endpoint`, `models` (a list), `tasks`, `languages`, `rungs` (lists), `repeats`, `max_tokens`, `temperature`, `seed_base`, `cap_s`. Both files are strict JSON: unknown, repeated or wrongly typed fields, `NaN` and `Infinity` are refused. `max_tokens` and `repeats` are at least 1, rungs and `seed_base` at least 0, `cap_s` above 0 and at most 86400, `temperature` from 0 to 2. The command line options get the same checks.
+Its fields, all optional except as said below: `endpoint`, `models` (a list), `tasks`, `languages`, `rungs` (lists), `repeats`, `max_tokens`, `temperature`, `seed_base`, `cap_s`, `provider`, `budget_usd`. A model is a name, or `{"model": "a/b", "provider": "slug"}` to override the top-level `provider`. Both files are strict JSON: unknown, repeated or wrongly typed fields, `NaN` and `Infinity` are refused. `max_tokens` and `repeats` are at least 1, rungs and `seed_base` at least 0, `cap_s` above 0 and at most 86400, `temperature` from 0 to 2, `budget_usd` above 0. The command line options get the same checks.
 
 `endpoint` is a catalogue name, or an object for a server of your own that needs a key:
 
@@ -46,11 +45,11 @@ Every endpoint declares `billing`: `per-request`, `time` or `free`. There is no 
 
 - `--base-url` needs `--billing`, also for loopback. `--billing` is allowed only with `--base-url`: a run file cannot change the billing of a catalogue entry.
 - A server of your own on the same host as a `per-request` catalogue entry must be declared `per-request`.
-- A `per-request` endpoint allows `--dry-run` only for now: a real run needs the money cap, which is not built yet (issue #46).
+- A `per-request` endpoint needs a [cost cap](#the-cost-cap) (`budget_usd`, or `--budget-usd`) for anything but `--dry-run`. For `time` and `free` there is none: a budget that is given is not used, and the run says so.
 
 ### Precedence
 
-The command line wins over the run file, which wins over the default. The catalogue holds only the endpoint. `--base-url` replaces the whole endpoint, including the run file's: no key is sent. `--model` replaces the run file's model list. `--tasks`, `--languages`, `--rungs`, `--repeats`, `--max-tokens`, `--temperature`, `--seed-base` and `--cap-s` replace the field of the same name; all other options exist only on the command line. Options may not be abbreviated.
+The command line wins over the run file, which wins over the default. The catalogue holds only the endpoint. `--base-url` replaces the whole endpoint, including the run file's: no key is sent and no provider is pinned. `--model` replaces the run file's model list, with any `provider` given inside it; the top-level `provider` still applies. `--tasks`, `--languages`, `--rungs`, `--repeats`, `--max-tokens`, `--temperature`, `--seed-base`, `--cap-s` and `--budget-usd` replace the field of the same name; all other options exist only on the command line. Options may not be abbreviated.
 
 Several models run one after another, each with its own records, warm-up, error count and summary. Two models that would share a record folder are refused. `--dry-run` ends with a line giving the number of models, attempts (recorded and to request), warm-ups and the budget.
 
@@ -62,6 +61,29 @@ A key is in `~/.config/llm-coding-agent-bench/keys/NAME`, where `NAME` is 1 to 6
     (umask 077; read -rs KEY && printf '%s\n' "$KEY" > ~/.config/llm-coding-agent-bench/keys/NAME)
 
 The key is read before any request or write, also for `--dry-run`. `--api-key` no longer exists.
+
+## A run through OpenRouter
+
+1. Make a key on OpenRouter **with a credit limit**. The limit on the key is the backstop for everything the harness's own cap cannot see (below).
+2. Put it in the key file `openrouter` (see [Key files](#key-files): mode 600, in a folder of mode 700).
+3. `cp harness/run.example.json run.local.json`, then set the model, the provider and `budget_usd` in it.
+4. Find the full endpoint slug of the provider: the copy button on the model's page, or the `tag` field of `GET https://openrouter.ai/api/v1/models/{author}/{slug}/endpoints`.
+5. `python3 -I harness/run.py --run-file run.local.json --dry-run`
+6. `python3 -I harness/run.py --run-file run.local.json`
+
+An `openrouter` endpoint needs a provider pin for every model. Only that provider is used, with no fallback, and it must support every field sent (`require_parameters`). Each record holds the pin, the name of the provider that served the reply (compare the two yourself; the harness does not), the reply id, the tokens and the cost. No reasoning setting is sent. Account-wide settings (allowed providers, presets, plugins) can affect routing, and `require_parameters` can leave no provider (for example one without `seed`), which shows as a failed warm-up.
+
+### The cost cap
+
+- It counts the cost in USD of every request, warm-ups included: what this run sends, plus what is already recorded under `--archive` for the models of this run. At the cap nothing more is sent; records that lack a marking are still marked. The check is made before each request, so a run may overshoot by one request. The run exits 6 only if a request was held back. If the last request of the matrix is the one that crosses the cap, it exits 0: the spend is recorded, and a later run that needs a request exits 6. So exit 0 does not by itself mean that spend is within the cap.
+- The cost of a reply is `usage.cost`. Without it (for example when the wall-clock cap cut the reply off) OpenRouter is asked for it by the reply id, at most five times. A request that never went out, or was answered with an HTTP status other than 200, counts as 0.
+- If a cost cannot be found, the run stops with exit 6, and a resume looks it up again and will not send anything until it is known.
+- A cost that stays unknown: check it on the provider's account, then remove the record and its `.grade.json` (a warm-up record has no marking). That spend then drops out of the cap; the key's credit limit is the backstop.
+- The total is read from the records under `--archive`, so a fresh `--archive` starts it again from zero.
+- **Set a credit limit on the key as a backstop.** With some OpenRouter providers, cancelling a stream (as the wall-clock cap does) does not stop billing. The harness cap also does not cover upstream spend with bring-your-own-key, the spend of a run that was killed before it wrote its record, records that were removed, or spend recorded under another `--archive`.
+- `--dry-run` prints the cap and the recorded spend, with the number of records of unknown cost. It uses no network, so it looks nothing up.
+
+A per-token service that reports no cost is not supported. A rented server (billed by time) has no money cap: use a prepaid balance, switch auto-recharge off, set a stop time, and delete the instance afterwards.
 
 ## Prompt
 
@@ -88,11 +110,11 @@ To mark a single program file without a model, put it in a folder as `solution.<
 
 Each attempt record holds the prompt, the settings sent, the raw answer, the extracted program, token counts and timings, the trusted flag, and the versions it was made with: the test version, a fingerprint of the published limits, the machine factor, the container version and a fingerprint of the prompt. Each run also writes a summary. The record of an endpoint error is never marked.
 
-Each record also holds a fingerprint: the base URL, the provider pin, the model ID, `max_tokens`, the temperature, the seed, the other fields of the request body, the wall-clock cap, the hash of the prompt, the test version, the hash of the limits file, the container version and the machine factor. Before it sends or writes anything, a run compares it with the current settings for every record in the folder of each model, including tasks and languages that this run does not ask for. Any difference stops the run (exit 2) and names the differing fields; so does a record without a fingerprint. There is no override: to change a setting, use another `--archive` or move the records aside. A dry run does not make this check.
+Each record also holds a fingerprint: the base URL, the provider pin, the model ID, `max_tokens`, the temperature, the seed, the other fields of the request body, the wall-clock cap, the hash of the prompt, the test version, the hash of the limits file, the container version and the machine factor. Before it sends or writes anything, a run compares it with the current settings for every record in the folder of each model, including tasks and languages that this run does not ask for. Any difference stops the run (exit 2) and names the differing fields; so does a record without a fingerprint. There is no override: to change a setting, use another `--archive` or move the records aside (a fresh `--archive` also starts the total of the [cost cap](#the-cost-cap) again from zero). A dry run does not make this check.
 
 An existing record counts as done, an endpoint error included. There is no retry option: to try an attempt again, remove its record **and** its `.grade.json`.
 
-Exit codes of `run.py`: 0 done, 2 usage or configuration error, a refusal, a corrupt archive, records made with other settings or test files that do not match the list, 3 the gate command failed, 4 the warm-up request failed, 5 too many endpoint errors in a row. With several models, 2 and 3 stop the run; 4 and 5 end that model only, and the exit status is the first of them.
+Exit codes of `run.py`: 0 done, 2 usage or configuration error, a refusal, a corrupt archive, records made with other settings or test files that do not match the list, 3 the gate command failed, 4 the warm-up request failed, 5 too many endpoint errors in a row, 6 a request was held back because recorded spend had reached the cost cap, or the cost of a request could not be found. If the last request of the matrix is the one that crosses the cap, the run exits 0, so 0 does not by itself mean that spend is within the cap. A warm-up that failed and whose cost is unknown gives 6. With several models, 2 and 3 stop the run, and so does an unknown cost; at the cap nothing more is sent, but the marking still finishes for all models; 4 and 5 end that model only. The exit status is the code that stopped the run, else the first per-model failure.
 
 ## Tests
 

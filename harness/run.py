@@ -4,7 +4,7 @@
     python3 -I harness/run.py --run-file run.local.json [--model NAME] [--dry-run]
     python3 -I harness/run.py --base-url http://HOST:PORT/v1 --billing free --model NAME \
         --tasks recurrence,graph --languages python,go --rungs 0,1,2 --repeats 3 \
-        [--archive DIR] [--gate-cmd CMD] [--max-tokens N] [--temperature T] [--cap-s 1200] [--dry-run]
+        [--archive DIR] [--gate-cmd CMD] [--max-tokens N] [--temperature T] [--cap-s 1200] [--budget-usd X] [--dry-run]
 
 The endpoint comes from the catalogue (endpoints.json) through a run file, or from --base-url. A key is read from a key
 file, never from the command line. One model at a time, one attempt at a time, no concurrency. Nothing is retried: an
@@ -13,13 +13,20 @@ not a failure of the model.
 
 A record also holds a fingerprint of the endpoint and settings; a resume over a record made with others is refused.
 
+An endpoint that bills per request needs a budget in USD. The cost of every request, warm-ups included, is added to the
+cost already recorded under the archive; at the budget nothing more is sent. A request may overshoot it.
+
 Exit codes: 0 done, 2 usage, configuration, corrupt record or fingerprint mismatch, 3 gate command failed (clean abort, nothing written for
-that attempt), 4 warm-up failed, 5 too many consecutive endpoint errors. With several models 2 and 3 stop the run; 4 and
-5 end that model only, and the exit status is the first of them.
+that attempt), 4 warm-up failed, 5 too many consecutive endpoint errors, 6 a request held back at the cost cap or the cost of
+a request not found. If the last request of the matrix crosses the cap, nothing is held back and the run exits 0, so 0
+does not by itself mean that spend is within the cap; a later run that needs a request exits 6. With several models 2, 3
+and 6 stop the run (at the cap, only the sending stops: records without a grade are still graded); 4 and 5 end that model
+only, and the exit status is the stopping code, else the first of them.
 """
 import argparse
 import datetime
 import json
+import math
 import os
 import re
 import shlex
@@ -47,6 +54,7 @@ DEFAULT_TESTS_LIST = os.path.join(REPO, "tasks", "tests.json")
 DEFAULT_TRUSTED = os.path.join(REPO, "tasks", "trusted.json")
 ENDPOINT_ERROR = "endpoint-error"   # the request failed: the endpoint is at fault, not the model
 WARMUP_PROMPT = "Reply with the single word OK."
+LOOKUP_DELAYS = (1, 2, 4, 8)        # seconds between the (at most 5) cost lookups of one reply
 
 
 def utc_now():
@@ -165,7 +173,8 @@ def attempt_request(cfg, tcfg, model, language, rung, repeat, versions):
     """
     seed = cfg.seed_base + repeat
     pr = P.build_prompt(tcfg["spec"], rung, language) if tcfg else None
-    body = C.build_body(model, pr["prompt"] if pr else "", cfg.max_tokens, seed, cfg.temperature)
+    body = C.build_body(model, pr["prompt"] if pr else "", cfg.max_tokens, seed, cfg.temperature,
+                        provider=cfg.pins.get(model))
     fp = fingerprint(cfg, model, seed, pr and pr["prompt_sha256"], tcfg and tcfg.get("tests_version"), versions, body)
     return pr, seed, body, fp
 
@@ -223,6 +232,143 @@ def preflight(cfg, models, tasks, versions):
     return not (missing or different)
 
 
+def extra_headers(cfg):
+    """OpenRouter says which provider served a reply only when asked."""
+    return {"X-OpenRouter-Metadata": "enabled"} if cfg.kind == "openrouter" else {}
+
+
+def looked_up_cost(cfg, gen_id):
+    """(cost or None, lookups made) for one OpenRouter reply id. The figure may not be there at once."""
+    for n, delay in enumerate((0,) + LOOKUP_DELAYS, 1):
+        time.sleep(delay)
+        usd = C.lookup_generation(cfg.base_url, gen_id, cfg.api_key)
+        if usd is not None:
+            return usd, n
+    return None, n
+
+
+def request_cost(cfg, res):
+    """{"usd", "source", "lookups"} of one request. usd None means unknown: it is never taken as 0."""
+    def cost(usd, source, lookups=0):
+        return {"usd": usd, "source": source, "lookups": lookups}
+
+    if cfg.billing != "per-request":
+        return cost(None, "not-counted")
+    if not res["sent"]:
+        return cost(0.0, "not-sent")
+    usage = res["usage"]
+    if isinstance(usage, dict) and C.is_cost(usage.get("cost")):
+        return cost(float(usage["cost"]), "usage")
+    # refused before generation, so there is no id to look up. No status at all is not this case.
+    if type(res["http_status"]) is int and res["http_status"] != 200:
+        return cost(0.0, "rejected")
+    lookups = 0
+    if cfg.kind == "openrouter" and res["id"]:
+        usd, lookups = looked_up_cost(cfg, res["id"])
+        if usd is not None:
+            return cost(usd, "generation", lookups)
+    return cost(None, "unknown", lookups)
+
+
+def served_provider(router):
+    """The name of the provider openrouter_metadata marks as selected, or None."""
+    try:
+        for endpoint in router["endpoints"]["available"]:
+            if endpoint.get("selected") is True:
+                name = endpoint.get("provider")
+                return name if isinstance(name, str) else None
+    except (AttributeError, KeyError, TypeError):
+        pass
+    return None
+
+
+def provider_record(cfg, model, res):
+    return {"pinned": cfg.pins.get(model), "served": served_provider(res["router"]),
+            "response_model": res["response_model"], "response_id": res["id"]}
+
+
+class Money:
+    """The one cost total of an invocation, against the cap of an endpoint that bills per request."""
+
+    def __init__(self, cfg):
+        self.counts = cfg.billing == "per-request"
+        self.cap = cfg.budget_usd
+        self.costs = []
+        self.refused = False        # a request was not sent because of the cap
+        self.unknown = None         # the record of a request whose cost was not found
+
+    def spent(self):
+        return math.fsum(self.costs)
+
+    def may_send(self):
+        if self.counts and self.spent() >= self.cap:
+            self.refused = True
+            return False
+        return True
+
+    def add(self, cost, path):
+        if not self.counts:
+            return
+        if cost["usd"] is None:
+            self.unknown = path
+        else:
+            self.costs.append(cost["usd"])
+
+
+def unknown_cost(path):
+    print("cost unknown for %s: check the cost on the provider's account, then remove the record and its .grade.json; "
+          "that spend then drops out of the cap, and the key's credit limit is the backstop" % path, file=sys.stderr)
+
+
+def recorded_costs(cfg, models):
+    """(known costs, [(path, record)] of unknown cost) of the per-request warm-up and attempt records of these models.
+
+    A record that cannot be read or verified is (path, None): its cost is unknown too.
+    """
+    known, unknown = [], []
+    for model in models:
+        folder = os.path.join(cfg.archive, A.slug(model))
+        warmups = sorted(n for n in os.listdir(folder) if n.startswith("warmup-") and n.endswith(".json")) \
+            if os.path.isdir(folder) else []
+        for path in [os.path.join(folder, n) for n in warmups] + list(stored_records(folder)):
+            try:
+                rec = A.load_verified(path)
+                billing = rec.get("billing")
+            except (OSError, ValueError, AttributeError):
+                unknown.append((path, None))
+                continue
+            if billing != "per-request":
+                continue
+            cost = rec.get("cost")
+            usd = cost.get("usd") if isinstance(cost, dict) else None
+            if C.is_cost(usd):
+                known.append(usd)
+            else:
+                unknown.append((path, rec))
+    return known, unknown
+
+
+def add_recorded_costs(cfg, money):
+    """Count what is already recorded, before the first request. Returns 0, or the exit code that stops the run.
+
+    A record of unknown cost is looked up again by its reply id; the record itself is not changed.
+    """
+    known, unknown = recorded_costs(cfg, cfg.models)
+    money.costs.extend(known)
+    for path, rec in unknown:
+        if rec is None:
+            print("ABORT: corrupt record %s (it is never overwritten; move it aside)" % path, file=sys.stderr)
+            return 2
+        provider = rec.get("provider")
+        gen_id = provider.get("response_id") if isinstance(provider, dict) else None
+        usd = looked_up_cost(cfg, gen_id)[0] if cfg.kind == "openrouter" and gen_id else None
+        if usd is None:
+            unknown_cost(path)
+            return 6
+        money.costs.append(usd)
+    return 0
+
+
 def build_record(cfg, tcfg, model, task, language, rung, repeat, versions, trusted_table):
     """Make the request for one attempt and assemble the (unsealed) record.
 
@@ -232,8 +378,9 @@ def build_record(cfg, tcfg, model, task, language, rung, repeat, versions, trust
     """
     pr, seed, body, fp = attempt_request(cfg, tcfg, model, language, rung, repeat, versions)
     started = utc_now()
-    res = C.stream_chat(cfg.base_url, body, cfg.cap_s, cfg.api_key)
+    res = C.stream_chat(cfg.base_url, body, cfg.cap_s, cfg.api_key, extra_headers=extra_headers(cfg))
     finished = utc_now()
+    cost = request_cost(cfg, res)
     ex = X.extract(res["content"], language) if not res["error"] else {
         "rule_version": X.EXTRACT_VERSION, "status": "no-code", "branch": ENDPOINT_ERROR, "code": None}
     pt, ct, rt, tsrc = C.token_counts(res)
@@ -241,7 +388,7 @@ def build_record(cfg, tcfg, model, task, language, rung, repeat, versions, trust
     settings.update({"endpoint": cfg.base_url.rstrip("/") + "/chat/completions", "cap_s": cfg.cap_s,
                      "temperature_sent": body.get("temperature"),
                      "temperature_note": "server preset default" if cfg.temperature is None else "override",
-                     "thinking_control_sent": False})
+                     "thinking_control_sent": False, "extra_headers": extra_headers(cfg)})
     outcome = ENDPOINT_ERROR if res["error"] else ("capped" if res["capped"] else "ok")
     record = {
         "kind": "attempt", "record_schema": A.RECORD_SCHEMA, "harness_version": A.HARNESS_VERSION,
@@ -263,6 +410,7 @@ def build_record(cfg, tcfg, model, task, language, rung, repeat, versions, trust
         "tokens": {"prompt": pt, "completion": ct, "reasoning": rt, "source": tsrc},
         "ttft_s": res["ttft_s"], "ttft_content_s": res["ttft_content_s"], "wall_s": res["wall_s"],
         "timings": res["timings"], "speed": C.speed_summary(res["timings"]), "usage": res["usage"],
+        "billing": cfg.billing, "cost": cost, "provider": provider_record(cfg, model, res),
         "started_utc": started, "finished_utc": finished,
     }
     if "redactions" in res:                 # an answer altered by redaction must be visible
@@ -271,17 +419,20 @@ def build_record(cfg, tcfg, model, task, language, rung, repeat, versions, trust
 
 
 def warmup(cfg, model, seed):
-    body = C.build_body(model, WARMUP_PROMPT, 16, seed, cfg.temperature)
-    res = C.stream_chat(cfg.base_url, body, min(cfg.cap_s, 300), cfg.api_key)
+    """Send the warm-up and save its record. Returns (ok, record path, cost)."""
+    body = C.build_body(model, WARMUP_PROMPT, 16, seed, cfg.temperature, provider=cfg.pins.get(model))
+    res = C.stream_chat(cfg.base_url, body, min(cfg.cap_s, 300), cfg.api_key, extra_headers=extra_headers(cfg))
+    cost = request_cost(cfg, res)
     rec = {"kind": "warmup", "harness_version": A.HARNESS_VERSION, "model": model, "started_utc": utc_now(),
            "scored": False, "error": res["error"], "capped": res["capped"], "wall_s": res["wall_s"],
-           "ttft_s": res["ttft_s"], "answer_head": res["content"][:80], "timings": res["timings"]}
+           "ttft_s": res["ttft_s"], "answer_head": res["content"][:80], "timings": res["timings"],
+           "usage": res["usage"], "billing": cfg.billing, "cost": cost, "provider": provider_record(cfg, model, res)}
     if "redactions" in res:
         rec["redactions"] = res["redactions"]
     rec = A.seal(rec)
     path = os.path.join(cfg.archive, A.slug(model), "warmup-%s.json" % file_stamp())
     A.write_json_atomic(path, rec)
-    return res["error"] is None, path
+    return res["error"] is None, path, cost
 
 
 def matrix(cfg, tasks):
@@ -327,6 +478,8 @@ def parse_args(argv):
     ap.add_argument("--max-tokens", type=int, default=None, help="default 32768")
     ap.add_argument("--temperature", type=float, default=None, help="default: not sent (server preset)")
     ap.add_argument("--cap-s", type=float, default=None, help="wall-clock cap per attempt, seconds (default 1200)")
+    ap.add_argument("--budget-usd", type=float, default=None,
+                    help="cost cap in USD, required when the endpoint bills per request")
     ap.add_argument("--no-warmup", action="store_true")
     ap.add_argument("--gate-cmd", default=None, help="run before each attempt (and the warm-up); non-zero exit aborts the run")
     ap.add_argument("--no-grade", action="store_true")
@@ -381,10 +534,8 @@ def main(argv=None):
     except ValueError as exc:
         print("endpoint: %s" % exc, file=sys.stderr)
         return 2
-    if cfg.billing == "per-request" and not cfg.dry_run:
-        print("config: a per-request endpoint needs the money cap, which is not built yet (issue #46); "
-              "only --dry-run is allowed", file=sys.stderr)
-        return 2
+    if cfg.billing != "per-request" and cfg.budget_usd is not None:
+        print("budget given but not used: billing is %s" % cfg.billing)
     tasks = P.load_tasks(cfg.tasks_file)
     langs = P.load_languages()
     for t in cfg.tasks:
@@ -418,12 +569,21 @@ def main(argv=None):
     versions = run_versions(cfg)
     if not preflight(cfg, cfg.models, tasks, versions):
         return 2
+    money = Money(cfg)
+    if money.counts:
+        code = add_recorded_costs(cfg, money)
+        if code:
+            return code
     failure = 0
     for model in cfg.models:
-        code = run_model(cfg, model, tasks, versions, trusted_table)
-        if code in (2, 3):
+        code = run_model(cfg, model, tasks, versions, trusted_table, money)
+        if code in (2, 3) or money.unknown:
             return code
-        failure = failure or code
+        if code != 6:               # at the cap the other models still get their grade-only work done
+            failure = failure or code
+    if money.refused:
+        print("cost cap reached: %.6g USD spent of %.6g; nothing more was sent" % (money.spent(), money.cap), file=sys.stderr)
+        return 6
     return failure
 
 
@@ -439,16 +599,23 @@ def dry_run(cfg, tasks):
             recorded += exists
             new += not exists
         warmups += bool(new) and not cfg.no_warmup
-    budget = ("none; a per-request endpoint allows only a dry run until there is a money cap" if cfg.billing == "per-request"
-              else "none (billing %s)" % cfg.billing)
+    if cfg.billing == "per-request":
+        known, unknown = recorded_costs(cfg, cfg.models)        # no network, so nothing is looked up
+        budget = "%s, recorded spend: %.6g USD" % (
+            "cap not set" if cfg.budget_usd is None else "cap %.6g USD" % cfg.budget_usd, math.fsum(known))
+        if unknown:
+            budget += " known, plus %d records of unknown cost" % len(unknown)
+    else:
+        budget = "none (billing %s)" % cfg.billing
     print("models: %d, attempts: %d (%d recorded, %d to request), warm-ups: %d, budget: %s"
           % (len(cfg.models), attempts, recorded, attempts - recorded, warmups, budget))
 
 
-def run_model(cfg, model, tasks, versions, trusted_table):
+def run_model(cfg, model, tasks, versions, trusted_table, money):
     """All attempts of one model, with its own warm-up, error count and summary. Returns the exit code."""
     done, skipped, regraded, errors, consecutive = [], [], [], 0, 0
     first = True
+    capped_out = False          # a request of this model was not sent because of the cap
 
     def finish(code):
         summ = A.seal({"kind": "run-summary", "harness_version": A.HARNESS_VERSION, "model": model,
@@ -482,14 +649,27 @@ def run_model(cfg, model, tasks, versions, trusted_table):
                 skipped.append(aid)
                 print("%s skip (record exists)" % aid)
             continue
+        if not money.may_send():
+            capped_out = True
+            print("%s not sent (cost cap reached)" % aid)
+            continue
         if not run_gate(cfg.gate_cmd):
             print("ABORT: gate command failed before %s; nothing written for it" % aid, file=sys.stderr)
             return 3
         if first and not cfg.no_warmup:
-            ok, wpath = warmup(cfg, model, cfg.seed_base)
+            first = False
+            ok, wpath, cost = warmup(cfg, model, cfg.seed_base)
             print("warm-up %s -> %s" % ("ok" if ok else "FAILED", wpath))
+            money.add(cost, wpath)
+            if money.unknown:           # before the failed warm-up: an unknown cost stops the whole run
+                unknown_cost(wpath)
+                return finish(6)
             if not ok:
                 return finish(4)
+            if not money.may_send():
+                capped_out = True
+                print("%s not sent (cost cap reached)" % aid)
+                continue
         first = False
         rec = build_record(cfg, tcfg, model, task, language, rung, repeat, versions, trusted_table)
         A.write_record(rec_path, rec)
@@ -497,10 +677,14 @@ def run_model(cfg, model, tasks, versions, trusted_table):
         print("%s %s extraction=%s/%s wall=%ss ttft=%s" % (aid, rec["outcome"], rec["extraction"]["status"],
                                                           rec["extraction"]["branch"], rec["wall_s"], rec["ttft_s"]))
         done.append(aid)
+        money.add(rec["cost"], rec_path)
         if rec["outcome"] == ENDPOINT_ERROR:
             errors += 1
             consecutive += 1
             write_grade(rec_path, rec, not_graded(ENDPOINT_ERROR))
+            if money.unknown:
+                unknown_cost(rec_path)
+                return finish(6)
             if consecutive >= cfg.max_consecutive_errors:
                 print("ABORT: %d consecutive endpoint errors" % consecutive, file=sys.stderr)
                 return finish(5)
@@ -509,7 +693,10 @@ def run_model(cfg, model, tasks, versions, trusted_table):
         if not cfg.no_grade:
             g = grade_one(cfg, task, tcfg, rec, rec_path, language, rung)
             print("%s grade %s%s" % (aid, g.get("status"), "" if g.get("status") != "graded" else (" pass" if g["all_pass"] else " fail")))
-    return finish(0)
+        if money.unknown:               # after the grade, which needs no request
+            unknown_cost(rec_path)
+            return finish(6)
+    return finish(6 if capped_out else 0)
 
 
 def grade_one(cfg, task, tcfg, rec, rec_path, language, rung):

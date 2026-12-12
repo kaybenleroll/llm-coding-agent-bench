@@ -1,2 +1,3 @@
-{"endpoint": "local", "models": ["NAME"], "tasks": ["recurrence"], "languages": ["python"], "rungs": [0], "repeats": 1,
+{"endpoint": "openrouter", "models": ["AUTHOR/MODEL"], "provider": "PROVIDER-SLUG", "budget_usd": 1.0,
+ "tasks": ["recurrence"], "languages": ["python"], "rungs": [0], "repeats": 1,
  "max_tokens": 32768, "temperature": 0.0, "seed_base": 1000, "cap_s": 1200}

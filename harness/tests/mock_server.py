@@ -1,7 +1,9 @@
 """Mock OpenAI-compatible streaming server (stdlib only) for the harness tests. Binds 127.0.0.1 on an ephemeral port."""
 import json
 import os
+import socket
 import ssl
+import struct
 import subprocess
 import threading
 import time
@@ -37,6 +39,8 @@ class MockServer:
         self.requests = []        # request bodies received
         self.headers_seen = []    # request headers received, one dict per request
         self.default = {"content": "OK"}
+        self.generation = []      # one dict per GET /v1/generation, consumed in order: {"total_cost": x} or {"status": n}; empty -> 404
+        self.gets = []            # (path with query, headers) of each GET
         self.release = threading.Event()      # ends every "hold" when the server stops
         outer = self
 
@@ -45,6 +49,16 @@ class MockServer:
 
             def log_message(self, *a):
                 pass
+
+            def do_GET(self):
+                outer.gets.append((self.path, dict(self.headers)))
+                step = outer.generation.pop(0) if outer.generation else {"status": 404}
+                found = self.path.startswith("/v1/generation?") and "total_cost" in step
+                data = json.dumps({"data": {"total_cost": step["total_cost"]}} if found else {"error": "not found"}).encode()
+                self.send_response(200 if found else step.get("status", 404))
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
 
             def do_POST(self):
                 n = int(self.headers.get("Content-Length", 0))
@@ -57,6 +71,15 @@ class MockServer:
                 if step.get("escape_slash"):
                     auth = auth.replace("/", "\\/")
                 auth = "." * step.get("pad", 0) + auth * step.get("times", 1)
+                if step.get("reset"):         # the request is read; the connection is reset before any byte of a reply
+                    self.connection.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+                    os.close(self.connection.detach())
+                    self.close_connection = True
+                    return
+                if step.get("stall"):         # the request is read and nothing is sent, not even the status line
+                    outer.release.wait(60)
+                    self.close_connection = True
+                    return
                 if "hold" in step:            # an error with no Content-Length, on a connection left open
                     self.send_response(500)
                     self.end_headers()
@@ -91,7 +114,14 @@ class MockServer:
                 def chunk(delta, finish=None, **extra):
                     d = {"choices": [{"index": 0, "delta": delta, "finish_reason": finish}]}
                     d.update(extra)
+                    d.update(named)
                     return d
+
+                named = {k: step[k] for k in ("id", "model") if k in step}
+                metadata = step.get("metadata")
+                if echo == "router":
+                    named = {"id": auth, "model": auth}
+                    metadata = {"endpoints": {"available": [{"provider": auth, "selected": True}]}}
 
                 try:
                     time.sleep(step.get("delay_before", 0))
@@ -105,8 +135,15 @@ class MockServer:
                         send({"error": {"message": auth}})
                     for r in _split(auth if echo == "reasoning" else step.get("reasoning", "")):
                         send(chunk({"reasoning_content": r}))
+                    for r in _split(step.get("delta_reasoning", "")):
+                        send(chunk({"reasoning": r}))
                     for c in _split("```python\n# %s\n```\n" % auth if echo == "content" else step.get("content", "")):
                         send(chunk({"content": c}))
+                    if "error_usage" in step:     # an error inside the 200 stream, on a chunk that also holds the usage
+                        send(dict(named, error={"message": "boom"}, usage=step["error_usage"]))
+                        send("data: [DONE]")
+                        self.wfile.write(b"0\r\n\r\n")
+                        return
                     if step.get("drop"):
                         self.close_connection = True
                         return
@@ -120,7 +157,12 @@ class MockServer:
                     if echo == "usage":
                         usage = dict(usage, echo=[auth])
                     send(chunk({}, auth if echo == "finish_reason" else "stop", timings=timings))
-                    send({"choices": [], "usage": usage})
+                    if "cost" in step:
+                        usage = dict(usage, cost=step["cost"])
+                    last = dict(named, choices=[], usage=usage)
+                    if metadata is not None:
+                        last["openrouter_metadata"] = metadata
+                    send(last)
                     send("data: [DONE]")
                     if not close:
                         self.wfile.write(b"0\r\n\r\n")

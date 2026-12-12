@@ -200,6 +200,12 @@ class ClientTests(unittest.TestCase):
         self.assertNotIn("chat_template_kwargs", b)
         self.assertEqual(C.build_body("m", "p", 1, 1, 0.3)["temperature"], 0.3)
 
+    def test_body_with_a_provider_pin(self):
+        b = C.build_body("m", "p", 100, 7, 0.3, provider="a/b")
+        self.assertEqual(sorted(b), ["max_tokens", "messages", "model", "provider", "seed", "stream", "temperature"])
+        self.assertEqual(b["provider"], {"only": ["a/b"], "order": ["a/b"], "allow_fallbacks": False,
+                                         "require_parameters": True})
+
     def test_stream_ok_with_reasoning_and_timings(self):
         with MockServer() as s:
             s.script = [{"reasoning": "think think", "content": "answer", "usage": {
@@ -796,15 +802,6 @@ class RunFileTests(ConfigBase):
                 path = self.run_file({"base_url": s.base_url, "billing": billing})
                 self.assertIn("per-request", self.refused(s, self.start(path)))
 
-    def test_a_per_request_endpoint_allows_only_a_dry_run(self):
-        with MockServer() as s:
-            self.catalogue(paid=self.entry(s.base_url, billing="per-request"))
-            typed = self.start(self.run_file("paid"), "--base-url", s.base_url, "--billing", "per-request")
-            for argv in (self.start(self.run_file("paid")), typed):
-                self.assertIn("needs the money cap", self.refused(s, argv))
-                self.assertEqual(self.main(argv + ["--dry-run"])[0], 0)
-            self.assertEqual(s.requests, [])
-
     def test_an_endpoint_object_may_not_borrow_a_catalogue_key(self):
         with MockServer() as s:
             self.key_file(KEY, name="shared")
@@ -833,7 +830,9 @@ class CommittedConfigTests(unittest.TestCase):
             self.assertLessEqual(set(entry), {"base_url", "kind", "billing", "key"})
         self.assertEqual({e.get("key") for e in catalogue.values()}, {None, "openrouter"})
         example = CF.load_run_file(os.path.join(HARNESS, "run.example.json"))
-        self.assertIn(example["endpoint"], catalogue)
+        self.assertEqual(catalogue[example["endpoint"]]["kind"], "openrouter")
+        self.assertTrue(example["provider"])
+        self.assertGreater(example["budget_usd"], 0)
 
 
 class KeyFileTests(ConfigBase):
@@ -1189,6 +1188,448 @@ class FingerprintTests(ConfigBase):
             self.assertEqual(fh.read(), before)
         for lang, rep in (("python", 2), ("go", 1), ("go", 2)):
             self.assertEqual(self.rec(rep=rep, lang=lang)["outcome"], "ok")
+
+
+PIN = "prov/slug"
+
+
+class CostBase(ConfigBase):
+    """An OpenRouter-kind endpoint that bills per request, pointing at the stand-in server."""
+
+    def setUp(self):
+        super().setUp()
+        delays = mock.patch.object(R, "LOOKUP_DELAYS", (0, 0, 0, 0))
+        delays.start()
+        self.addCleanup(delays.stop)
+
+    def paid(self, url, *extra, kind="openrouter", billing="per-request", budget=10.0, models=("mock/model:1",),
+             rungs=(0,), repeats=1, warm=False, grade=False):
+        self.key_file(KEY + "\n")
+        self.catalogue(paid={"base_url": url, "kind": kind, "billing": billing, "key": "t"})
+        more = {} if budget is None else {"budget_usd": budget}
+        if kind == "openrouter":
+            more["provider"] = PIN
+        path = self.run_file("paid", models=list(models), rungs=list(rungs), repeats=repeats, **more)
+        argv = ["--run-file", path, "--archive", self.dir, "--tasks-file", os.path.join(TINY, "tasks.json"), "--cap-s", "30"]
+        return argv + ([] if warm else ["--no-warmup"]) + ([] if grade else ["--no-grade"]) + list(extra)
+
+    def records(self, model="mock_model_1", prefix=""):
+        folder = os.path.join(self.dir, model)
+        out = []
+        for root, _, files in os.walk(folder):
+            out += [A.load_verified(os.path.join(root, f)) for f in sorted(files)
+                    if f.startswith(prefix) and f.endswith(".json") and not f.endswith(".grade.json")]
+        return out
+
+    def warm_record(self, model="mock_model_1"):
+        (rec,) = self.records(model, "warmup-")
+        return rec
+
+    def exit_of(self, model="mock_model_1"):
+        return [r["exit"] for r in self.records(model, "run-")]
+
+
+class OpenRouterTests(CostBase):
+    def check_requests(self, s):
+        for body, headers in zip(s.requests, s.headers_seen):
+            self.assertEqual(body["provider"], {"only": [PIN], "order": [PIN], "allow_fallbacks": False,
+                                                "require_parameters": True})
+            self.assertEqual(headers["X-OpenRouter-Metadata"], "enabled")
+            for name in ("cache_prompt", "stream_options", "reasoning", "chat_template_kwargs"):
+                self.assertNotIn(name, body)
+            for name in headers:
+                self.assertNotIn(name.lower(), ("referer", "http-referer", "x-title", "x-openrouter-title"))
+
+    def test_the_provider_is_fixed_and_fallback_off_on_warm_up_and_attempt(self):
+        with MockServer() as s:
+            s.default = {"content": fence(GOOD), "cost": 0.25}
+            rc, _, err = self.main(self.paid(s.base_url, warm=True))
+            self.assertEqual(rc, 0, err)
+            self.assertEqual(len(s.requests), 2)
+            self.check_requests(s)
+
+    def test_a_model_may_override_the_pin(self):
+        with MockServer() as s:
+            s.default = {"cost": 0.0}
+            rc, _, err = self.main(self.paid(s.base_url, models=({"model": "one", "provider": "x/y"}, "two")))
+            self.assertEqual(rc, 0, err)
+            self.assertEqual([r["provider"]["only"] for r in s.requests], [["x/y"], [PIN]])
+
+    def test_a_missing_or_misplaced_pin_is_refused(self):
+        with MockServer() as s:
+            self.paid(s.base_url)
+            path = self.run_file("paid", budget_usd=1.0)
+            self.assertIn("provider pin", self.refused(s, self.start(path)))
+            path = self.run_file("paid", budget_usd=1.0, models=[{"model": "a", "provider": "x"}, "b"])
+            self.assertIn("provider pin", self.refused(s, self.start(path)))
+            self.catalogue(plain=self.entry(s.base_url))
+            for more in ({"provider": PIN}, {"models": [{"model": "a", "provider": PIN}]}):
+                self.assertIn("only for an openrouter", self.refused(s, self.start(self.run_file("plain", **more))))
+
+    def test_a_record_holds_the_model_provider_settings_tokens_and_cost(self):
+        metadata = {"endpoints": {"available": [{"provider": "Other", "selected": False},
+                                                {"provider": "Served Co", "selected": True}]}}
+        with MockServer() as s:
+            s.default = {"content": fence(GOOD), "delta_reasoning": "thinking", "cost": 0.25, "id": "gen-1",
+                         "model": "mock/model-1-dated", "metadata": metadata}
+            self.assertEqual(self.main(self.paid(s.base_url, warm=True))[0], 0)
+            self.assertEqual(s.gets, [])
+        rec = self.rec()
+        self.assertEqual(rec["model"], "mock/model:1")
+        self.assertEqual(rec["billing"], "per-request")
+        self.assertEqual(rec["cost"], {"usd": 0.25, "source": "usage", "lookups": 0})
+        self.assertEqual(rec["provider"], {"pinned": PIN, "served": "Served Co", "response_model": "mock/model-1-dated",
+                                           "response_id": "gen-1"})
+        self.assertEqual(rec["settings"]["extra_headers"], {"X-OpenRouter-Metadata": "enabled"})
+        self.assertEqual(rec["settings"]["provider"]["only"], [PIN])
+        self.assertEqual(rec["fingerprint"]["provider"], PIN)
+        self.assertEqual(rec["fingerprint"]["extra_body"], {})
+        self.assertEqual((rec["tokens"]["prompt"], rec["tokens"]["completion"]), (10, 5))
+        self.assertEqual(rec["reasoning_text"], "thinking")
+        warm = self.warm_record()
+        self.assertEqual((warm["billing"], warm["cost"]["usd"], warm["usage"]["cost"]), ("per-request", 0.25, 0.25))
+        self.assertEqual(warm["provider"], rec["provider"])
+
+    def test_served_is_null_without_metadata(self):
+        with MockServer() as s:
+            s.default = {"cost": 0.1}
+            self.assertEqual(self.main(self.paid(s.base_url))[0], 0)
+        self.assertEqual(self.rec()["provider"], {"pinned": PIN, "served": None, "response_model": None, "response_id": None})
+
+    def test_an_echoed_key_in_the_metadata_or_id_is_redacted(self):
+        with MockServer() as s:
+            s.default = {"echo": "router", "content": "OK", "cost": 0.1}
+            rc, out, err = self.main(self.paid(s.base_url, warm=True))
+            self.assertEqual(rc, 0, err)
+        rec = self.rec()
+        for name in ("served", "response_model", "response_id"):
+            self.assertEqual(rec["provider"][name], "Bearer [api-key]")
+        for found in (rec, self.warm_record()):
+            self.assertNotIn(KEY, json.dumps(found))
+            self.assertGreaterEqual(found["redactions"], 3)
+        self.assertNotIn(KEY, out + err)
+
+    def test_the_example_run_file_runs_dry(self):
+        self.key_file(KEY, name="openrouter")
+        rc, out, err = self.main(["--run-file", self.write("run.local.json", CF.load_run_file(
+            os.path.join(HARNESS, "run.example.json"))), "--archive", self.dir, "--dry-run"])
+        self.assertEqual(rc, 0, err)
+        self.assertIn("budget: cap 1 USD, recorded spend: 0 USD", out)
+
+
+class BudgetTests(CostBase):
+    def test_a_per_request_endpoint_needs_a_cap(self):
+        with MockServer() as s:
+            self.assertIn("needs a budget", self.refused(s, self.paid(s.base_url, budget=None)))
+            for budget in (0, -1, True, "5"):
+                self.refused(s, self.paid(s.base_url, budget=budget))
+            for text in ("nan", "inf", "0", "-1"):
+                err = self.refused(s, self.paid(s.base_url, "--budget-usd=" + text, budget=None))
+                self.assertIn("budget_usd", err)
+            argv = self.paid(s.base_url, budget=None)
+            self.refused(s, argv + ["--base-url", s.base_url, "--billing", "per-request", "--model", "m"])
+        path = self.write("run.local.json", '{"budget_usd": NaN}')
+        with self.assertRaises(CF.ConfigError):
+            CF.load_run_file(path)
+
+    def test_the_cap_stops_the_run_after_the_request_that_crosses_it(self):
+        with MockServer() as s:
+            s.default = {"content": fence(GOOD), "cost": 0.4}
+            rc, out, err = self.main(self.paid(s.base_url, budget=0.7, repeats=4))
+            self.assertEqual(rc, 6, err)
+            self.assertEqual(len(s.requests), 2)
+            self.assertIn("cost cap reached", err)
+        self.assertEqual(self.exit_of(), [6])
+
+    def test_exactly_at_the_cap_stops(self):
+        with MockServer() as s:
+            s.default = {"cost": 0.1}                       # ten of these add up to 1.0, not to a shade under it
+            self.assertEqual(self.main(self.paid(s.base_url, budget=1.0, repeats=12))[0], 6)
+            self.assertEqual(len(s.requests), 10)
+
+    def test_the_last_request_may_cross_the_cap(self):
+        with MockServer() as s:
+            s.default = {"cost": 2.0}
+            self.assertEqual(self.main(self.paid(s.base_url, budget=1.0))[0], 0)
+
+    def test_the_warm_up_is_counted(self):
+        with MockServer() as s:
+            s.default = {"cost": 1.0}
+            self.assertEqual(self.main(self.paid(s.base_url, budget=1.0, warm=True))[0], 6)
+            self.assertEqual(len(s.requests), 1)
+        self.assertEqual(self.records(prefix="r0_"), [])
+        self.assertEqual(self.exit_of(), [6])
+
+    def test_one_total_across_two_models(self):
+        with MockServer() as s:
+            s.default = {"cost": 0.6}
+            argv = self.paid(s.base_url, budget=1.0, models=("m-one", "m-two", "m-three"), warm=True)
+            self.assertEqual(self.main(argv)[0], 6)
+            self.assertEqual([r["model"] for r in s.requests], ["m-one", "m-one"])
+        for model, code in (("m-one", 0), ("m-two", 6), ("m-three", 6)):
+            self.assertEqual(self.exit_of(model), [code], model)
+
+    def test_a_resume_counts_what_is_recorded(self):
+        with MockServer() as s:
+            s.default = {"cost": 0.5}
+            self.assertEqual(self.main(self.paid(s.base_url, budget=1.0, warm=True))[0], 0)      # warm-up and attempt: 1.0
+            self.assertEqual(self.main(self.paid(s.base_url, budget=1.0, warm=True, repeats=2))[0], 6)
+            self.assertEqual(len(s.requests), 2)
+            self.assertEqual(self.main(self.paid(s.base_url, budget=1.5, repeats=3))[0], 6)   # one more, to 1.5
+            self.assertEqual(len(s.requests), 3)
+
+    def test_grading_goes_on_when_the_cap_is_used_up(self):
+        with MockServer() as s:
+            s.default = {"content": "just prose", "cost": 1.0}
+            self.assertEqual(self.main(self.paid(s.base_url, budget=1.0, rungs=(1,)))[0], 0)
+            grade = A.grade_path(A.record_path(self.dir, "mock/model:1", "tiny", "python", 1, 1))
+            self.assertFalse(os.path.exists(grade))
+            rc, _, err = self.main(self.paid(s.base_url, budget=1.0, rungs=(0, 1), grade=True))
+            self.assertEqual(rc, 6, err)
+            self.assertEqual(len(s.requests), 1)
+        self.assertEqual(A.load_verified(grade)["reason"], "extraction-no-code")
+
+    def test_time_and_free_need_no_cap_and_look_nothing_up(self):
+        for billing in ("time", "free"):
+            with self.subTest(billing), MockServer() as s:
+                shutil.rmtree(self.dir)
+                os.makedirs(self.dir)
+                s.default = {"content": "OK", "id": "gen-1"}
+                rc, out, err = self.main(self.paid(s.base_url, billing=billing, budget=None, warm=True))
+                self.assertEqual(rc, 0, err)
+                self.assertNotIn("budget given", out)
+                self.assertEqual(self.rec()["cost"], {"usd": None, "source": "not-counted", "lookups": 0})
+                rc, out, err = self.main(self.paid(s.base_url, billing=billing, budget=0.001, repeats=2))
+                self.assertEqual(rc, 0, err)
+                self.assertIn("budget given but not used: billing is %s" % billing, out)
+                self.assertEqual(s.gets, [])
+
+    def test_a_dry_run_shows_the_size_cap_and_spend_without_a_network(self):
+        with MockServer() as s:
+            s.default = {"cost": 0.25}
+            self.assertEqual(self.main(self.paid(s.base_url))[0], 0)
+        blocked = AssertionError("a dry run must not look up or connect")
+        line = "models: 1, attempts: 2 (1 recorded, 1 to request), warm-ups: 0, budget: "
+        with mock.patch.object(socket.socket, "connect", side_effect=blocked) as connect, \
+                mock.patch.object(socket, "getaddrinfo", side_effect=blocked) as lookup:
+            def last(budget):
+                rc, out, err = self.main(self.paid(s.base_url, "--dry-run", budget=budget, repeats=2))
+                self.assertEqual(rc, 0, err)
+                return out.splitlines()[-1]
+
+            self.assertEqual(last(10.0), line + "cap 10 USD, recorded spend: 0.25 USD")
+            self.assertEqual(last(None), line + "cap not set, recorded spend: 0.25 USD")
+            self.rewrite_cost(None)
+            self.assertEqual(last(None), line + "cap not set, recorded spend: 0 USD known, plus 1 records of unknown cost")
+            connect.assert_not_called()
+            lookup.assert_not_called()
+
+    def rewrite_cost(self, usd):
+        path = A.record_path(self.dir, "mock/model:1", "tiny", "python", 0, 1)
+        rec = A.load_verified(path)
+        rec["cost"] = {"usd": usd, "source": "unknown", "lookups": 0}
+        A.write_record(path, rec)
+
+
+class UnknownCostTests(CostBase):
+    def test_a_capped_request_is_looked_up(self):
+        with MockServer() as s:
+            s.script = [{"endless": True, "id": "gen 1&x"}]
+            s.generation = [{"status": 404}, {"total_cost": 0.5}]
+            rc, _, err = self.main(self.paid(s.base_url, "--cap-s", "1"))
+            self.assertEqual(rc, 0, err)
+            self.assertEqual([p for p, _ in s.gets], ["/v1/generation?id=gen%201%26x"] * 2)
+            self.assertEqual(s.gets[0][1]["Authorization"], "Bearer " + KEY)
+        rec = self.rec()
+        self.assertTrue(rec["capped"])
+        self.assertEqual(rec["cost"], {"usd": 0.5, "source": "generation", "lookups": 2})
+
+    def stops(self, step, **kw):
+        """One request whose cost cannot be found: exit 6, nothing more sent, the way out printed. Returns the record."""
+        with MockServer() as s:
+            s.script = [step]
+            s.default = {"cost": 0.1}
+            rc, _, err = self.main(self.paid(s.base_url, "--cap-s", "1", repeats=2, **kw))
+            self.assertEqual(rc, 6, err)
+            self.assertEqual(len(s.requests), 1)
+            self.assertLessEqual(len(s.gets), 5)
+            self.gets = len(s.gets)
+        for words in ("cost unknown for ", "check the cost on the provider's account", "credit limit"):
+            self.assertIn(words, err)
+        self.assertEqual(self.exit_of(), [6])
+        rec = self.rec()
+        self.assertIsNone(rec["cost"]["usd"])
+        self.assertEqual(rec["cost"]["source"], "unknown")
+        return rec
+
+    def test_a_lookup_that_never_answers_stops_the_run(self):
+        rec = self.stops({"content": "OK", "id": "gen-1"})
+        self.assertEqual((self.gets, rec["cost"]["lookups"]), (5, 5))
+
+    def test_a_useless_lookup_figure_is_not_a_cost(self):
+        for value in (None, -1, "0.1", True, float("nan"), float("inf")):
+            with self.subTest(value=value), MockServer() as s:
+                s.generation = [{"total_cost": value}]
+                self.assertIsNone(C.lookup_generation(s.base_url, "gen-1", KEY))
+
+    def test_a_reset_before_the_reply_is_unknown(self):
+        rec = self.stops({"reset": True})
+        self.assertEqual((rec["outcome"], rec["error"]["http_status"], self.gets), (R.ENDPOINT_ERROR, None, 0))
+
+    def test_a_cap_before_any_status_line_is_unknown(self):
+        rec = self.stops({"stall": True})
+        self.assertTrue(rec["capped"])
+
+    def test_a_request_capped_before_any_chunk_is_unknown(self):
+        rec = self.stops({"delay_before": 3})
+        self.assertTrue(rec["capped"])
+
+    def test_a_reply_without_a_cost_from_another_kind_of_server_is_unknown(self):
+        rec = self.stops({"content": "OK", "id": "gen-1"}, kind="openai")
+        self.assertEqual(self.gets, 0)
+
+    def test_an_unusable_usage_cost_is_not_zero(self):
+        for value in (None, -1, "0", False, float("nan"), float("inf")):
+            with self.subTest(value=value):
+                shutil.rmtree(self.dir)
+                os.makedirs(self.dir)
+                self.stops({"content": "OK", "cost": value})
+
+    def test_the_last_request_of_unknown_cost_still_exits_6(self):
+        with MockServer() as s:
+            self.assertEqual(self.main(self.paid(s.base_url))[0], 6)
+
+    def test_an_unknown_cost_stops_the_other_models_and_is_graded_first(self):
+        with MockServer() as s:
+            s.default = {"content": "just prose"}
+            argv = self.paid(s.base_url, models=("m-one", "m-two"), grade=True)
+            self.assertEqual(self.main(argv)[0], 6)
+            self.assertEqual(len(s.requests), 1)
+        grade = A.grade_path(A.record_path(self.dir, "m-one", "tiny", "python", 0, 1))
+        self.assertEqual(A.load_verified(grade)["reason"], "extraction-no-code")
+        self.assertFalse(os.path.exists(os.path.join(self.dir, "m-two")))
+
+    def test_a_warm_up_of_unknown_cost_exits_6_even_if_it_failed(self):
+        for step in ({"content": "OK"}, {"reset": True}):
+            with self.subTest(step=step), MockServer() as s:
+                shutil.rmtree(self.dir)
+                os.makedirs(self.dir)
+                s.script = [step]
+                rc, _, err = self.main(self.paid(s.base_url, warm=True))
+                self.assertEqual(rc, 6, err)
+                self.assertIn("cost unknown for ", err)
+                self.assertEqual(len(s.requests), 1)
+                self.assertEqual(self.exit_of(), [6])
+                self.assertIsNone(self.warm_record()["cost"]["usd"])
+
+    def test_a_rejected_request_costs_nothing_and_the_run_goes_on(self):
+        with MockServer() as s:
+            s.script = [{"status": 429}]
+            s.default = {"cost": 0.1}
+            rc, _, err = self.main(self.paid(s.base_url, repeats=2))
+            self.assertEqual(rc, 0, err)
+            self.assertEqual(len(s.requests), 2)
+        self.assertEqual(self.rec()["cost"], {"usd": 0.0, "source": "rejected", "lookups": 0})
+
+    def test_a_connect_failure_costs_nothing(self):
+        with socket.socket() as probe:
+            probe.bind(("127.0.0.1", 0))
+            url = "http://127.0.0.1:%d/v1" % probe.getsockname()[1]
+        rc, _, err = self.main(self.paid(url, repeats=2))
+        self.assertEqual(rc, 0, err)
+        for rep in (1, 2):
+            self.assertEqual(self.rec(rep=rep)["cost"], {"usd": 0.0, "source": "not-sent", "lookups": 0})
+
+    def unknown_then_resume(self, step, generation, warm=False):
+        """A first run that ends on an unknown cost, then a resume. Returns (exit, stderr, POSTs, GETs of the resume)."""
+        with MockServer() as s:
+            s.script = [step]
+            s.default = {"cost": 0.1}
+            self.assertEqual(self.main(self.paid(s.base_url, warm=warm))[0], 6)
+            posts, gets = len(s.requests), len(s.gets)
+            path = self.records_path(warm)
+            with open(path, "rb") as fh:
+                before = fh.read()
+            s.generation = list(generation)
+            rc, _, err = self.main(self.paid(s.base_url, repeats=2, budget=self.budget))
+            with open(path, "rb") as fh:
+                self.assertEqual(fh.read(), before)                 # the record is not changed
+            return rc, err, len(s.requests) - posts, len(s.gets) - gets
+
+    budget = 10.0
+
+    def records_path(self, warm):
+        folder = os.path.join(self.dir, "mock_model_1")
+        if warm:
+            return os.path.join(folder, [n for n in os.listdir(folder) if n.startswith("warmup-")][0])
+        return A.record_path(self.dir, "mock/model:1", "tiny", "python", 0, 1)
+
+    def test_a_resume_looks_up_an_unknown_cost_by_its_id(self):
+        for warm in (False, True):
+            with self.subTest(warm=warm):
+                shutil.rmtree(self.dir)
+                os.makedirs(self.dir)
+                self.assertEqual(self.unknown_then_resume({"content": "OK", "id": "gen-1"}, [{"total_cost": 0.2}], warm)[0::2],
+                                 (0, 1 + warm))
+
+    def test_the_looked_up_cost_counts_against_the_cap(self):
+        self.budget = 1.0
+        rc, _, posts, _ = self.unknown_then_resume({"content": "OK", "id": "gen-1"}, [{"total_cost": 1.0}])
+        self.assertEqual((rc, posts), (6, 0))
+
+    def test_a_resume_is_refused_if_the_lookup_fails_or_there_is_no_id(self):
+        for step, gets, warm in (({"content": "OK", "id": "gen-1"}, 5, False), ({"content": "OK"}, 0, False),
+                                 ({"reset": True}, 0, True)):
+            with self.subTest(step=step, warm=warm):
+                shutil.rmtree(self.dir)
+                os.makedirs(self.dir)
+                rc, err, posts, made = self.unknown_then_resume(step, [], warm)
+                self.assertEqual((rc, posts, made), (6, 0, gets), err)
+                for words in ("cost unknown for %s" % self.records_path(warm), "remove the record and its .grade.json",
+                              "drops out of the cap", "credit limit is the backstop"):
+                    self.assertIn(words, err)
+
+    def test_a_corrupt_warm_up_record_is_not_counted_as_nothing(self):
+        with MockServer() as s:
+            s.default = {"cost": 0.1}
+            self.assertEqual(self.main(self.paid(s.base_url, warm=True))[0], 0)
+            path = self.records_path(True)
+            rec = A.read_json(path)
+            rec["cost"]["usd"] = 0.0
+            A.write_json_atomic(path, rec)
+            rc, _, err = self.main(self.paid(s.base_url, repeats=2))
+            self.assertEqual(rc, 2, err)
+            self.assertIn("corrupt record", err)
+            self.assertEqual(len(s.requests), 2)
+
+    def test_a_malformed_usage_or_timings_still_leaves_a_record_of_the_cost(self):
+        with MockServer() as s:
+            s.script = [{"usage": ["odd"], "timings": "odd"}]
+            self.assertEqual(self.main(self.paid(s.base_url))[0], 6)
+        self.assertIsNone(self.rec()["cost"]["usd"])
+
+    def test_no_retry_of_a_failed_request(self):
+        with MockServer() as s:
+            s.script = [{"status": 429}, {"status": 503}, {"error_usage": {"cost": 0.3}}]
+            rc, _, err = self.main(self.paid(s.base_url, "--max-consecutive-errors", "10", repeats=3))
+            self.assertEqual(rc, 0, err)
+            self.assertEqual(len(s.requests), 3)
+            self.assertTrue(all(r["provider"]["allow_fallbacks"] is False for r in s.requests))
+            self.assertEqual(s.gets, [])
+        self.assertEqual(self.rec(rep=3)["outcome"], R.ENDPOINT_ERROR)
+        self.assertEqual(self.rec(rep=3)["cost"], {"usd": 0.3, "source": "usage", "lookups": 0})
+
+
+class OpenRouterTlsTests(TlsBase, CostBase):
+    def test_the_same_over_https_with_a_lookup(self):
+        with MockServer(tls=self.tls) as s:
+            s.default = {"content": fence(GOOD), "id": "gen-1"}
+            s.generation = [{"total_cost": 0.25}, {"total_cost": 0.25}]
+            rc, _, err = self.main(self.paid(s.base_url, warm=True))
+            self.assertEqual(rc, 0, err)
+            self.assertEqual((len(s.requests), len(s.gets)), (2, 2))
+            OpenRouterTests.check_requests(self, s)
+        self.assertEqual(self.rec()["cost"], {"usd": 0.25, "source": "generation", "lookups": 1})
 
 
 class RedactionTests(RunBase):
