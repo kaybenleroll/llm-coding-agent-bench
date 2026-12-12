@@ -57,13 +57,22 @@ The folders `tests/T1` to `tests/T4` hold the test files for `recurrence`, `aggr
 
 4. Look at what a run would do, with no request sent:
 
-       python3 -I harness/run.py --base-url http://127.0.0.1:8080/v1 --model NAME --dry-run
+       python3 -I harness/run.py --base-url http://127.0.0.1:8080/v1 --billing free --model NAME --dry-run
+
+   Or put the endpoint, the models and the run size in a run file (see [harness/README.md](harness/README.md#endpoints-run-files-and-keys)):
+
+       cp harness/run.example.json run.local.json
+       python3 -I harness/run.py --run-file run.local.json --dry-run
+
+   Put your model's name in `run.local.json` first.
 
 5. Run it:
 
-       python3 -I harness/run.py --base-url http://127.0.0.1:8080/v1 --model NAME \
+       python3 -I harness/run.py --base-url http://127.0.0.1:8080/v1 --billing free --model NAME \
            --tasks recurrence,aggregation,orderbook,graph --languages python,go,rust,typescript,cpp,java \
            --rungs 0,1,2 --repeats 3
+
+   With a run file: `python3 -I harness/run.py --run-file run.local.json`. An endpoint with a key needs a key file, never a command line option. Runs through OpenRouter are not possible yet: an endpoint that bills per request allows `--dry-run` only until there is a money cap.
 
    The command line says `--rungs`; a rung is a level. One model and one attempt at a time. Nothing is retried: a request that fails is saved as an endpoint error, which is not a failure of the model, and an attempt that already has a record is skipped, so a stopped run can be started again.
 

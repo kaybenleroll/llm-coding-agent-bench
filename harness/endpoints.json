@@ -1,0 +1,3 @@
+{"endpoints": {
+  "local":      {"base_url": "http://127.0.0.1:8080/v1", "kind": "openai", "billing": "free"},
+  "openrouter": {"base_url": "https://openrouter.ai/api/v1", "kind": "openrouter", "billing": "per-request", "key": "openrouter"}}}

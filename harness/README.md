@@ -1,12 +1,13 @@
 # Harness
 
-Runs one model through the tasks, one attempt at a time, and marks each program. Python 3.11 or newer, standard library only. Programs run only inside the containers (see [../containers/README.md](../containers/README.md)); the harness itself needs an `http://` or `https://` endpoint (over `https` the certificate and host name are checked). An API key goes over plain `http` only to loopback (`localhost`, `127.0.0.0/8` or `::1`). Running the tests needs the `openssl` program. The URL may not hold credentials, a query or a fragment; an `--api-key` needs at least 8 characters from `A-Z a-z 0-9 . _ ~ + / = -`; a key that the server sends back is stored as `[api-key]`.
+Runs one model through the tasks, one attempt at a time, and marks each program. Python 3.11 or newer, standard library only. Programs run only inside the containers (see [../containers/README.md](../containers/README.md)); the harness itself needs an `http://` or `https://` endpoint (over `https` the certificate and host name are checked). An API key goes over plain `http` only to loopback (`localhost`, `127.0.0.0/8` or `::1`). Running the tests needs the `openssl` program. The URL may not hold credentials, a query or a fragment; a key (read from a [key file](#key-files), never typed on the command line) needs at least 8 characters from `A-Z a-z 0-9 . _ ~ + / = -`; a key that the server sends back is stored as `[api-key]`.
 
 ## Parts
 
 | File | What it does |
 |---|---|
 | `run.py` | The run loop: prompt, request, extract the program, mark it, save the records |
+| `config.py`, `endpoints.json`, `run.example.json` | The endpoint catalogue, the run file, key files and how they combine with the command line |
 | `prompt.py`, `templates/single_shot_v2.txt`, `languages.json` | Build the prompt from a task text and a language |
 | `tasks.json` | The task registry: text file, test folder, test version, levels, which test files each level is marked on |
 | `client.py` | One streaming chat request. No retries. A failed request is an endpoint error |
@@ -17,6 +18,50 @@ Runs one model through the tasks, one attempt at a time, and marks each program.
 | `trusted.py` | The trusted table (task, level, language): whether the marking of that combination has been checked |
 | `archive.py` | Attempt records: one sealed JSON file per attempt |
 | `tools/` | `time_machine`, `measure_limits`, `check_text`, `fetch_tests` |
+
+## Endpoints, run files and keys
+
+`endpoints.json` is the committed catalogue. It holds no key, only the name of a key file:
+
+    {"endpoints": {"local": {"base_url": "http://127.0.0.1:8080/v1", "kind": "openai", "billing": "free"}}}
+
+`kind` is `openai` or `openrouter`. `key` (optional) is the name of a key file.
+
+A run file says what to run. Pass it with `--run-file`; its name must end `.local.json`, which git ignores. Copy `run.example.json` to start:
+
+    cp harness/run.example.json run.local.json
+    python3 -I harness/run.py --run-file run.local.json --dry-run
+
+Its fields, all optional except as said below: `endpoint`, `models` (a list), `tasks`, `languages`, `rungs` (lists), `repeats`, `max_tokens`, `temperature`, `seed_base`, `cap_s`. Both files are strict JSON: unknown, repeated or wrongly typed fields, `NaN` and `Infinity` are refused. `max_tokens` and `repeats` are at least 1, rungs and `seed_base` at least 0, `cap_s` above 0 and at most 86400, `temperature` from 0 to 2. The command line options get the same checks.
+
+`endpoint` is a catalogue name, or an object for a server of your own that needs a key:
+
+    "endpoint": {"base_url": "https://HOST/v1", "key": "rented", "billing": "time"}
+
+Such an object is always `kind` `openai`, and may not use a key name that a catalogue entry uses.
+
+### Billing
+
+Every endpoint declares `billing`: `per-request`, `time` or `free`. There is no default.
+
+- `--base-url` needs `--billing`, also for loopback. `--billing` is allowed only with `--base-url`: a run file cannot change the billing of a catalogue entry.
+- A server of your own on the same host as a `per-request` catalogue entry must be declared `per-request`.
+- A `per-request` endpoint allows `--dry-run` only for now: a real run needs the money cap, which is not built yet (issue #46).
+
+### Precedence
+
+The command line wins over the run file, which wins over the default. The catalogue holds only the endpoint. `--base-url` replaces the whole endpoint, including the run file's: no key is sent. `--model` replaces the run file's model list. `--tasks`, `--languages`, `--rungs`, `--repeats`, `--max-tokens`, `--temperature`, `--seed-base` and `--cap-s` replace the field of the same name; all other options exist only on the command line. Options may not be abbreviated.
+
+Several models run one after another, each with its own records, warm-up, error count and summary. Two models that would share a record folder are refused. `--dry-run` ends with a line giving the number of models, attempts (recorded and to request), warm-ups and the budget.
+
+### Key files
+
+A key is in `~/.config/llm-coding-agent-bench/keys/NAME`, where `NAME` is 1 to 64 characters from `A-Z a-z 0-9 _ -`. The folder must be a real directory, yours and mode 700; the file a regular file (not a link), yours and mode 600. It holds the key alone; one trailing newline is accepted.
+
+    mkdir -p -m 700 ~/.config/llm-coding-agent-bench/keys
+    (umask 077; read -rs KEY && printf '%s\n' "$KEY" > ~/.config/llm-coding-agent-bench/keys/NAME)
+
+The key is read before any request or write, also for `--dry-run`. `--api-key` no longer exists.
 
 ## Prompt
 
@@ -43,7 +88,7 @@ To mark a single program file without a model, put it in a folder as `solution.<
 
 Each attempt record holds the prompt, the settings sent, the raw answer, the extracted program, token counts and timings, the trusted flag, and the versions it was made with: the test version, a fingerprint of the published limits, the machine factor, the container version and a fingerprint of the prompt. Each run also writes a summary. The record of an endpoint error is never marked.
 
-Exit codes of `run.py`: 0 done, 2 usage error or corrupt archive or test files that do not match the list, 3 the gate command failed, 4 the warm-up request failed, 5 too many endpoint errors in a row.
+Exit codes of `run.py`: 0 done, 2 usage or configuration error, a refusal, a corrupt archive or test files that do not match the list, 3 the gate command failed, 4 the warm-up request failed, 5 too many endpoint errors in a row. With several models, 2 and 3 stop the run; 4 and 5 end that model only, and the exit status is the first of them.
 
 ## Tests
 

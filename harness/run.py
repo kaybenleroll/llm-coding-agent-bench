@@ -1,18 +1,25 @@
 #!/usr/bin/env python3
 """Single-shot run loop for the coding benchmark. Read harness/README.md first.
 
-    python3 -I harness/run.py --base-url http://HOST:PORT/v1 --model NAME \
+    python3 -I harness/run.py --run-file run.local.json [--model NAME] [--dry-run]
+    python3 -I harness/run.py --base-url http://HOST:PORT/v1 --billing free --model NAME \
         --tasks recurrence,graph --languages python,go --rungs 0,1,2 --repeats 3 \
         [--archive DIR] [--gate-cmd CMD] [--max-tokens N] [--temperature T] [--cap-s 1200] [--dry-run]
 
-One model at a time, one attempt at a time, no concurrency. Nothing is retried: an existing record (including an error
-record) is skipped, and a failed request is recorded as an endpoint error, which is not a failure of the model. Exit codes: 0 done, 2 usage or corrupt archive,
-3 gate command failed (clean abort, nothing written for that attempt), 4 warm-up failed, 5 too many consecutive endpoint errors.
+The endpoint comes from the catalogue (endpoints.json) through a run file, or from --base-url. A key is read from a key
+file, never from the command line. One model at a time, one attempt at a time, no concurrency. Nothing is retried: an
+existing record (including an error record) is skipped, and a failed request is recorded as an endpoint error, which is
+not a failure of the model.
+
+Exit codes: 0 done, 2 usage, configuration or corrupt record, 3 gate command failed (clean abort, nothing written for
+that attempt), 4 warm-up failed, 5 too many consecutive endpoint errors. With several models 2 and 3 stop the run; 4 and
+5 end that model only, and the exit status is the first of them.
 """
 import argparse
 import datetime
 import json
 import os
+import re
 import shlex
 import subprocess
 import sys
@@ -21,6 +28,7 @@ import time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import archive as A      # noqa: E402
 import client as C       # noqa: E402
+import config as CF      # noqa: E402
 import extract as X      # noqa: E402
 import grade as G        # noqa: E402
 import limits as LIM     # noqa: E402
@@ -41,6 +49,11 @@ WARMUP_PROMPT = "Reply with the single word OK."
 
 def utc_now():
     return datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="milliseconds")
+
+
+def file_stamp():
+    """For file names. Microseconds, so that two runs in one second do not overwrite each other."""
+    return datetime.datetime.now().strftime("%Y%m%dT%H%M%S.%f")
 
 
 def run_gate(gate_cmd):
@@ -189,7 +202,7 @@ def warmup(cfg, model, seed):
     if "redactions" in res:
         rec["redactions"] = res["redactions"]
     rec = A.seal(rec)
-    path = os.path.join(cfg.archive, A.slug(model), "warmup-%s.json" % time.strftime("%Y%m%dT%H%M%S"))
+    path = os.path.join(cfg.archive, A.slug(model), "warmup-%s.json" % file_stamp())
     A.write_json_atomic(path, rec)
     return res["error"] is None, path
 
@@ -204,22 +217,39 @@ def matrix(cfg, tasks):
                     yield task, language, rung, repeat
 
 
+class UsageError(Exception):
+    pass
+
+
+class Parser(argparse.ArgumentParser):
+    """argparse echoes what was typed in several messages, and that may be a key. Only fixed text is printed."""
+
+    def error(self, message):
+        m = re.match(r"argument (\S+?):? ", message)
+        named = m.group(1) if m and m.group(1) in self._option_string_actions else None
+        raise UsageError("bad value for %s" % named if named else "unknown option or bad argument (see --help)")
+
+
 def parse_args(argv):
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--base-url", required=True, help="OpenAI-compatible base, e.g. http://127.0.0.1:PORT/v1 (no default on purpose)")
-    ap.add_argument("--model", required=True)
-    ap.add_argument("--api-key", default=None)
-    ap.add_argument("--tasks", default="recurrence,aggregation,orderbook,graph")
-    ap.add_argument("--languages", default="python,go,rust,typescript,cpp,java")
-    ap.add_argument("--rungs", default="0,1,2")
-    ap.add_argument("--repeats", type=int, default=3)
-    ap.add_argument("--seed-base", type=int, default=1000, help="seed sent = seed-base + repeat")
+    """The options as typed. One that a run file may also hold is None until config.resolve fills it."""
+    if any(a == "--api-key" or a.startswith("--api-key=") for a in argv):
+        raise UsageError("--api-key was removed; put the key in a key file (see harness/README.md)")
+    ap = Parser(prog="run.py", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter, allow_abbrev=False)
+    ap.add_argument("--run-file", default=None, help="endpoint, models and run size; the name must end .local.json")
+    ap.add_argument("--base-url", default=None, help="OpenAI-compatible base, e.g. http://127.0.0.1:PORT/v1; no key is sent")
+    ap.add_argument("--billing", default=None, choices=CF.BILLING, help="how --base-url is billed; required with it")
+    ap.add_argument("--model", default=None, help="replaces the run file's model list")
+    ap.add_argument("--tasks", default=None, help="default recurrence,aggregation,orderbook,graph")
+    ap.add_argument("--languages", default=None, help="default python,go,rust,typescript,cpp,java")
+    ap.add_argument("--rungs", default=None, help="default 0,1,2")
+    ap.add_argument("--repeats", type=int, default=None, help="default 3")
+    ap.add_argument("--seed-base", type=int, default=None, help="seed sent = seed-base + repeat (default 1000)")
     ap.add_argument("--archive", default=DEFAULT_ARCHIVE,
                     help="archive root (default results/ in the repository)")
     ap.add_argument("--tasks-file", default=P.TASKS_PATH)
-    ap.add_argument("--max-tokens", type=int, default=32768)
+    ap.add_argument("--max-tokens", type=int, default=None, help="default 32768")
     ap.add_argument("--temperature", type=float, default=None, help="default: not sent (server preset)")
-    ap.add_argument("--cap-s", type=float, default=1200.0, help="wall-clock cap per attempt, seconds (default 1200)")
+    ap.add_argument("--cap-s", type=float, default=None, help="wall-clock cap per attempt, seconds (default 1200)")
     ap.add_argument("--no-warmup", action="store_true")
     ap.add_argument("--gate-cmd", default=None, help="run before each attempt (and the warm-up); non-zero exit aborts the run")
     ap.add_argument("--no-grade", action="store_true")
@@ -235,22 +265,48 @@ def parse_args(argv):
     ap.add_argument("--trusted-json", default=DEFAULT_TRUSTED, help="the trusted table: task, level, language (harness/trusted.py)")
     ap.add_argument("--compile-timeout-s", type=float, default=120.0)
     ap.add_argument("--max-consecutive-errors", type=int, default=3)
-    ap.add_argument("--dry-run", action="store_true", help="print the matrix, prompt hashes and archive state; no network, no gate")
+    ap.add_argument("--dry-run", action="store_true",
+                    help="print the matrix, prompt hashes, archive state and run size; no network, no gate")
     cfg = ap.parse_args(argv)
-    cfg.tasks = [t for t in cfg.tasks.split(",") if t]
-    cfg.languages = [t for t in cfg.languages.split(",") if t]
-    cfg.rungs = [int(t) for t in cfg.rungs.split(",") if t]
+    try:
+        for name, item in (("tasks", str), ("languages", str), ("rungs", int)):
+            value = getattr(cfg, name)
+            if value is not None:
+                setattr(cfg, name, [item(t) for t in value.split(",") if t])
+    except ValueError:
+        raise UsageError("bad value for --rungs") from None
     if cfg.tests_list is None and os.path.abspath(cfg.tasks_file) == P.TASKS_PATH:
         cfg.tests_list = DEFAULT_TESTS_LIST
     return cfg
 
 
+def configure(cfg):
+    """Endpoint, models, settings and key, all checked before any write or request (a dry run too)."""
+    if cfg.run_file is not None and not cfg.run_file.endswith(".local.json"):
+        raise CF.ConfigError("the run file name must end .local.json")
+    run_file = CF.load_run_file(cfg.run_file) if cfg.run_file is not None else None
+    CF.resolve(cfg, run_file, CF.load_catalogue())
+    cfg.api_key = CF.read_key(cfg.key_name) if cfg.key_name else None
+
+
 def main(argv=None):
-    cfg = parse_args(argv if argv is not None else sys.argv[1:])
+    try:
+        cfg = parse_args(argv if argv is not None else sys.argv[1:])
+        configure(cfg)
+    except UsageError as exc:
+        print("usage: %s" % exc, file=sys.stderr)
+        return 2
+    except CF.ConfigError as exc:
+        print("config: %s" % exc, file=sys.stderr)
+        return 2
     try:
         C.check_endpoint(cfg.base_url, cfg.api_key)     # before anything is written: resume treats a record as done
     except ValueError as exc:
         print("endpoint: %s" % exc, file=sys.stderr)
+        return 2
+    if cfg.billing == "per-request" and not cfg.dry_run:
+        print("config: a per-request endpoint needs the money cap, which is not built yet (issue #46); "
+              "only --dry-run is allowed", file=sys.stderr)
         return 2
     tasks = P.load_tasks(cfg.tasks_file)
     langs = P.load_languages()
@@ -279,19 +335,56 @@ def main(argv=None):
             print("test files: %s (download them with harness/tools/fetch_tests)" % exc, file=sys.stderr)
             return 2
     cfg.archive = os.path.abspath(cfg.archive)
-    versions = run_versions(cfg) if not cfg.dry_run else None
+    if cfg.dry_run:
+        dry_run(cfg, tasks)
+        return 0
+    versions = run_versions(cfg)
+    failure = 0
+    for model in cfg.models:
+        code = run_model(cfg, model, tasks, versions, trusted_table)
+        if code in (2, 3):
+            return code
+        failure = failure or code
+    return failure
+
+
+def dry_run(cfg, tasks):
+    attempts = recorded = warmups = 0
+    for model in cfg.models:
+        new = 0
+        for task, language, rung, repeat in matrix(cfg, tasks):
+            pr = P.build_prompt(tasks[task]["spec"], rung, language)
+            exists = os.path.exists(A.record_path(cfg.archive, model, task, language, rung, repeat))
+            print("%s prompt=%s exists=%s" % (A.attempt_id(model, task, language, rung, repeat), pr["prompt_sha256"][:12], exists))
+            attempts += 1
+            recorded += exists
+            new += not exists
+        warmups += bool(new) and not cfg.no_warmup
+    budget = ("none; a per-request endpoint allows only a dry run until there is a money cap" if cfg.billing == "per-request"
+              else "none (billing %s)" % cfg.billing)
+    print("models: %d, attempts: %d (%d recorded, %d to request), warm-ups: %d, budget: %s"
+          % (len(cfg.models), attempts, recorded, attempts - recorded, warmups, budget))
+
+
+def run_model(cfg, model, tasks, versions, trusted_table):
+    """All attempts of one model, with its own warm-up, error count and summary. Returns the exit code."""
     done, skipped, regraded, errors, consecutive = [], [], [], 0, 0
     first = True
+
+    def finish(code):
+        summ = A.seal({"kind": "run-summary", "harness_version": A.HARNESS_VERSION, "model": model,
+                       "finished_utc": utc_now(), "attempted": done, "skipped": skipped, "grade_only": regraded,
+                       "errors": errors, "exit": code,
+                       "versions": dict(versions, test_versions={t: tasks[t].get("tests_version") for t in cfg.tasks})})
+        A.write_json_atomic(os.path.join(cfg.archive, A.slug(model), "run-%s.json" % file_stamp()), summ)
+        print("done: %d attempted, %d skipped, %d grade-only, %d errors" % (len(done), len(skipped), len(regraded), errors))
+        return code
+
     for task, language, rung, repeat in matrix(cfg, tasks):
         tcfg = tasks[task]
-        rec_path = A.record_path(cfg.archive, cfg.model, task, language, rung, repeat)
-        aid = A.attempt_id(cfg.model, task, language, rung, repeat)
-        exists = os.path.exists(rec_path)
-        if cfg.dry_run:
-            pr = P.build_prompt(tcfg["spec"], rung, language)
-            print("%s prompt=%s exists=%s" % (aid, pr["prompt_sha256"][:12], exists))
-            continue
-        if exists:
+        rec_path = A.record_path(cfg.archive, model, task, language, rung, repeat)
+        aid = A.attempt_id(model, task, language, rung, repeat)
+        if os.path.exists(rec_path):
             try:
                 rec = A.load_verified(rec_path)
             except ValueError as exc:
@@ -314,13 +407,13 @@ def main(argv=None):
             print("ABORT: gate command failed before %s; nothing written for it" % aid, file=sys.stderr)
             return 3
         if first and not cfg.no_warmup:
-            ok, wpath = warmup(cfg, cfg.model, cfg.seed_base)
+            ok, wpath = warmup(cfg, model, cfg.seed_base)
             print("warm-up %s -> %s" % ("ok" if ok else "FAILED", wpath))
             if not ok:
-                return 4
+                return finish(4)
         first = False
         seed = cfg.seed_base + repeat
-        rec = build_record(cfg, tcfg, cfg.model, task, language, rung, repeat, seed, versions, trusted_table)
+        rec = build_record(cfg, tcfg, model, task, language, rung, repeat, seed, versions, trusted_table)
         A.write_record(rec_path, rec)
         rec = A.load_verified(rec_path)
         print("%s %s extraction=%s/%s wall=%ss ttft=%s" % (aid, rec["outcome"], rec["extraction"]["status"],
@@ -332,20 +425,13 @@ def main(argv=None):
             write_grade(rec_path, rec, not_graded(ENDPOINT_ERROR))
             if consecutive >= cfg.max_consecutive_errors:
                 print("ABORT: %d consecutive endpoint errors" % consecutive, file=sys.stderr)
-                return 5
+                return finish(5)
             continue
         consecutive = 0
         if not cfg.no_grade:
             g = grade_one(cfg, task, tcfg, rec, rec_path, language, rung)
             print("%s grade %s%s" % (aid, g.get("status"), "" if g.get("status") != "graded" else (" pass" if g["all_pass"] else " fail")))
-    if not cfg.dry_run:
-        summ = A.seal({"kind": "run-summary", "harness_version": A.HARNESS_VERSION, "model": cfg.model,
-                       "finished_utc": utc_now(), "attempted": done, "skipped": skipped, "grade_only": regraded,
-                       "errors": errors,
-                       "versions": dict(versions, test_versions={t: tasks[t].get("tests_version") for t in cfg.tasks})})
-        A.write_json_atomic(os.path.join(cfg.archive, A.slug(cfg.model), "run-%s.json" % time.strftime("%Y%m%dT%H%M%S")), summ)
-        print("done: %d attempted, %d skipped, %d grade-only, %d errors" % (len(done), len(skipped), len(regraded), errors))
-    return 0
+    return finish(0)
 
 
 def grade_one(cfg, task, tcfg, rec, rec_path, language, rung):
