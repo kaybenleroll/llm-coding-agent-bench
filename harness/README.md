@@ -73,7 +73,7 @@ Statuses of a test: `pass`, `wrong-answer`, `over-limit`, `timeout`, `crash`, `o
 
 Levels nest or not by task (`rung_policy` in `tasks.json`): with `own`, a program for level r is marked on the files of level r; with `nested`, on the files of levels 0 to r. Each file keeps the limit of its own level. Test files are named `r<level>_<group>_<number>`, where the group is edge, small, medium or large, and the marking records the share passed in each group.
 
-A run that stops half way is safe to start again. If an attempt has a record but no marking, only the marking is redone.
+A run that stops half way is safe to start again with the same settings (see [Records](#records)). If an attempt has a record but no marking, only the marking is redone.
 
 ## Marking one program by hand
 
@@ -88,7 +88,11 @@ To mark a single program file without a model, put it in a folder as `solution.<
 
 Each attempt record holds the prompt, the settings sent, the raw answer, the extracted program, token counts and timings, the trusted flag, and the versions it was made with: the test version, a fingerprint of the published limits, the machine factor, the container version and a fingerprint of the prompt. Each run also writes a summary. The record of an endpoint error is never marked.
 
-Exit codes of `run.py`: 0 done, 2 usage or configuration error, a refusal, a corrupt archive or test files that do not match the list, 3 the gate command failed, 4 the warm-up request failed, 5 too many endpoint errors in a row. With several models, 2 and 3 stop the run; 4 and 5 end that model only, and the exit status is the first of them.
+Each record also holds a fingerprint: the base URL, the provider pin, the model ID, `max_tokens`, the temperature, the seed, the other fields of the request body, the wall-clock cap, the hash of the prompt, the test version, the hash of the limits file, the container version and the machine factor. Before it sends or writes anything, a run compares it with the current settings for every record in the folder of each model, including tasks and languages that this run does not ask for. Any difference stops the run (exit 2) and names the differing fields; so does a record without a fingerprint. There is no override: to change a setting, use another `--archive` or move the records aside. A dry run does not make this check.
+
+An existing record counts as done, an endpoint error included. There is no retry option: to try an attempt again, remove its record **and** its `.grade.json`.
+
+Exit codes of `run.py`: 0 done, 2 usage or configuration error, a refusal, a corrupt archive, records made with other settings or test files that do not match the list, 3 the gate command failed, 4 the warm-up request failed, 5 too many endpoint errors in a row. With several models, 2 and 3 stop the run; 4 and 5 end that model only, and the exit status is the first of them.
 
 ## Tests
 

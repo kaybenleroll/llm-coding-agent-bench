@@ -7,6 +7,7 @@ import http.client
 import io
 import json
 import os
+import re
 import shutil
 import socket
 import ssl
@@ -1017,6 +1018,179 @@ class SeveralModelsTests(ConfigBase):
                          "models: 2, attempts: 4 (1 recorded, 3 to request), warm-ups: 2, budget: none (billing free)")
 
 
+class FingerprintTests(ConfigBase):
+    """A record holds a fingerprint; a resume over records made with other settings is refused."""
+
+    FIELDS = {"url", "provider", "model", "max_tokens", "temperature", "seed", "extra_body", "cap_s", "prompt_sha256",
+              "test_version", "limits_sha256", "container_version", "machine_factor"}
+
+    def snapshot(self):
+        out = {}
+        for root, dirs, files in os.walk(self.dir):
+            out[root] = sorted(dirs)
+            for name in files:
+                with open(os.path.join(root, name), "rb") as fh:
+                    out[os.path.join(root, name)] = fh.read()
+        return out
+
+    def first(self, s, *extra, **kw):
+        s.default = {"content": fence(GOOD)}
+        rc, _, err = self.main(self.args(s, "--no-warmup", *extra, **kw))
+        self.assertEqual(rc, 0, err)
+
+    def resume_refused(self, servers, argv, field):
+        """Exit 2, `field` named, nothing sent to any server, nothing in the archive changed, no URL printed."""
+        sent = [len(s.requests) for s in servers]
+        before = self.snapshot()
+        rc, out, err = self.main(argv)
+        self.assertEqual(rc, 2, err)
+        self.assertIn(field, err)
+        self.assertNotIn("127.0.0.1", out + err)
+        self.assertNotIn("Traceback", out + err)
+        self.assertEqual([len(s.requests) for s in servers], sent)
+        self.assertEqual(self.snapshot(), before)
+        return err
+
+    def differing(self, err):
+        return re.search(r"differing: ([a-z0-9_, ]+)", err).group(1).split(", ")
+
+    def rewrite(self, change, rung=0):
+        path = A.record_path(self.dir, "mock/model:1", "tiny", "python", rung, 1)
+        rec = A.load_verified(path)
+        change(rec)
+        A.write_record(path, rec)
+
+    def temp_tasks(self, spec_extra="", version="tiny-1", names=("tiny",)):
+        with open(os.path.join(TINY, "SPEC.md"), encoding="utf-8") as fh:
+            spec = fh.read().replace("<!-- END COMMON -->", spec_extra + "<!-- END COMMON -->")
+        self.write("SPEC.md", spec)
+        with open(os.path.join(TINY, "tasks.json"), encoding="utf-8") as fh:
+            tasks = json.load(fh)
+        return self.write("tasks.json", {n: dict(tasks[n], tests_version=version) for n in names})
+
+    def test_a_record_holds_the_fingerprint(self):
+        limits_file = os.path.join(TINY, "limits.json")
+        with MockServer() as s:
+            self.first(s, "--seed-base", "50", "--temperature", "0.5", "--max-tokens", "99", "--machine-factor", "1.25",
+                       "--limits-json", limits_file)
+            url = s.base_url
+        rec = self.rec()
+        self.assertEqual(set(rec["fingerprint"]), self.FIELDS)
+        self.assertEqual(rec["fingerprint"], {
+            "url": url, "provider": None, "model": "mock/model:1", "max_tokens": 99, "temperature": 0.5, "seed": 51,
+            "extra_body": {"stream_options": {"include_usage": True}, "cache_prompt": False}, "cap_s": 30.0,
+            "prompt_sha256": rec["prompt_sha256"], "test_version": "tiny-1", "limits_sha256": L.fingerprint(limits_file),
+            "container_version": R.timing.container_version(), "machine_factor": 1.25})
+        self.assertEqual(rec["record_schema"], 3)
+
+    def test_each_changed_setting_is_refused_and_named(self):
+        limits_file = os.path.join(TINY, "limits.json")
+        with open(limits_file, encoding="utf-8") as fh:
+            limits = json.load(fh)
+        other_limits = self.write("limits.json", dict(limits, timing_program_s=123.0))
+        cases = [("max_tokens", ["--max-tokens", "55"]), ("temperature", ["--temperature", "0.5"]),
+                 ("seed", ["--seed-base", "5"]), ("cap_s", ["--cap-s", "31"]),
+                 ("limits_sha256", ["--limits-json", other_limits]), ("machine_factor", ["--machine-factor", "1.5"])]
+        with MockServer() as s:
+            self.first(s, "--limits-json", limits_file)
+            again = self.args(s, "--limits-json", limits_file, "--repeats", "2")
+            for field, extra in cases:
+                with self.subTest(field):
+                    err = self.resume_refused([s], again + extra, field)
+                    self.assertEqual(self.differing(err)[0], field)
+                    self.assertIn("1 records", err)
+            err = self.resume_refused([s], again + ["--machine-factor", "1.5", "--gate-cmd", "false"], "machine_factor")
+            self.assertIn("recorded 1.0, now 1.5", err)
+            with mock.patch.object(R.timing, "container_version", return_value="0" * 64):
+                self.assertEqual(self.differing(self.resume_refused([s], again, "container_version")), ["container_version"])
+
+    def test_a_temperature_that_was_set_against_unset_or_another(self):
+        with MockServer() as s:
+            self.first(s, "--temperature", "0.5")
+            for extra in ([], ["--temperature", "0.7"]):
+                err = self.resume_refused([s], self.args(s, "--repeats", "2", *extra), "temperature")
+                self.assertEqual(self.differing(err), ["temperature"])
+
+    def test_another_url(self):
+        with MockServer() as s, MockServer() as other:
+            self.first(s)
+            err = self.resume_refused([s, other], self.args(other, "--repeats", "2"), "url")
+            self.assertEqual(self.differing(err), ["url"])
+
+    def test_another_model_in_the_same_folder(self):
+        with MockServer() as s:
+            self.first(s)
+            argv = self.args(s, "--repeats", "2", "--model", "mock:model/1")
+            self.assertEqual(self.differing(self.resume_refused([s], argv, "model")), ["model"])
+
+    def test_a_changed_prompt_or_test_version(self):
+        with MockServer() as s:
+            path = self.temp_tasks()
+            self.first(s, "--tasks-file", path)
+            argv = self.args(s, "--tasks-file", path, "--repeats", "2")
+            self.temp_tasks(spec_extra="One more line.\n")
+            self.assertEqual(self.differing(self.resume_refused([s], argv, "prompt_sha256")), ["prompt_sha256"])
+            self.temp_tasks(version="tiny-2")
+            self.assertEqual(self.differing(self.resume_refused([s], argv, "test_version")), ["test_version"])
+
+    def test_a_record_of_a_task_that_left_the_tasks_file(self):
+        with MockServer() as s:
+            path = self.temp_tasks(names=("tiny", "tiny_own"))
+            self.first(s, "--tasks-file", path, tasks="tiny_own")
+            self.temp_tasks()
+            self.resume_refused([s], self.args(s, "--tasks-file", path, "--cap-s", "31"), "cap_s")
+            self.first(s, "--tasks-file", path)
+
+    def test_another_provider_or_extra_body(self):
+        with MockServer() as s:
+            self.first(s)
+            argv = self.args(s, "--repeats", "2")
+            original = self.rec()["fingerprint"]
+            for field, value in (("provider", "other-slug"), ("extra_body", {"cache_prompt": True})):
+                self.rewrite(lambda rec: rec.update(fingerprint=dict(original, **{field: value})))
+                self.assertEqual(self.differing(self.resume_refused([s], argv, field)), [field])
+
+    def test_other_languages_do_not_hide_another_machine_factor(self):
+        with MockServer() as s:
+            self.first(s)
+            self.resume_refused([s], self.args(s, "--machine-factor", "2", lang="go"), "machine_factor")
+
+    def test_no_grade_is_written_with_another_machine_factor(self):
+        with MockServer() as s:
+            self.first(s)
+            argv = [a for a in self.args(s, "--machine-factor", "2") if a != "--no-grade"]
+            self.resume_refused([s], argv, "machine_factor")
+        self.assertFalse(os.path.exists(A.grade_path(A.record_path(self.dir, "mock/model:1", "tiny", "python", 0, 1))))
+
+    def test_a_mismatch_in_the_second_model_stops_the_first(self):
+        with MockServer() as s:
+            self.first(s, "--model", "second")
+            self.catalogue(mock=self.entry(s.base_url))
+            path = self.run_file("mock", models=["mock/model:1", "second"], cap_s=31)
+            self.resume_refused([s], ["--run-file", path, "--archive", self.dir, "--tasks-file",
+                                      os.path.join(TINY, "tasks.json"), "--no-grade"], "cap_s")
+
+    def test_records_without_a_fingerprint_are_refused(self):
+        with MockServer() as s:
+            self.first(s)
+            self.rewrite(lambda rec: rec.pop("fingerprint"))
+            err = self.resume_refused([s], self.args(s, "--repeats", "2"), "without a fingerprint")
+            self.assertIn("move them aside", err)
+
+    def test_a_matching_resume_goes_on(self):
+        with MockServer() as s:
+            self.first(s)
+            path = A.record_path(self.dir, "mock/model:1", "tiny", "python", 0, 1)
+            with open(path, "rb") as fh:
+                before = fh.read()
+            self.first(s, "--repeats", "2", lang="python,go")
+            self.assertEqual(len(s.requests), 4)
+        with open(path, "rb") as fh:
+            self.assertEqual(fh.read(), before)
+        for lang, rep in (("python", 2), ("go", 1), ("go", 2)):
+            self.assertEqual(self.rec(rep=rep, lang=lang)["outcome"], "ok")
+
+
 class RedactionTests(RunBase):
     ECHOES = {"body": {"echo": "body", "status": 500}, "body_escaped": {"echo": "body", "status": 500, "escape_slash": True},
               "error_line": {"echo": "error_line"}, "error_line_escaped": {"echo": "error_line", "escape_slash": True},
@@ -1148,7 +1322,7 @@ class EndToEnd(RunBase):
     def test_wrong_answer_graded_and_grade_only_resume(self):
         with MockServer() as s:
             s.default = {"content": fence(WRONG)}
-            self.assertEqual(R.main(self.args(s, "--no-warmup", "--no-grade")[:-2] + ["--no-grade"]), 0)
+            self.assertEqual(R.main(self.args(s, "--no-warmup", "--no-grade")), 0)
             gp = A.grade_path(A.record_path(self.dir, "mock/model:1", "tiny", "python", 0, 1))
             self.assertFalse(os.path.exists(gp))
             n = len(s.requests)

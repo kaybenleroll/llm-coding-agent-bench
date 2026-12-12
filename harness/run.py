@@ -11,7 +11,9 @@ file, never from the command line. One model at a time, one attempt at a time, n
 existing record (including an error record) is skipped, and a failed request is recorded as an endpoint error, which is
 not a failure of the model.
 
-Exit codes: 0 done, 2 usage, configuration or corrupt record, 3 gate command failed (clean abort, nothing written for
+A record also holds a fingerprint of the endpoint and settings; a resume over a record made with others is refused.
+
+Exit codes: 0 done, 2 usage, configuration, corrupt record or fingerprint mismatch, 3 gate command failed (clean abort, nothing written for
 that attempt), 4 warm-up failed, 5 too many consecutive endpoint errors. With several models 2 and 3 stop the run; 4 and
 5 end that model only, and the exit status is the first of them.
 """
@@ -145,16 +147,90 @@ def run_versions(cfg):
             "machine_factor": cfg.machine_factor}
 
 
-def build_record(cfg, tcfg, model, task, language, rung, repeat, seed, versions, trusted_table):
+def fingerprint(cfg, model, seed, prompt_sha256, test_version, versions, body):
+    """What has to be the same for two records to stand side by side. A resume compares it (preflight)."""
+    named = ("model", "messages", "stream", "max_tokens", "temperature", "seed", "provider")
+    pin = body.get("provider")
+    return {"url": cfg.base_url.rstrip("/"), "provider": pin["only"][0] if pin else None, "model": model,
+            "max_tokens": body["max_tokens"], "temperature": body.get("temperature"), "seed": seed,
+            "extra_body": {k: v for k, v in body.items() if k not in named}, "cap_s": float(cfg.cap_s),
+            "prompt_sha256": prompt_sha256, "test_version": test_version, "limits_sha256": versions["limits_sha256"],
+            "container_version": versions["container_version"], "machine_factor": versions["machine_factor"]}
+
+
+def attempt_request(cfg, tcfg, model, language, rung, repeat, versions):
+    """(prompt, seed, body, fingerprint) of one attempt, for the request and for the resume check alike.
+
+    Without a task (tcfg None) there is no prompt (None) and no test version; the rest is as it would be sent.
+    """
+    seed = cfg.seed_base + repeat
+    pr = P.build_prompt(tcfg["spec"], rung, language) if tcfg else None
+    body = C.build_body(model, pr["prompt"] if pr else "", cfg.max_tokens, seed, cfg.temperature)
+    fp = fingerprint(cfg, model, seed, pr and pr["prompt_sha256"], tcfg and tcfg.get("tests_version"), versions, body)
+    return pr, seed, body, fp
+
+
+def stored_records(folder):
+    """The paths of all attempt records under a model's folder (folder/task/language/r<rung>_rep<repeat>.json)."""
+    for root, dirs, files in os.walk(folder):
+        dirs.sort()
+        if os.path.relpath(root, folder).count(os.sep) == 1:
+            for name in sorted(files):
+                if re.fullmatch(r"r\d+_rep\d+\.json", name):
+                    yield os.path.join(root, name)
+
+
+def preflight(cfg, models, tasks, versions):
+    """False, after saying why, if a record of these models is corrupt, has no fingerprint or was made with other
+    settings. Every record in a model's folder counts, not only those of this run's matrix, so that one folder never
+    mixes results. Nothing is written or sent. The message names fields, never a URL or a key.
+    """
+    missing = different = 0
+    names, factors = set(), set()
+    for model in models:
+        for path in stored_records(os.path.join(cfg.archive, A.slug(model))):
+            try:
+                rec = A.load_verified(path)
+            except ValueError:
+                print("ABORT: corrupt record %s (it is never overwritten; move it aside)" % path, file=sys.stderr)
+                return False
+            old = rec.get("fingerprint")
+            if old is None:
+                missing += 1
+                continue
+            tcfg = tasks.get(rec["task"])
+            where = (model, rec["language"], rec["rung"], rec["repeat"], versions)
+            try:
+                new = attempt_request(cfg, tcfg, *where)[3]
+            except (OSError, ValueError, KeyError):         # the prompt can no longer be built, so it is not the same
+                new = attempt_request(cfg, None, *where)[3]
+                new["test_version"] = tcfg.get("tests_version")
+            if tcfg is None:                                # the task has left the tasks file: nothing to compare these with
+                del new["prompt_sha256"], new["test_version"]
+            differing = {k for k in new if k not in old or old[k] != new[k]}
+            if differing:
+                different += 1
+                names |= differing
+                if "machine_factor" in differing:
+                    factors.add(str(old.get("machine_factor")))
+    if missing:
+        print("resume: %d records without a fingerprint; move them aside" % missing, file=sys.stderr)
+    if different:
+        note = ("; machine_factor recorded %s, now %s" % (", ".join(sorted(factors)), versions["machine_factor"])
+                if factors else "")
+        print("resume: %d records were made with other settings (differing: %s%s); use another --archive or move them aside"
+              % (different, ", ".join(sorted(names)), note), file=sys.stderr)
+    return not (missing or different)
+
+
+def build_record(cfg, tcfg, model, task, language, rung, repeat, versions, trusted_table):
     """Make the request for one attempt and assemble the (unsealed) record.
 
     "versions" is the record of the run: the version of the tests, the limits fingerprint, the container version and
     the machine factor. The prompt fingerprint is prompt_sha256 (with the hashes of the template, the languages file
     and the task text).
     """
-    spec = tcfg["spec"]
-    pr = P.build_prompt(spec, rung, language)
-    body = C.build_body(model, pr["prompt"], cfg.max_tokens, seed, cfg.temperature)
+    pr, seed, body, fp = attempt_request(cfg, tcfg, model, language, rung, repeat, versions)
     started = utc_now()
     res = C.stream_chat(cfg.base_url, body, cfg.cap_s, cfg.api_key)
     finished = utc_now()
@@ -177,6 +253,7 @@ def build_record(cfg, tcfg, model, task, language, rung, repeat, seed, versions,
         "spec_sha256": pr["spec_sha256"],
         "settings": settings,
         "versions": dict(versions, test_version=tcfg.get("tests_version")),
+        "fingerprint": fp,
         "outcome": outcome, "capped": res["capped"], "finish_reason": res["finish_reason"],
         "error": ({"message": res["error"], "http_status": res["http_status"]} if res["error"] else None),
         "raw_answer": res["content"], "reasoning_text": res["reasoning"],
@@ -339,6 +416,8 @@ def main(argv=None):
         dry_run(cfg, tasks)
         return 0
     versions = run_versions(cfg)
+    if not preflight(cfg, cfg.models, tasks, versions):
+        return 2
     failure = 0
     for model in cfg.models:
         code = run_model(cfg, model, tasks, versions, trusted_table)
@@ -412,8 +491,7 @@ def run_model(cfg, model, tasks, versions, trusted_table):
             if not ok:
                 return finish(4)
         first = False
-        seed = cfg.seed_base + repeat
-        rec = build_record(cfg, tcfg, model, task, language, rung, repeat, seed, versions, trusted_table)
+        rec = build_record(cfg, tcfg, model, task, language, rung, repeat, versions, trusted_table)
         A.write_record(rec_path, rec)
         rec = A.load_verified(rec_path)
         print("%s %s extraction=%s/%s wall=%ss ttft=%s" % (aid, rec["outcome"], rec["extraction"]["status"],
