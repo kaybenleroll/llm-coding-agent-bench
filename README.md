@@ -31,7 +31,7 @@ The folders `tests/T1` to `tests/T4` hold the test files for `recurrence`, `aggr
 
 - Linux with rootless podman and a systemd user session. Only podman is supported. See [containers/README.md](containers/README.md) for the details and a check of your machine.
 - Python 3.11 or newer. The harness uses only the standard library.
-- An endpoint that serves your model over plain `http://`. HTTPS is not supported yet (issue #2).
+- An endpoint that serves your model over `http://` or `https://`. An API key goes over plain `http` only to loopback (`localhost`, `127.0.0.0/8` or `::1`).
 - About 5 GB of disk space, and a network connection while building the images.
 
 ## Steps
@@ -57,21 +57,33 @@ The folders `tests/T1` to `tests/T4` hold the test files for `recurrence`, `aggr
 
 4. Look at what a run would do, with no request sent:
 
-       python3 -I harness/run.py --base-url http://127.0.0.1:8080/v1 --model NAME --dry-run
+       python3 -I harness/run.py --base-url http://127.0.0.1:8080/v1 --billing free --model NAME --dry-run
+
+   Or put the endpoint, the models and the run size in a run file (see [harness/README.md](harness/README.md#endpoints-run-files-and-keys)). For a local server, `run.local.json` can be
+
+       {"endpoint": "local", "models": ["NAME"], "tasks": ["recurrence"], "languages": ["python"], "rungs": [0], "repeats": 1}
+
+   and then
+
+       python3 -I harness/run.py --run-file run.local.json --dry-run
 
 5. Run it:
 
-       python3 -I harness/run.py --base-url http://127.0.0.1:8080/v1 --model NAME \
+       python3 -I harness/run.py --base-url http://127.0.0.1:8080/v1 --billing free --model NAME \
            --tasks recurrence,aggregation,orderbook,graph --languages python,go,rust,typescript,cpp,java \
            --rungs 0,1,2 --repeats 3
 
+   With a run file: `python3 -I harness/run.py --run-file run.local.json`. An endpoint with a key needs a key file, never a command line option.
+
    The command line says `--rungs`; a rung is a level. One model and one attempt at a time. Nothing is retried: a request that fails is saved as an endpoint error, which is not a failure of the model, and an attempt that already has a record is skipped, so a stopped run can be started again.
+
+   **A run through OpenRouter** costs money. Make a key with a credit limit (the backstop for what the harness cannot count), put it in the key file `~/.config/llm-coding-agent-bench/keys/openrouter` (mode 600, folder mode 700), copy `harness/run.example.json` to `run.local.json` and set the model, the full provider slug (the copy button on the model's page, or the `tag` field of `GET https://openrouter.ai/api/v1/models/{author}/{slug}/endpoints`) and `budget_usd`, run with `--dry-run`, then run. An endpoint that bills per request cannot be run without a budget cap; the cap may overshoot by one request. The run ends with exit 6 if a request is held back because recorded spend has reached the cap, or if a cost cannot be found. If the last request of the matrix crosses the cap, the run exits 0, so exit 0 does not by itself mean that spend is within the cap; a later run that needs a request exits 6. A fresh `--archive` starts the cap's total again from zero. Details, and what the cap does not cover, are in [harness/README.md](harness/README.md#a-run-through-openrouter).
 
 6. Read the results. Each attempt is saved under `results/<model>/<task>/<language>/` as `r<level>_rep<n>.json` (the request, the answer and the extracted program) and `r<level>_rep<n>.grade.json` (the marking, with the share of tests passed in each group of test files). Each record is sealed with a checksum and saved with the versions it was made with.
 
 ## Status
 
-Early. In place: the language containers and the program timing, the harness, the task texts and examples, and the tool that fetches and checks the test files. Also in place: the published limits, the trusted flags and the list of test files. Also in place: the published test archive (test version 1). Not yet: the final checks (issue #17) and HTTPS endpoints (issue #2).
+Early. In place: the language containers and the program timing, the harness, the task texts and examples, and the tool that fetches and checks the test files. Also in place: the published limits, the trusted flags and the list of test files. Also in place: the published test archive (test version 1). Not yet: the final checks (issue #17).
 
 ## Maintainers
 

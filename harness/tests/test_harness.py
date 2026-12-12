@@ -2,15 +2,20 @@
 Work files go to .scratch/harness-tests/. The sandbox end-to-end test needs podman and the python image of the
 current container version (containers/build python); it is skipped otherwise."""
 import contextlib
+import functools
+import http.client
 import io
 import json
 import os
+import re
 import shutil
 import socket
+import ssl
 import subprocess
 import sys
 import time
 import unittest
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 HARNESS = os.path.dirname(HERE)
@@ -18,11 +23,12 @@ sys.path.insert(0, HARNESS)
 sys.path.insert(0, HERE)
 import archive as A      # noqa: E402
 import client as C       # noqa: E402
+import config as CF      # noqa: E402
 import extract as X      # noqa: E402
 import limits as L       # noqa: E402
 import prompt as P       # noqa: E402
 import run as R          # noqa: E402
-from mock_server import MockServer   # noqa: E402
+from mock_server import MockServer, make_certs   # noqa: E402
 
 WORK = os.path.join(P.REPO, ".scratch", "harness-tests")
 TINY = os.path.join(HERE, "tiny_task")
@@ -194,6 +200,12 @@ class ClientTests(unittest.TestCase):
         self.assertNotIn("chat_template_kwargs", b)
         self.assertEqual(C.build_body("m", "p", 1, 1, 0.3)["temperature"], 0.3)
 
+    def test_body_with_a_provider_pin(self):
+        b = C.build_body("m", "p", 100, 7, 0.3, provider="a/b")
+        self.assertEqual(sorted(b), ["max_tokens", "messages", "model", "provider", "seed", "stream", "temperature"])
+        self.assertEqual(b["provider"], {"only": ["a/b"], "order": ["a/b"], "allow_fallbacks": False,
+                                         "require_parameters": True})
+
     def test_stream_ok_with_reasoning_and_timings(self):
         with MockServer() as s:
             s.script = [{"reasoning": "think think", "content": "answer", "usage": {
@@ -249,9 +261,53 @@ class RunBase(unittest.TestCase):
         os.makedirs(self.dir)
 
     def args(self, s, *extra, tasks="tiny", rungs="0", lang="python"):
-        return ["--base-url", s.base_url, "--model", "mock/model:1", "--tasks", tasks, "--languages", lang, "--rungs", rungs,
-                "--repeats", "1", "--archive", self.dir, "--tasks-file", os.path.join(TINY, "tasks.json"), "--cap-s", "30",
-                "--no-grade"] + list(extra)
+        return ["--base-url", s.base_url, "--billing", "free", "--model", "mock/model:1",
+                *self.run_size(tasks, rungs, lang), "--cap-s", "30", *extra]
+
+    def run_size(self, tasks="tiny", rungs="0", lang="python"):
+        return ["--tasks", tasks, "--languages", lang, "--rungs", rungs, "--repeats", "1", "--archive", self.dir,
+                "--tasks-file", os.path.join(TINY, "tasks.json"), "--no-grade"]
+
+    def side_dir(self):
+        """A folder for config and key files, outside self.dir (which tests expect to stay empty), with KEYS_DIR in it."""
+        if not hasattr(self, "_side"):
+            self._side = self.dir + "-conf"
+            shutil.rmtree(self._side, ignore_errors=True)
+            os.makedirs(os.path.join(self._side, "keys"))
+            os.chmod(os.path.join(self._side, "keys"), 0o700)
+            patch = mock.patch.object(CF, "KEYS_DIR", os.path.join(self._side, "keys"))
+            patch.start()
+            self.addCleanup(patch.stop)
+        return self._side
+
+    def write(self, name, content):
+        """A config file in the side folder; `content` is text, or an object written as JSON."""
+        path = os.path.join(self.side_dir(), name)
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write(content if isinstance(content, str) else json.dumps(content))
+        return path
+
+    def key_file(self, content, name="t", mode=0o600):
+        self.side_dir()
+        path = os.path.join(CF.KEYS_DIR, name)
+        with open(path, "wb") as fh:
+            fh.write(content.encode("utf-8"))
+        os.chmod(path, mode)
+        return path
+
+    def keyed_args(self, url, key, *extra, cap_s="30"):
+        """Arguments for an endpoint with a key: a run file naming the key file "t", which holds `key` and a newline."""
+        self.key_file(key + "\n")
+        run_file = self.write("run.local.json", {"endpoint": {"base_url": url, "key": "t", "billing": "free"},
+                                                 "models": ["mock/model:1"]})
+        return ["--run-file", run_file, *self.run_size(), "--cap-s", cap_s, *extra]
+
+    def main(self, argv):
+        """R.main with the console captured: (exit code, stdout, stderr)."""
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            rc = R.main(argv)
+        return rc, out.getvalue(), err.getvalue()
 
     def rec(self, rung=0, rep=1, task="tiny", lang="python"):
         return A.load_verified(A.record_path(self.dir, "mock/model:1", task, lang, rung, rep))
@@ -401,7 +457,7 @@ class RunTests(RunBase):
             self.assertEqual(len(s.requests), 1)
 
     def test_dry_run_no_network(self):
-        rc = R.main(["--base-url", "http://127.0.0.1:1/v1", "--model", "m", "--tasks", "tiny", "--languages", "python,go",
+        rc = R.main(["--base-url", "http://127.0.0.1:1/v1", "--billing", "free", "--model", "m", "--tasks", "tiny", "--languages", "python,go",
                      "--rungs", "0,1", "--repeats", "2", "--archive", self.dir, "--tasks-file", os.path.join(TINY, "tasks.json"),
                      "--dry-run"])
         self.assertEqual(rc, 0)
@@ -425,29 +481,23 @@ class RunTests(RunBase):
 
 
 class EndpointTests(RunBase):
-    def refused(self, s, url, key=None, hidden=()):
-        """main exits 2 and stream_chat raises, with no request, nothing written and no secret in the output."""
-        argv = self.args(s) + ["--base-url", url] + ([] if key is None else ["--api-key", key])
+    def refused(self, s, url, key=None, hidden=(), prefix="endpoint: "):
+        """main exits 2 and stream_chat raises, with no request, nothing written and no secret in the output.
+        With a key, the URL and the key come from a run file and a key file."""
+        argv = self.args(s, "--base-url", url) if key is None else self.keyed_args(url, key)
         for extra in ([], ["--dry-run"]):
-            out, err = io.StringIO(), io.StringIO()
-            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-                self.assertEqual(R.main(argv + extra), 2)
-            self.assertTrue(err.getvalue().startswith("endpoint: "), err.getvalue())
-            self.assertEqual(out.getvalue(), "")
+            rc, out, err = self.main(argv + extra)
+            self.assertEqual(rc, 2)
+            self.assertTrue(err.startswith(prefix), err)
+            self.assertEqual(out, "")
             for secret in hidden:
-                self.assertNotIn(secret, err.getvalue())
+                self.assertNotIn(secret, err)
         with self.assertRaises(ValueError) as caught:
             C.stream_chat(url, C.build_body("m", "p", 10, 1), 5, key, connect_s=2)
         for secret in hidden:
             self.assertNotIn(secret, str(caught.exception))
         self.assertEqual(s.requests, [])
         self.assertEqual(os.listdir(self.dir), [])
-
-    def test_https_is_refused(self):
-        with MockServer() as s:
-            for url in ("https://127.0.0.1:%d/v1" % s.port, "HTTPS://127.0.0.1:%d/v1" % s.port):
-                with self.subTest(url=url):
-                    self.refused(s, url)
 
     def test_unsafe_urls_are_refused(self):
         with MockServer() as s:
@@ -463,14 +513,38 @@ class EndpointTests(RunBase):
         with MockServer() as s:
             for key in ("zqfake-value\n", "zqfake value", "zqfake-valu\u00e9", "zqshort", "zqfake\"value"):
                 with self.subTest(key=key):
-                    self.refused(s, s.base_url, key=key, hidden=("zq",))
+                    self.refused(s, s.base_url, key=key, hidden=("zq",), prefix="config: key t: ")
 
     def test_plain_http_urls_are_accepted(self):
         for url in ("http://127.0.0.1:8080/v1", "http://127.0.0.1/v1/", "http://[::1]:8080/v1", "http://localhost/v1",
                     "HTTP://192.168.1.20:8080/v1"):
-            C.check_endpoint(url, KEY)
+            if "192.168" not in url:                # a key goes over plain http to this machine only
+                C.check_endpoint(url, KEY)
             C.check_endpoint(url, "")
             C.check_endpoint(url)
+
+    def test_a_key_over_plain_http_to_another_machine_is_refused_before_anything(self):
+        blocked = AssertionError("a refused endpoint must not be looked up or connected to")
+        with MockServer() as s:
+            for url, host in (("http://192.0.2.1/v1", "192.0.2.1"), ("http://example.invalid/v1", "example.invalid"),
+                              ("http://[::ffff:127.0.0.1]/v1", "::ffff"), ("http://localhost./v1", "localhost."),
+                              ("http://127.1/v1", "127.1")):
+                with self.subTest(url=url), mock.patch.object(socket.socket, "connect", side_effect=blocked) as connect, \
+                        mock.patch.object(socket, "getaddrinfo", side_effect=blocked) as lookup:
+                    self.refused(s, url, key=KEY, hidden=(KEY, host))
+                    connect.assert_not_called()
+                    lookup.assert_not_called()
+
+    def test_a_key_is_accepted_to_loopback_and_over_https(self):
+        for url in ("http://127.0.0.1/v1", "http://127.5.5.5:8080/v1", "http://[::1]:8080/v1", "http://LOCALHOST/v1",
+                    "https://192.0.2.1/v1", "https://example.invalid:8443/v1", "HTTPS://localhost./v1"):
+            with self.subTest(url=url):
+                C.check_endpoint(url, KEY)
+
+    def test_only_literal_loopback_forms_count(self):
+        for host in ("::1%lo", "2130706433", "127.0.0.1.example.invalid", "0.0.0.0", "::"):
+            with self.subTest(host=host):
+                self.assertFalse(C.is_loopback(host))
 
     def test_key_is_sent_as_bearer_and_an_empty_key_sends_no_header(self):
         with MockServer() as s:
@@ -481,6 +555,1083 @@ class EndpointTests(RunBase):
             self.assertEqual(r["content"], "OK")
 
 
+_CERTS = {}
+
+
+def certs(name="certs"):
+    """A test CA and server certificate, made once per name for this test run."""
+    if name not in _CERTS:
+        _CERTS[name] = make_certs(os.path.join(WORK, name))
+    return _CERTS[name]
+
+
+class TlsBase(RunBase):
+    """Trusts the test CA through SSL_CERT_FILE, which the default TLS context reads."""
+
+    def setUp(self):
+        super().setUp()
+        ca, cert, key = certs()
+        self.tls = (cert, key)
+        env = mock.patch.dict(os.environ, {"SSL_CERT_FILE": ca})
+        env.start()
+        self.addCleanup(env.stop)
+
+
+class HttpsTests(TlsBase):
+    def test_https_run_checks_the_certificate_and_host_name(self):
+        cls = http.client.HTTPSConnection
+        with MockServer(tls=self.tls) as s, \
+                mock.patch.object(cls, "__init__", autospec=True, side_effect=cls.__init__) as made:
+            self.assertEqual(R.main(self.keyed_args(s.base_url, KEY)), 0)
+            self.assertEqual(len(s.requests), 2)            # warm-up and the attempt
+        self.assertEqual(self.rec()["outcome"], "ok")
+        self.assertEqual(made.call_count, 2)
+        for call in made.call_args_list:
+            context = call.kwargs["context"]
+            self.assertEqual(context.verify_mode, ssl.CERT_REQUIRED)
+            self.assertTrue(context.check_hostname)
+
+    def failed(self, url, **connect):
+        """One attempt against `url` ends as an endpoint error that is not marked."""
+        r = C.stream_chat(url, C.build_body("m", "p", 10, 1), 30, **connect)
+        self.assertIsNotNone(r["error"])
+        self.assertFalse(r["capped"])
+        with mock.patch.object(C, "stream_chat", functools.partial(C.stream_chat, **connect)):
+            with MockServer() as unused:             # only for the other arguments; the later --base-url wins
+                self.assertEqual(R.main(self.args(unused, "--no-warmup", "--base-url", url)), 0)
+        self.assertEqual(self.rec()["outcome"], R.ENDPOINT_ERROR)
+        g = A.load_verified(A.grade_path(A.record_path(self.dir, "mock/model:1", "tiny", "python", 0, 1)))
+        self.assertEqual((g["status"], g["reason"]), ("not-graded", R.ENDPOINT_ERROR))
+        return r["error"]
+
+    def test_untrusted_certificate_is_an_endpoint_error(self):
+        other_ca = certs("certs-other")[0]
+        with MockServer(tls=self.tls) as s, mock.patch.dict(os.environ, {"SSL_CERT_FILE": other_ca}):
+            self.assertIn("CERTIFICATE_VERIFY_FAILED", self.failed(s.base_url))
+            self.assertEqual(s.requests, [])
+
+    def test_name_not_in_the_certificate_is_an_endpoint_error(self):
+        with MockServer(tls=self.tls) as s:
+            self.assertIn("CERTIFICATE_VERIFY_FAILED", self.failed("https://localhost:%d/v1" % s.port))
+            self.assertEqual(s.requests, [])
+
+    def test_silent_handshake_ends_at_the_connect_timeout(self):
+        with socket.socket() as silent:              # connections are queued, and nothing ever answers them
+            silent.bind(("127.0.0.1", 0))
+            silent.listen(8)
+            started = time.monotonic()
+            self.assertIn("timed out", self.failed("https://127.0.0.1:%d/v1" % silent.getsockname()[1], connect_s=2))
+            self.assertLess(time.monotonic() - started, 15)
+
+
+class CapTests(TlsBase):
+    CHILD = ("import json, sys; sys.path.insert(0, sys.argv[1]); import client as C; "
+             "print(json.dumps(C.stream_chat(sys.argv[2], C.build_body('m', 'p', 10, 1), 1.0)))")
+
+    def capped_in_a_child(self, step, tls):
+        """A cap that fails to end the request fails the test at the timeout, instead of hanging it."""
+        with MockServer(tls=tls) as s:
+            s.script = [step]
+            done = subprocess.run([sys.executable, "-I", "-c", self.CHILD, HARNESS, s.base_url], capture_output=True,
+                                  text=True, timeout=20)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        r = json.loads(done.stdout)
+        self.assertTrue(r["capped"])
+        self.assertIsNone(r["error"])
+        self.assertTrue(r["content"].startswith("xxx"), r["content"][:20])
+        self.assertLess(r["wall_s"], 6)
+
+    def test_cap_ends_an_https_request(self):
+        self.capped_in_a_child({"endless": True}, self.tls)
+
+    def test_cap_ends_a_close_delimited_reply(self):
+        self.capped_in_a_child({"endless": True, "close_delimited": True}, None)
+
+    def test_cap_ends_a_close_delimited_https_reply(self):
+        self.capped_in_a_child({"endless": True, "close_delimited": True}, self.tls)
+
+    def test_cap_before_the_request_is_sent_is_an_endpoint_error(self):
+        fire = []
+
+        class Timer:                                  # never fires by itself: the patched connect fires it
+            def __init__(self, interval, function):
+                fire[:] = [function]
+
+            def start(self):
+                pass
+
+            def cancel(self):
+                pass
+
+        def during(conn):
+            fire[0]()
+            raise OSError("connect failed")
+
+        def then_fire(connect):
+            def after(conn):
+                connect(conn)
+                fire[0]()
+            return after
+
+        for tls in (None, self.tls):
+            cls = http.client.HTTPSConnection if tls else http.client.HTTPConnection
+            for name, connect in (("during connect", during), ("after connect", then_fire(cls.connect))):
+                with self.subTest(name=name, tls=bool(tls)), MockServer(tls=tls) as s, \
+                        mock.patch.object(C.threading, "Timer", Timer), \
+                        mock.patch.object(cls, "connect", autospec=True, side_effect=connect):
+                    r = C.stream_chat(s.base_url, C.build_body("m", "p", 10, 1), 30, KEY)
+                    self.assertEqual(r["error"], "wall-clock cap reached before the request was sent")
+                    self.assertFalse(r["capped"])
+                    self.assertIsNone(r["http_status"])
+                    self.assertEqual(s.requests, [])
+
+
+class ConfigBase(RunBase):
+    """A temporary catalogue and run files; CATALOGUE_PATH and KEYS_DIR are patched."""
+
+    def catalogue(self, **entries):
+        path = self.write("endpoints.json", {"endpoints": entries})
+        patch = mock.patch.object(CF, "CATALOGUE_PATH", path)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def entry(self, url, billing="free", **more):
+        return dict({"base_url": url, "kind": "openai", "billing": billing}, **more)
+
+    def run_file(self, endpoint, **more):
+        data = dict({"endpoint": endpoint, "models": ["mock/model:1"], "tasks": ["tiny"], "languages": ["python"],
+                     "rungs": [0], "repeats": 1}, **more)
+        return self.write("run.local.json", data)
+
+    def base(self, *extra):
+        return ["--archive", self.dir, "--tasks-file", os.path.join(TINY, "tasks.json"), "--no-grade", "--no-warmup", *extra]
+
+    def start(self, path, *extra):
+        return ["--run-file", path, *self.base(*extra)]
+
+    def refused(self, s, argv, hidden=()):
+        rc, out, err = self.main(argv)
+        self.assertEqual(rc, 2, err)
+        for secret in hidden:
+            self.assertNotIn(secret, out + err)
+        self.assertNotIn("Traceback", out + err)
+        self.assertEqual(s.requests, [])
+        self.assertEqual(os.listdir(self.dir), [])
+        return err
+
+
+class RunFileTests(ConfigBase):
+    def test_a_run_from_the_catalogue_and_a_run_file(self):
+        with MockServer() as s:
+            s.default = {"content": fence(GOOD)}
+            self.catalogue(mock=self.entry(s.base_url))
+            path = self.run_file("mock")
+            rc, _, err = self.main(["--run-file", path, "--archive", self.dir, "--tasks-file",
+                                    os.path.join(TINY, "tasks.json"), "--no-grade"])
+            self.assertEqual(rc, 0, err)
+            self.assertEqual(len(s.requests), 2)            # warm-up and the attempt
+        self.assertEqual(self.rec()["outcome"], "ok")
+        names = os.listdir(os.path.join(self.dir, "mock_model_1"))
+        self.assertEqual(len([n for n in names if n.startswith("run-")]), 1)
+        self.assertEqual(len([n for n in names if n.startswith("warmup-")]), 1)
+
+    def test_an_endpoint_object_with_a_key_sends_it(self):
+        with MockServer() as s:
+            self.key_file(KEY + "\n", name="rented")
+            path = self.run_file({"base_url": s.base_url, "key": "rented", "billing": "time"})
+            self.assertEqual(self.main(self.start(path))[0], 0)
+            self.assertEqual(s.headers_seen[0]["Authorization"], "Bearer " + KEY)
+
+    def sent(self, run_file_fields, *extra, model="mock/model:1"):
+        """The one request of a run from a run file with these fields."""
+        with MockServer() as s:
+            self.catalogue(mock=self.entry(s.base_url))
+            path = self.run_file("mock", **run_file_fields)
+            shutil.rmtree(self.dir)
+            os.makedirs(self.dir)
+            rc, _, err = self.main(self.start(path, *extra))
+            self.assertEqual(rc, 0, err)
+            self.assertEqual(len(s.requests), 1)
+            return s.requests[0]
+
+    def test_command_line_over_run_file_max_tokens(self):
+        self.assertEqual(self.sent({"max_tokens": 77}, "--max-tokens", "55")["max_tokens"], 55)
+
+    def test_command_line_over_run_file_models(self):
+        self.assertEqual(self.sent({"models": ["from-file"]}, "--model", "from-line")["model"], "from-line")
+
+    def test_run_file_over_default_max_tokens(self):
+        self.assertEqual(self.sent({"max_tokens": 77})["max_tokens"], 77)
+
+    def test_default_max_tokens(self):
+        self.assertEqual(self.sent({})["max_tokens"], 32768)
+
+    def test_base_url_over_a_run_file_catalogue_endpoint(self):
+        with MockServer() as named, MockServer() as typed:
+            self.catalogue(mock=self.entry(named.base_url))
+            argv = self.start(self.run_file("mock"), "--base-url", typed.base_url, "--billing", "free")
+            self.assertEqual(self.main(argv)[0], 0)
+            self.assertEqual((len(named.requests), len(typed.requests)), (0, 1))
+
+    def test_base_url_drops_the_run_file_key(self):
+        with MockServer() as s:
+            self.key_file(KEY, name="rented")
+            path = self.run_file({"base_url": s.base_url, "key": "rented", "billing": "time"})
+            self.assertEqual(self.main(self.start(path, "--base-url", s.base_url, "--billing", "free"))[0], 0)
+            self.assertNotIn("Authorization", s.headers_seen[0])
+
+    def test_billing_must_be_declared(self):
+        with MockServer() as s:
+            url = s.base_url
+            self.catalogue(mock={"base_url": url, "kind": "openai"})
+            self.assertIn("billing", self.refused(s, self.start(self.run_file("mock"))))
+            self.catalogue(mock=self.entry(url, billing="monthly"))
+            self.assertIn("billing", self.refused(s, self.start(self.run_file("mock")), hidden=("monthly",)))
+            self.catalogue(mock=self.entry(url))
+            self.assertIn("billing", self.refused(s, self.start(self.run_file({"base_url": url}))))
+            typed = ["--model", "m", "--tasks", "tiny", "--languages", "python", "--rungs", "0", "--repeats", "1"]
+            self.assertIn("--billing", self.refused(s, self.base("--base-url", url, *typed)))
+            self.assertIn("--billing", self.refused(s, self.start(self.run_file("mock"), "--billing", "free")))
+
+    def test_a_per_request_host_cannot_be_declared_otherwise(self):
+        with MockServer() as s:
+            self.catalogue(paid=self.entry(s.base_url, billing="per-request"))
+            for billing in ("free", "time"):
+                argv = self.start(self.run_file("paid"), "--base-url", s.base_url + "/other", "--billing", billing)
+                self.assertIn("per-request", self.refused(s, argv))
+                path = self.run_file({"base_url": s.base_url, "billing": billing})
+                self.assertIn("per-request", self.refused(s, self.start(path)))
+
+    def test_an_endpoint_object_may_not_borrow_a_catalogue_key(self):
+        with MockServer() as s:
+            self.key_file(KEY, name="shared")
+            self.catalogue(other=self.entry("https://example.invalid/v1", key="shared"))
+            path = self.run_file({"base_url": s.base_url, "key": "shared", "billing": "free"})
+            self.assertIn("key name", self.refused(s, self.start(path), hidden=(KEY,)))
+
+    def test_the_run_file_name_must_end_local_json(self):
+        with MockServer() as s:
+            path = self.write("run.json", {"endpoint": "local", "models": ["m"]})
+            self.assertIn(".local.json", self.refused(s, self.start(path), hidden=("run.json",)))
+
+    def test_no_endpoint_no_model_or_an_unknown_name(self):
+        with MockServer() as s:
+            self.catalogue(mock=self.entry(s.base_url))
+            self.refused(s, self.start(self.write("run.local.json", {"models": ["m"]})))
+            self.refused(s, self.start(self.write("run.local.json", {"endpoint": "mock"})))
+            self.refused(s, self.start(self.run_file("zqvalue")), hidden=("zqvalue",))
+
+
+class CommittedConfigTests(unittest.TestCase):
+    def test_committed_configs_load_and_hold_key_names_only(self):
+        catalogue = CF.load_catalogue()
+        self.assertEqual(sorted(catalogue), ["local", "openrouter"])
+        for entry in catalogue.values():
+            self.assertLessEqual(set(entry), {"base_url", "kind", "billing", "key"})
+        self.assertEqual({e.get("key") for e in catalogue.values()}, {None, "openrouter"})
+        example = CF.load_run_file(os.path.join(HARNESS, "run.example.json"))
+        self.assertEqual(catalogue[example["endpoint"]]["kind"], "openrouter")
+        self.assertTrue(example["provider"])
+        self.assertGreater(example["budget_usd"], 0)
+
+
+class KeyFileTests(ConfigBase):
+    def keyed(self, s):
+        return self.start(self.run_file({"base_url": s.base_url, "key": "t", "billing": "free"}))
+
+    def test_a_trailing_newline_is_accepted(self):
+        for end in ("", "\n", "\r\n"):
+            with self.subTest(end=repr(end)):
+                self.key_file(KEY + end)
+                self.assertEqual(CF.read_key("t"), KEY)
+
+    def test_an_unusable_key_file_stops_before_any_request(self):
+        with MockServer() as s:
+            self.side_dir()
+            keys, target = CF.KEYS_DIR, os.path.join(self.side_dir(), "elsewhere")
+            path = os.path.join(keys, "t")
+
+            def check(why):
+                self.assertIn(why, self.refused(s, self.keyed(s), hidden=(KEY, "zqshort")))
+
+            def fresh(content, mode=0o600):
+                if os.path.lexists(path):
+                    os.remove(path)
+                self.key_file(content, mode=mode)
+
+            check("cannot be opened")                      # missing
+            for content, why in (("", "empty"), (KEY + "\n" + KEY + "\n", "one key"), (KEY + "\n\n", "one key"),
+                                 ("zqshort\n", "one key")):
+                fresh(content)
+                check(why)
+            fresh(KEY, mode=0o644)
+            check("mode 600")
+            fresh(KEY)
+            os.chmod(keys, 0o755)
+            check("mode 700")
+            os.chmod(keys, 0o700)
+            with mock.patch.object(os, "getuid", return_value=os.getuid() + 1):
+                check("not owned by you")
+            os.replace(path, target)
+            os.symlink(target, path)
+            check("cannot be opened")
+            os.remove(path)
+            os.mkfifo(path, 0o600)
+            check("not a regular file")
+            fresh(KEY)
+            real = keys + "-real"
+            os.rename(keys, real)
+            os.symlink(real, keys)
+            check("not a real directory")
+            os.remove(keys)
+            check("cannot be found")
+
+    def test_a_bad_key_name_is_refused(self):
+        with MockServer() as s:
+            for name in ("../zqvalue", "zq value", "z" * 65):
+                with self.subTest(name=name):
+                    path = self.run_file({"base_url": s.base_url, "key": name, "billing": "free"})
+                    self.refused(s, self.start(path), hidden=("zq",))
+                    with self.assertRaises(CF.ConfigError):
+                        CF.read_key(name)
+
+
+class ArgumentEchoTests(ConfigBase):
+    def test_no_typed_value_is_printed(self):
+        value = "zqvalue"
+        with MockServer() as s:
+            for extra in (["--api-key", value], ["--api-key=" + value], ["--apikey", value], ["--apikey=" + value],
+                          ["--m=" + value], ["--dry-run=" + value], ["--max-tokens", value], ["--rungs", value],
+                          ["--billing", value], [value]):
+                with self.subTest(extra=extra[0]):
+                    err = self.refused(s, self.args(s, *extra), hidden=(value,))
+                    self.assertTrue(err.startswith("usage: "), err)
+                    if extra[0].split("=")[0] == "--api-key":
+                        self.assertIn("--api-key was removed", err)
+            self.assertIn("--max-tokens", self.refused(s, self.args(s, "--max-tokens", value)))
+
+
+class StrictConfigTests(ConfigBase):
+    def test_strict_json_in_the_catalogue_and_the_run_file(self):
+        with MockServer() as s:
+            url = s.base_url
+            good = '"base_url": "%s", "kind": "openai", "billing": "free"' % url
+            for text in ('{"endpoints": {"a": {%s, "x": NaN}}}', '{"endpoints": {"a": {%s, "x": Infinity}}}',
+                         '{"endpoints": {"a": {%s, "x": -Infinity}}}', '{"endpoints": {"a": {%s, "x": 1e999}}}',
+                         '{"endpoints": {}, "endpoints": {"a": {%s}}}', '{"endpoints": {"a": {%s, "billing": "free"}}}',
+                         '{"endpoints": {"a": {%s, "api_key": "zqvalue"}}}'):
+                with self.subTest(catalogue=text):
+                    path = self.write("endpoints.json", text % good)
+                    with mock.patch.object(CF, "CATALOGUE_PATH", path):
+                        self.refused(s, self.start(self.run_file("a")), hidden=("zqvalue",))
+            self.catalogue(a=self.entry(url))
+            whole = '{"endpoint": "a", "models": ["m"], %s}'
+            nested = '{"endpoint": {"base_url": "%s", "billing": "free", "billing": "free"}, "models": ["m"]}' % url
+            texts = [whole % field for field in (
+                '"cap_s": NaN', '"cap_s": Infinity', '"cap_s": -Infinity', '"cap_s": 1e999', '"temperature": 1e999',
+                '"repeats": 1, "repeats": 1', '"max_tokens": 0', '"max_tokens": true', '"max_tokens": 1.5', '"repeats": 0',
+                '"rungs": [-1]', '"rungs": [false]', '"seed_base": -1', '"cap_s": 0', '"cap_s": -1', '"cap_s": 86401',
+                '"temperature": -0.1', '"temperature": 2.1', '"temperature": null', '"tasks": "tiny"', '"other": 1')]
+            for text in texts + [nested]:
+                with self.subTest(run_file=text):
+                    self.refused(s, self.start(self.write("run.local.json", text)), hidden=("86401",))
+            err = self.refused(s, self.start(self.write("run.local.json", whole % '"api_key": "zqvalue"')), hidden=("zqvalue",))
+            self.assertIn("keys do not go in config files", err)
+
+    def test_number_options_are_checked(self):
+        with MockServer() as s:
+            for option, value in (("--cap-s", "nan"), ("--cap-s", "inf"), ("--cap-s", "-1"), ("--cap-s", "0"),
+                                  ("--temperature", "nan"), ("--temperature", "inf"), ("--temperature", "-1"),
+                                  ("--max-tokens", "0"), ("--repeats", "0"), ("--seed-base", "-1"), ("--rungs", "-1"),
+                                  ("--machine-factor", "nan")):
+                with self.subTest(option=option, value=value):
+                    err = self.refused(s, self.args(s, option + "=" + value), hidden=() if value == "0" else (value,))
+                    self.assertTrue(err.startswith("config: "), err)
+
+
+class SeveralModelsTests(ConfigBase):
+    def two(self, s, *extra, models=("m-one", "m-two"), rungs=(0,), repeats=1):
+        self.catalogue(mock=self.entry(s.base_url))
+        path = self.run_file("mock", models=list(models), rungs=list(rungs), repeats=repeats)
+        return ["--run-file", path, "--archive", self.dir, "--tasks-file", os.path.join(TINY, "tasks.json"), "--no-grade", *extra]
+
+    def summary(self, model):
+        folder = os.path.join(self.dir, model)
+        names = [n for n in os.listdir(folder) if n.startswith("run-")]
+        self.assertEqual(len(names), 1)
+        return A.load_verified(os.path.join(folder, names[0]))
+
+    def test_each_model_has_its_own_warm_up_records_and_summary(self):
+        with MockServer() as s:
+            self.assertEqual(self.main(self.two(s))[0], 0)
+            self.assertEqual([r["model"] for r in s.requests], ["m-one", "m-one", "m-two", "m-two"])
+        for model in ("m-one", "m-two"):
+            summary = self.summary(model)
+            self.assertEqual((summary["model"], summary["exit"], len(summary["attempted"])), (model, 0, 1))
+
+    def test_a_failed_warm_up_goes_on_to_the_next_model(self):
+        with MockServer() as s:
+            s.script = [{"status": 500}]
+            self.assertEqual(self.main(self.two(s))[0], 4)
+            self.assertEqual(len(s.requests), 3)
+        self.assertEqual(self.summary("m-one")["exit"], 4)
+        self.assertEqual((self.summary("m-two")["exit"], len(self.summary("m-two")["attempted"])), (0, 1))
+
+    def test_too_many_errors_go_on_to_the_next_model(self):
+        with MockServer() as s:
+            s.script = [{"status": 500}] * 3
+            self.assertEqual(self.main(self.two(s, "--no-warmup", rungs=(0, 1), repeats=2))[0], 5)
+            self.assertEqual(len(s.requests), 7)
+        self.assertEqual((self.summary("m-one")["exit"], self.summary("m-one")["errors"]), (5, 3))
+        self.assertEqual((self.summary("m-two")["exit"], len(self.summary("m-two")["attempted"])), (0, 4))
+
+    def test_the_first_failure_is_the_exit_status(self):
+        with MockServer() as s:
+            s.default = {"status": 500}
+            s.script = [{"status": 500}, {"content": "OK"}]     # m-one: warm-up fails; m-two: warm-up, then errors
+            self.assertEqual(self.main(self.two(s, "--max-consecutive-errors", "1"))[0], 4)
+        self.assertEqual(self.summary("m-two")["exit"], 5)
+
+    def test_a_gate_failure_stops_before_the_second_model(self):
+        with MockServer() as s:
+            self.assertEqual(self.main(self.two(s, "--gate-cmd", "false"))[0], 3)
+            self.assertEqual(s.requests, [])
+        self.assertFalse(os.path.exists(os.path.join(self.dir, "m-two")))
+
+    def test_two_models_with_one_record_folder_are_refused(self):
+        with MockServer() as s:
+            self.assertIn("record folder", self.refused(s, self.two(s, models=("a/b", "a:b"))))
+
+    def test_dry_run_shows_the_run_size_and_uses_no_network(self):
+        with MockServer() as s:
+            self.assertEqual(self.main(self.two(s, "--model", "m-one", "--no-warmup"))[0], 0)
+            argv = self.two(s, "--dry-run", rungs=(0, 1))
+        blocked = AssertionError("a dry run must not look up or connect")
+        with mock.patch.object(socket.socket, "connect", side_effect=blocked) as connect, \
+                mock.patch.object(socket, "getaddrinfo", side_effect=blocked) as lookup:
+            rc, out, err = self.main(argv)
+            connect.assert_not_called()
+            lookup.assert_not_called()
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(out.splitlines()[-1],
+                         "models: 2, attempts: 4 (1 recorded, 3 to request), warm-ups: 2, budget: none (billing free)")
+
+
+class FingerprintTests(ConfigBase):
+    """A record holds a fingerprint; a resume over records made with other settings is refused."""
+
+    FIELDS = {"url", "provider", "model", "max_tokens", "temperature", "seed", "extra_body", "cap_s", "prompt_sha256",
+              "test_version", "limits_sha256", "container_version", "machine_factor"}
+
+    def snapshot(self):
+        out = {}
+        for root, dirs, files in os.walk(self.dir):
+            out[root] = sorted(dirs)
+            for name in files:
+                with open(os.path.join(root, name), "rb") as fh:
+                    out[os.path.join(root, name)] = fh.read()
+        return out
+
+    def first(self, s, *extra, **kw):
+        s.default = {"content": fence(GOOD)}
+        rc, _, err = self.main(self.args(s, "--no-warmup", *extra, **kw))
+        self.assertEqual(rc, 0, err)
+
+    def resume_refused(self, servers, argv, field):
+        """Exit 2, `field` named, nothing sent to any server, nothing in the archive changed, no URL printed."""
+        sent = [len(s.requests) for s in servers]
+        before = self.snapshot()
+        rc, out, err = self.main(argv)
+        self.assertEqual(rc, 2, err)
+        self.assertIn(field, err)
+        self.assertNotIn("127.0.0.1", out + err)
+        self.assertNotIn("Traceback", out + err)
+        self.assertEqual([len(s.requests) for s in servers], sent)
+        self.assertEqual(self.snapshot(), before)
+        return err
+
+    def differing(self, err):
+        return re.search(r"differing: ([a-z0-9_, ]+)", err).group(1).split(", ")
+
+    def rewrite(self, change, rung=0):
+        path = A.record_path(self.dir, "mock/model:1", "tiny", "python", rung, 1)
+        rec = A.load_verified(path)
+        change(rec)
+        A.write_record(path, rec)
+
+    def temp_tasks(self, spec_extra="", version="tiny-1", names=("tiny",)):
+        with open(os.path.join(TINY, "SPEC.md"), encoding="utf-8") as fh:
+            spec = fh.read().replace("<!-- END COMMON -->", spec_extra + "<!-- END COMMON -->")
+        self.write("SPEC.md", spec)
+        with open(os.path.join(TINY, "tasks.json"), encoding="utf-8") as fh:
+            tasks = json.load(fh)
+        return self.write("tasks.json", {n: dict(tasks[n], tests_version=version) for n in names})
+
+    def test_a_record_holds_the_fingerprint(self):
+        limits_file = os.path.join(TINY, "limits.json")
+        with MockServer() as s:
+            self.first(s, "--seed-base", "50", "--temperature", "0.5", "--max-tokens", "99", "--machine-factor", "1.25",
+                       "--limits-json", limits_file)
+            url = s.base_url
+        rec = self.rec()
+        self.assertEqual(set(rec["fingerprint"]), self.FIELDS)
+        self.assertEqual(rec["fingerprint"], {
+            "url": url, "provider": None, "model": "mock/model:1", "max_tokens": 99, "temperature": 0.5, "seed": 51,
+            "extra_body": {"stream_options": {"include_usage": True}, "cache_prompt": False}, "cap_s": 30.0,
+            "prompt_sha256": rec["prompt_sha256"], "test_version": "tiny-1", "limits_sha256": L.fingerprint(limits_file),
+            "container_version": R.timing.container_version(), "machine_factor": 1.25})
+        self.assertEqual(rec["record_schema"], 3)
+
+    def test_each_changed_setting_is_refused_and_named(self):
+        limits_file = os.path.join(TINY, "limits.json")
+        with open(limits_file, encoding="utf-8") as fh:
+            limits = json.load(fh)
+        other_limits = self.write("limits.json", dict(limits, timing_program_s=123.0))
+        cases = [("max_tokens", ["--max-tokens", "55"]), ("temperature", ["--temperature", "0.5"]),
+                 ("seed", ["--seed-base", "5"]), ("cap_s", ["--cap-s", "31"]),
+                 ("limits_sha256", ["--limits-json", other_limits]), ("machine_factor", ["--machine-factor", "1.5"])]
+        with MockServer() as s:
+            self.first(s, "--limits-json", limits_file)
+            again = self.args(s, "--limits-json", limits_file, "--repeats", "2")
+            for field, extra in cases:
+                with self.subTest(field):
+                    err = self.resume_refused([s], again + extra, field)
+                    self.assertEqual(self.differing(err)[0], field)
+                    self.assertIn("1 records", err)
+            err = self.resume_refused([s], again + ["--machine-factor", "1.5", "--gate-cmd", "false"], "machine_factor")
+            self.assertIn("recorded 1.0, now 1.5", err)
+            with mock.patch.object(R.timing, "container_version", return_value="0" * 64):
+                self.assertEqual(self.differing(self.resume_refused([s], again, "container_version")), ["container_version"])
+
+    def test_a_temperature_that_was_set_against_unset_or_another(self):
+        with MockServer() as s:
+            self.first(s, "--temperature", "0.5")
+            for extra in ([], ["--temperature", "0.7"]):
+                err = self.resume_refused([s], self.args(s, "--repeats", "2", *extra), "temperature")
+                self.assertEqual(self.differing(err), ["temperature"])
+
+    def test_another_url(self):
+        with MockServer() as s, MockServer() as other:
+            self.first(s)
+            err = self.resume_refused([s, other], self.args(other, "--repeats", "2"), "url")
+            self.assertEqual(self.differing(err), ["url"])
+
+    def test_another_model_in_the_same_folder(self):
+        with MockServer() as s:
+            self.first(s)
+            argv = self.args(s, "--repeats", "2", "--model", "mock:model/1")
+            self.assertEqual(self.differing(self.resume_refused([s], argv, "model")), ["model"])
+
+    def test_a_changed_prompt_or_test_version(self):
+        with MockServer() as s:
+            path = self.temp_tasks()
+            self.first(s, "--tasks-file", path)
+            argv = self.args(s, "--tasks-file", path, "--repeats", "2")
+            self.temp_tasks(spec_extra="One more line.\n")
+            self.assertEqual(self.differing(self.resume_refused([s], argv, "prompt_sha256")), ["prompt_sha256"])
+            self.temp_tasks(version="tiny-2")
+            self.assertEqual(self.differing(self.resume_refused([s], argv, "test_version")), ["test_version"])
+
+    def test_a_record_of_a_task_that_left_the_tasks_file(self):
+        with MockServer() as s:
+            path = self.temp_tasks(names=("tiny", "tiny_own"))
+            self.first(s, "--tasks-file", path, tasks="tiny_own")
+            self.temp_tasks()
+            self.resume_refused([s], self.args(s, "--tasks-file", path, "--cap-s", "31"), "cap_s")
+            self.first(s, "--tasks-file", path)
+
+    def test_another_provider_or_extra_body(self):
+        with MockServer() as s:
+            self.first(s)
+            argv = self.args(s, "--repeats", "2")
+            original = self.rec()["fingerprint"]
+            for field, value in (("provider", "other-slug"), ("extra_body", {"cache_prompt": True})):
+                self.rewrite(lambda rec: rec.update(fingerprint=dict(original, **{field: value})))
+                self.assertEqual(self.differing(self.resume_refused([s], argv, field)), [field])
+
+    def test_other_languages_do_not_hide_another_machine_factor(self):
+        with MockServer() as s:
+            self.first(s)
+            self.resume_refused([s], self.args(s, "--machine-factor", "2", lang="go"), "machine_factor")
+
+    def test_no_grade_is_written_with_another_machine_factor(self):
+        with MockServer() as s:
+            self.first(s)
+            argv = [a for a in self.args(s, "--machine-factor", "2") if a != "--no-grade"]
+            self.resume_refused([s], argv, "machine_factor")
+        self.assertFalse(os.path.exists(A.grade_path(A.record_path(self.dir, "mock/model:1", "tiny", "python", 0, 1))))
+
+    def test_a_mismatch_in_the_second_model_stops_the_first(self):
+        with MockServer() as s:
+            self.first(s, "--model", "second")
+            self.catalogue(mock=self.entry(s.base_url))
+            path = self.run_file("mock", models=["mock/model:1", "second"], cap_s=31)
+            self.resume_refused([s], ["--run-file", path, "--archive", self.dir, "--tasks-file",
+                                      os.path.join(TINY, "tasks.json"), "--no-grade"], "cap_s")
+
+    def test_records_without_a_fingerprint_are_refused(self):
+        with MockServer() as s:
+            self.first(s)
+            self.rewrite(lambda rec: rec.pop("fingerprint"))
+            err = self.resume_refused([s], self.args(s, "--repeats", "2"), "without a fingerprint")
+            self.assertIn("move them aside", err)
+
+    def test_a_matching_resume_goes_on(self):
+        with MockServer() as s:
+            self.first(s)
+            path = A.record_path(self.dir, "mock/model:1", "tiny", "python", 0, 1)
+            with open(path, "rb") as fh:
+                before = fh.read()
+            self.first(s, "--repeats", "2", lang="python,go")
+            self.assertEqual(len(s.requests), 4)
+        with open(path, "rb") as fh:
+            self.assertEqual(fh.read(), before)
+        for lang, rep in (("python", 2), ("go", 1), ("go", 2)):
+            self.assertEqual(self.rec(rep=rep, lang=lang)["outcome"], "ok")
+
+
+PIN = "prov/slug"
+
+
+class CostBase(ConfigBase):
+    """An OpenRouter-kind endpoint that bills per request, pointing at the stand-in server."""
+
+    def setUp(self):
+        super().setUp()
+        delays = mock.patch.object(R, "LOOKUP_DELAYS", (0, 0, 0, 0))
+        delays.start()
+        self.addCleanup(delays.stop)
+
+    def paid(self, url, *extra, kind="openrouter", billing="per-request", budget=10.0, models=("mock/model:1",),
+             rungs=(0,), repeats=1, warm=False, grade=False):
+        self.key_file(KEY + "\n")
+        self.catalogue(paid={"base_url": url, "kind": kind, "billing": billing, "key": "t"})
+        more = {} if budget is None else {"budget_usd": budget}
+        if kind == "openrouter":
+            more["provider"] = PIN
+        path = self.run_file("paid", models=list(models), rungs=list(rungs), repeats=repeats, **more)
+        argv = ["--run-file", path, "--archive", self.dir, "--tasks-file", os.path.join(TINY, "tasks.json"), "--cap-s", "30"]
+        return argv + ([] if warm else ["--no-warmup"]) + ([] if grade else ["--no-grade"]) + list(extra)
+
+    def records(self, model="mock_model_1", prefix=""):
+        folder = os.path.join(self.dir, model)
+        out = []
+        for root, _, files in os.walk(folder):
+            out += [A.load_verified(os.path.join(root, f)) for f in sorted(files)
+                    if f.startswith(prefix) and f.endswith(".json") and not f.endswith(".grade.json")]
+        return out
+
+    def warm_record(self, model="mock_model_1"):
+        (rec,) = self.records(model, "warmup-")
+        return rec
+
+    def exit_of(self, model="mock_model_1"):
+        return [r["exit"] for r in self.records(model, "run-")]
+
+
+class OpenRouterTests(CostBase):
+    def check_requests(self, s):
+        for body, headers in zip(s.requests, s.headers_seen):
+            self.assertEqual(body["provider"], {"only": [PIN], "order": [PIN], "allow_fallbacks": False,
+                                                "require_parameters": True})
+            self.assertEqual(headers["X-OpenRouter-Metadata"], "enabled")
+            for name in ("cache_prompt", "stream_options", "reasoning", "chat_template_kwargs"):
+                self.assertNotIn(name, body)
+            for name in headers:
+                self.assertNotIn(name.lower(), ("referer", "http-referer", "x-title", "x-openrouter-title"))
+
+    def test_the_provider_is_fixed_and_fallback_off_on_warm_up_and_attempt(self):
+        with MockServer() as s:
+            s.default = {"content": fence(GOOD), "cost": 0.25}
+            rc, _, err = self.main(self.paid(s.base_url, warm=True))
+            self.assertEqual(rc, 0, err)
+            self.assertEqual(len(s.requests), 2)
+            self.check_requests(s)
+
+    def test_a_model_may_override_the_pin(self):
+        with MockServer() as s:
+            s.default = {"cost": 0.0}
+            rc, _, err = self.main(self.paid(s.base_url, models=({"model": "one", "provider": "x/y"}, "two")))
+            self.assertEqual(rc, 0, err)
+            self.assertEqual([r["provider"]["only"] for r in s.requests], [["x/y"], [PIN]])
+
+    def test_a_missing_or_misplaced_pin_is_refused(self):
+        with MockServer() as s:
+            self.paid(s.base_url)
+            path = self.run_file("paid", budget_usd=1.0)
+            self.assertIn("provider pin", self.refused(s, self.start(path)))
+            path = self.run_file("paid", budget_usd=1.0, models=[{"model": "a", "provider": "x"}, "b"])
+            self.assertIn("provider pin", self.refused(s, self.start(path)))
+            self.catalogue(plain=self.entry(s.base_url))
+            for more in ({"provider": PIN}, {"models": [{"model": "a", "provider": PIN}]}):
+                self.assertIn("only for an openrouter", self.refused(s, self.start(self.run_file("plain", **more))))
+
+    def test_a_record_holds_the_model_provider_settings_tokens_and_cost(self):
+        metadata = {"endpoints": {"available": [{"provider": "Other", "selected": False},
+                                                {"provider": "Served Co", "selected": True}]}}
+        with MockServer() as s:
+            s.default = {"content": fence(GOOD), "delta_reasoning": "thinking", "cost": 0.25, "id": "gen-1",
+                         "model": "mock/model-1-dated", "metadata": metadata}
+            self.assertEqual(self.main(self.paid(s.base_url, warm=True))[0], 0)
+            self.assertEqual(s.gets, [])
+        rec = self.rec()
+        self.assertEqual(rec["model"], "mock/model:1")
+        self.assertEqual(rec["billing"], "per-request")
+        self.assertEqual(rec["cost"], {"usd": 0.25, "source": "usage", "lookups": 0})
+        self.assertEqual(rec["provider"], {"pinned": PIN, "served": "Served Co", "response_model": "mock/model-1-dated",
+                                           "response_id": "gen-1"})
+        self.assertEqual(rec["settings"]["extra_headers"], {"X-OpenRouter-Metadata": "enabled"})
+        self.assertEqual(rec["settings"]["provider"]["only"], [PIN])
+        self.assertEqual(rec["fingerprint"]["provider"], PIN)
+        self.assertEqual(rec["fingerprint"]["extra_body"], {})
+        self.assertEqual((rec["tokens"]["prompt"], rec["tokens"]["completion"]), (10, 5))
+        self.assertEqual(rec["reasoning_text"], "thinking")
+        warm = self.warm_record()
+        self.assertEqual((warm["billing"], warm["cost"]["usd"], warm["usage"]["cost"]), ("per-request", 0.25, 0.25))
+        self.assertEqual(warm["provider"], rec["provider"])
+
+    def test_served_is_null_without_metadata(self):
+        with MockServer() as s:
+            s.default = {"cost": 0.1}
+            self.assertEqual(self.main(self.paid(s.base_url))[0], 0)
+        self.assertEqual(self.rec()["provider"], {"pinned": PIN, "served": None, "response_model": None, "response_id": None})
+
+    def test_an_echoed_key_in_the_metadata_or_id_is_redacted(self):
+        with MockServer() as s:
+            s.default = {"echo": "router", "content": "OK", "cost": 0.1}
+            rc, out, err = self.main(self.paid(s.base_url, warm=True))
+            self.assertEqual(rc, 0, err)
+        rec = self.rec()
+        for name in ("served", "response_model", "response_id"):
+            self.assertEqual(rec["provider"][name], "Bearer [api-key]")
+        for found in (rec, self.warm_record()):
+            self.assertNotIn(KEY, json.dumps(found))
+            self.assertGreaterEqual(found["redactions"], 3)
+        self.assertNotIn(KEY, out + err)
+
+    def test_the_example_run_file_runs_dry(self):
+        self.key_file(KEY, name="openrouter")
+        rc, out, err = self.main(["--run-file", self.write("run.local.json", CF.load_run_file(
+            os.path.join(HARNESS, "run.example.json"))), "--archive", self.dir, "--dry-run"])
+        self.assertEqual(rc, 0, err)
+        self.assertIn("budget: cap 1 USD, recorded spend: 0 USD", out)
+
+
+class BudgetTests(CostBase):
+    def test_a_per_request_endpoint_needs_a_cap(self):
+        with MockServer() as s:
+            self.assertIn("needs a budget", self.refused(s, self.paid(s.base_url, budget=None)))
+            for budget in (0, -1, True, "5"):
+                self.refused(s, self.paid(s.base_url, budget=budget))
+            for text in ("nan", "inf", "0", "-1"):
+                err = self.refused(s, self.paid(s.base_url, "--budget-usd=" + text, budget=None))
+                self.assertIn("budget_usd", err)
+            argv = self.paid(s.base_url, budget=None)
+            self.refused(s, argv + ["--base-url", s.base_url, "--billing", "per-request", "--model", "m"])
+        path = self.write("run.local.json", '{"budget_usd": NaN}')
+        with self.assertRaises(CF.ConfigError):
+            CF.load_run_file(path)
+
+    def test_the_cap_stops_the_run_after_the_request_that_crosses_it(self):
+        with MockServer() as s:
+            s.default = {"content": fence(GOOD), "cost": 0.4}
+            rc, out, err = self.main(self.paid(s.base_url, budget=0.7, repeats=4))
+            self.assertEqual(rc, 6, err)
+            self.assertEqual(len(s.requests), 2)
+            self.assertIn("cost cap reached", err)
+        self.assertEqual(self.exit_of(), [6])
+
+    def test_exactly_at_the_cap_stops(self):
+        with MockServer() as s:
+            s.default = {"cost": 0.1}                       # ten of these add up to 1.0, not to a shade under it
+            self.assertEqual(self.main(self.paid(s.base_url, budget=1.0, repeats=12))[0], 6)
+            self.assertEqual(len(s.requests), 10)
+
+    def test_the_last_request_may_cross_the_cap(self):
+        with MockServer() as s:
+            s.default = {"cost": 2.0}
+            self.assertEqual(self.main(self.paid(s.base_url, budget=1.0))[0], 0)
+
+    def test_the_warm_up_is_counted(self):
+        with MockServer() as s:
+            s.default = {"cost": 1.0}
+            self.assertEqual(self.main(self.paid(s.base_url, budget=1.0, warm=True))[0], 6)
+            self.assertEqual(len(s.requests), 1)
+        self.assertEqual(self.records(prefix="r0_"), [])
+        self.assertEqual(self.exit_of(), [6])
+
+    def test_one_total_across_two_models(self):
+        with MockServer() as s:
+            s.default = {"cost": 0.6}
+            argv = self.paid(s.base_url, budget=1.0, models=("m-one", "m-two", "m-three"), warm=True)
+            self.assertEqual(self.main(argv)[0], 6)
+            self.assertEqual([r["model"] for r in s.requests], ["m-one", "m-one"])
+        for model, code in (("m-one", 0), ("m-two", 6), ("m-three", 6)):
+            self.assertEqual(self.exit_of(model), [code], model)
+
+    def test_a_resume_counts_what_is_recorded(self):
+        with MockServer() as s:
+            s.default = {"cost": 0.5}
+            self.assertEqual(self.main(self.paid(s.base_url, budget=1.0, warm=True))[0], 0)      # warm-up and attempt: 1.0
+            self.assertEqual(self.main(self.paid(s.base_url, budget=1.0, warm=True, repeats=2))[0], 6)
+            self.assertEqual(len(s.requests), 2)
+            self.assertEqual(self.main(self.paid(s.base_url, budget=1.5, repeats=3))[0], 6)   # one more, to 1.5
+            self.assertEqual(len(s.requests), 3)
+
+    def test_grading_goes_on_when_the_cap_is_used_up(self):
+        with MockServer() as s:
+            s.default = {"content": "just prose", "cost": 1.0}
+            self.assertEqual(self.main(self.paid(s.base_url, budget=1.0, rungs=(1,)))[0], 0)
+            grade = A.grade_path(A.record_path(self.dir, "mock/model:1", "tiny", "python", 1, 1))
+            self.assertFalse(os.path.exists(grade))
+            rc, _, err = self.main(self.paid(s.base_url, budget=1.0, rungs=(0, 1), grade=True))
+            self.assertEqual(rc, 6, err)
+            self.assertEqual(len(s.requests), 1)
+        self.assertEqual(A.load_verified(grade)["reason"], "extraction-no-code")
+
+    def test_time_and_free_need_no_cap_and_look_nothing_up(self):
+        for billing in ("time", "free"):
+            with self.subTest(billing), MockServer() as s:
+                shutil.rmtree(self.dir)
+                os.makedirs(self.dir)
+                s.default = {"content": "OK", "id": "gen-1"}
+                rc, out, err = self.main(self.paid(s.base_url, billing=billing, budget=None, warm=True))
+                self.assertEqual(rc, 0, err)
+                self.assertNotIn("budget given", out)
+                self.assertEqual(self.rec()["cost"], {"usd": None, "source": "not-counted", "lookups": 0})
+                rc, out, err = self.main(self.paid(s.base_url, billing=billing, budget=0.001, repeats=2))
+                self.assertEqual(rc, 0, err)
+                self.assertIn("budget given but not used: billing is %s" % billing, out)
+                self.assertEqual(s.gets, [])
+
+    def test_a_dry_run_shows_the_size_cap_and_spend_without_a_network(self):
+        with MockServer() as s:
+            s.default = {"cost": 0.25}
+            self.assertEqual(self.main(self.paid(s.base_url))[0], 0)
+        blocked = AssertionError("a dry run must not look up or connect")
+        line = "models: 1, attempts: 2 (1 recorded, 1 to request), warm-ups: 0, budget: "
+        with mock.patch.object(socket.socket, "connect", side_effect=blocked) as connect, \
+                mock.patch.object(socket, "getaddrinfo", side_effect=blocked) as lookup:
+            def last(budget):
+                rc, out, err = self.main(self.paid(s.base_url, "--dry-run", budget=budget, repeats=2))
+                self.assertEqual(rc, 0, err)
+                return out.splitlines()[-1]
+
+            self.assertEqual(last(10.0), line + "cap 10 USD, recorded spend: 0.25 USD")
+            self.assertEqual(last(None), line + "cap not set, recorded spend: 0.25 USD")
+            self.rewrite_cost(None)
+            self.assertEqual(last(None), line + "cap not set, recorded spend: 0 USD known, plus 1 records of unknown cost")
+            connect.assert_not_called()
+            lookup.assert_not_called()
+
+    def rewrite_cost(self, usd):
+        path = A.record_path(self.dir, "mock/model:1", "tiny", "python", 0, 1)
+        rec = A.load_verified(path)
+        rec["cost"] = {"usd": usd, "source": "unknown", "lookups": 0}
+        A.write_record(path, rec)
+
+
+class UnknownCostTests(CostBase):
+    def test_a_capped_request_is_looked_up(self):
+        with MockServer() as s:
+            s.script = [{"endless": True, "id": "gen 1&x"}]
+            s.generation = [{"status": 404}, {"total_cost": 0.5}]
+            rc, _, err = self.main(self.paid(s.base_url, "--cap-s", "1"))
+            self.assertEqual(rc, 0, err)
+            self.assertEqual([p for p, _ in s.gets], ["/v1/generation?id=gen%201%26x"] * 2)
+            self.assertEqual(s.gets[0][1]["Authorization"], "Bearer " + KEY)
+        rec = self.rec()
+        self.assertTrue(rec["capped"])
+        self.assertEqual(rec["cost"], {"usd": 0.5, "source": "generation", "lookups": 2})
+
+    def stops(self, step, **kw):
+        """One request whose cost cannot be found: exit 6, nothing more sent, the way out printed. Returns the record."""
+        with MockServer() as s:
+            s.script = [step]
+            s.default = {"cost": 0.1}
+            rc, _, err = self.main(self.paid(s.base_url, "--cap-s", "1", repeats=2, **kw))
+            self.assertEqual(rc, 6, err)
+            self.assertEqual(len(s.requests), 1)
+            self.assertLessEqual(len(s.gets), 5)
+            self.gets = len(s.gets)
+        for words in ("cost unknown for ", "check the cost on the provider's account", "credit limit"):
+            self.assertIn(words, err)
+        self.assertEqual(self.exit_of(), [6])
+        rec = self.rec()
+        self.assertIsNone(rec["cost"]["usd"])
+        self.assertEqual(rec["cost"]["source"], "unknown")
+        return rec
+
+    def test_a_lookup_that_never_answers_stops_the_run(self):
+        rec = self.stops({"content": "OK", "id": "gen-1"})
+        self.assertEqual((self.gets, rec["cost"]["lookups"]), (5, 5))
+
+    def test_a_useless_lookup_figure_is_not_a_cost(self):
+        for value in (None, -1, "0.1", True, float("nan"), float("inf")):
+            with self.subTest(value=value), MockServer() as s:
+                s.generation = [{"total_cost": value}]
+                self.assertIsNone(C.lookup_generation(s.base_url, "gen-1", KEY))
+
+    def test_a_reset_before_the_reply_is_unknown(self):
+        rec = self.stops({"reset": True})
+        self.assertEqual((rec["outcome"], rec["error"]["http_status"], self.gets), (R.ENDPOINT_ERROR, None, 0))
+
+    def test_a_cap_before_any_status_line_is_unknown(self):
+        rec = self.stops({"stall": True})
+        self.assertTrue(rec["capped"])
+
+    def test_a_request_capped_before_any_chunk_is_unknown(self):
+        rec = self.stops({"delay_before": 3})
+        self.assertTrue(rec["capped"])
+
+    def test_a_reply_without_a_cost_from_another_kind_of_server_is_unknown(self):
+        rec = self.stops({"content": "OK", "id": "gen-1"}, kind="openai")
+        self.assertEqual(self.gets, 0)
+
+    def test_an_unusable_usage_cost_is_not_zero(self):
+        for value in (None, -1, "0", False, float("nan"), float("inf")):
+            with self.subTest(value=value):
+                shutil.rmtree(self.dir)
+                os.makedirs(self.dir)
+                self.stops({"content": "OK", "cost": value})
+
+    def test_the_last_request_of_unknown_cost_still_exits_6(self):
+        with MockServer() as s:
+            self.assertEqual(self.main(self.paid(s.base_url))[0], 6)
+
+    def test_an_unknown_cost_stops_the_other_models_and_is_graded_first(self):
+        with MockServer() as s:
+            s.default = {"content": "just prose"}
+            argv = self.paid(s.base_url, models=("m-one", "m-two"), grade=True)
+            self.assertEqual(self.main(argv)[0], 6)
+            self.assertEqual(len(s.requests), 1)
+        grade = A.grade_path(A.record_path(self.dir, "m-one", "tiny", "python", 0, 1))
+        self.assertEqual(A.load_verified(grade)["reason"], "extraction-no-code")
+        self.assertFalse(os.path.exists(os.path.join(self.dir, "m-two")))
+
+    def test_a_warm_up_of_unknown_cost_exits_6_even_if_it_failed(self):
+        for step in ({"content": "OK"}, {"reset": True}):
+            with self.subTest(step=step), MockServer() as s:
+                shutil.rmtree(self.dir)
+                os.makedirs(self.dir)
+                s.script = [step]
+                rc, _, err = self.main(self.paid(s.base_url, warm=True))
+                self.assertEqual(rc, 6, err)
+                self.assertIn("cost unknown for ", err)
+                self.assertEqual(len(s.requests), 1)
+                self.assertEqual(self.exit_of(), [6])
+                self.assertIsNone(self.warm_record()["cost"]["usd"])
+
+    def test_a_rejected_request_costs_nothing_and_the_run_goes_on(self):
+        with MockServer() as s:
+            s.script = [{"status": 429}]
+            s.default = {"cost": 0.1}
+            rc, _, err = self.main(self.paid(s.base_url, repeats=2))
+            self.assertEqual(rc, 0, err)
+            self.assertEqual(len(s.requests), 2)
+        self.assertEqual(self.rec()["cost"], {"usd": 0.0, "source": "rejected", "lookups": 0})
+
+    def test_a_connect_failure_costs_nothing(self):
+        with socket.socket() as probe:
+            probe.bind(("127.0.0.1", 0))
+            url = "http://127.0.0.1:%d/v1" % probe.getsockname()[1]
+        rc, _, err = self.main(self.paid(url, repeats=2))
+        self.assertEqual(rc, 0, err)
+        for rep in (1, 2):
+            self.assertEqual(self.rec(rep=rep)["cost"], {"usd": 0.0, "source": "not-sent", "lookups": 0})
+
+    def unknown_then_resume(self, step, generation, warm=False):
+        """A first run that ends on an unknown cost, then a resume. Returns (exit, stderr, POSTs, GETs of the resume)."""
+        with MockServer() as s:
+            s.script = [step]
+            s.default = {"cost": 0.1}
+            self.assertEqual(self.main(self.paid(s.base_url, warm=warm))[0], 6)
+            posts, gets = len(s.requests), len(s.gets)
+            path = self.records_path(warm)
+            with open(path, "rb") as fh:
+                before = fh.read()
+            s.generation = list(generation)
+            rc, _, err = self.main(self.paid(s.base_url, repeats=2, budget=self.budget))
+            with open(path, "rb") as fh:
+                self.assertEqual(fh.read(), before)                 # the record is not changed
+            return rc, err, len(s.requests) - posts, len(s.gets) - gets
+
+    budget = 10.0
+
+    def records_path(self, warm):
+        folder = os.path.join(self.dir, "mock_model_1")
+        if warm:
+            return os.path.join(folder, [n for n in os.listdir(folder) if n.startswith("warmup-")][0])
+        return A.record_path(self.dir, "mock/model:1", "tiny", "python", 0, 1)
+
+    def test_a_resume_looks_up_an_unknown_cost_by_its_id(self):
+        for warm in (False, True):
+            with self.subTest(warm=warm):
+                shutil.rmtree(self.dir)
+                os.makedirs(self.dir)
+                self.assertEqual(self.unknown_then_resume({"content": "OK", "id": "gen-1"}, [{"total_cost": 0.2}], warm)[0::2],
+                                 (0, 1 + warm))
+
+    def test_the_looked_up_cost_counts_against_the_cap(self):
+        self.budget = 1.0
+        rc, _, posts, _ = self.unknown_then_resume({"content": "OK", "id": "gen-1"}, [{"total_cost": 1.0}])
+        self.assertEqual((rc, posts), (6, 0))
+
+    def test_a_resume_is_refused_if_the_lookup_fails_or_there_is_no_id(self):
+        for step, gets, warm in (({"content": "OK", "id": "gen-1"}, 5, False), ({"content": "OK"}, 0, False),
+                                 ({"reset": True}, 0, True)):
+            with self.subTest(step=step, warm=warm):
+                shutil.rmtree(self.dir)
+                os.makedirs(self.dir)
+                rc, err, posts, made = self.unknown_then_resume(step, [], warm)
+                self.assertEqual((rc, posts, made), (6, 0, gets), err)
+                for words in ("cost unknown for %s" % self.records_path(warm), "remove the record and its .grade.json",
+                              "drops out of the cap", "credit limit is the backstop"):
+                    self.assertIn(words, err)
+
+    def test_a_corrupt_warm_up_record_is_not_counted_as_nothing(self):
+        with MockServer() as s:
+            s.default = {"cost": 0.1}
+            self.assertEqual(self.main(self.paid(s.base_url, warm=True))[0], 0)
+            path = self.records_path(True)
+            rec = A.read_json(path)
+            rec["cost"]["usd"] = 0.0
+            A.write_json_atomic(path, rec)
+            rc, _, err = self.main(self.paid(s.base_url, repeats=2))
+            self.assertEqual(rc, 2, err)
+            self.assertIn("corrupt record", err)
+            self.assertEqual(len(s.requests), 2)
+
+    def test_a_malformed_usage_or_timings_still_leaves_a_record_of_the_cost(self):
+        with MockServer() as s:
+            s.script = [{"usage": ["odd"], "timings": "odd"}]
+            self.assertEqual(self.main(self.paid(s.base_url))[0], 6)
+        self.assertIsNone(self.rec()["cost"]["usd"])
+
+    def test_no_retry_of_a_failed_request(self):
+        with MockServer() as s:
+            s.script = [{"status": 429}, {"status": 503}, {"error_usage": {"cost": 0.3}}]
+            rc, _, err = self.main(self.paid(s.base_url, "--max-consecutive-errors", "10", repeats=3))
+            self.assertEqual(rc, 0, err)
+            self.assertEqual(len(s.requests), 3)
+            self.assertTrue(all(r["provider"]["allow_fallbacks"] is False for r in s.requests))
+            self.assertEqual(s.gets, [])
+        self.assertEqual(self.rec(rep=3)["outcome"], R.ENDPOINT_ERROR)
+        self.assertEqual(self.rec(rep=3)["cost"], {"usd": 0.3, "source": "usage", "lookups": 0})
+
+
+class OpenRouterTlsTests(TlsBase, CostBase):
+    def test_the_same_over_https_with_a_lookup(self):
+        with MockServer(tls=self.tls) as s:
+            s.default = {"content": fence(GOOD), "id": "gen-1"}
+            s.generation = [{"total_cost": 0.25}, {"total_cost": 0.25}]
+            rc, _, err = self.main(self.paid(s.base_url, warm=True))
+            self.assertEqual(rc, 0, err)
+            self.assertEqual((len(s.requests), len(s.gets)), (2, 2))
+            OpenRouterTests.check_requests(self, s)
+        self.assertEqual(self.rec()["cost"], {"usd": 0.25, "source": "generation", "lookups": 1})
+
+
 class RedactionTests(RunBase):
     ECHOES = {"body": {"echo": "body", "status": 500}, "body_escaped": {"echo": "body", "status": 500, "escape_slash": True},
               "error_line": {"echo": "error_line"}, "error_line_escaped": {"echo": "error_line", "escape_slash": True},
@@ -488,13 +1639,16 @@ class RedactionTests(RunBase):
               "content": {"echo": "content"}, "reasoning": {"echo": "reasoning"}, "finish_reason": {"echo": "finish_reason"},
               "usage": {"echo": "usage"}, "timings": {"echo": "timings"}, "timings_key": {"echo": "timings_key"}}
 
+    def server(self):
+        return MockServer()
+
     def run_echo(self, name, step, warm):
         """Run one attempt against an echoing server. Returns every byte written and printed, and the records."""
         archive = os.path.join(self.dir, "%s-%d" % (name, warm))
         out, err = io.StringIO(), io.StringIO()
-        with MockServer() as s:
+        with self.server() as s:
             s.default = step
-            argv = self.args(s, "--archive", archive, "--api-key", KEY, *([] if warm else ["--no-warmup"]))
+            argv = self.keyed_args(s.base_url, KEY, "--archive", archive, *([] if warm else ["--no-warmup"]))
             with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
                 rc = R.main(argv)
         written, records = out.getvalue() + err.getvalue(), {}
@@ -538,7 +1692,7 @@ class RedactionTests(RunBase):
         # each replacement shortens the text, which brings the end of what was read (part of a key) inside the cut
         for escape in (False, True):
             for pad in range(len(KEY) + 1):
-                with self.subTest(escape=escape, pad=pad), MockServer() as s:
+                with self.subTest(escape=escape, pad=pad), self.server() as s:
                     s.default = {"echo": "body", "status": 500, "escape_slash": escape, "times": 40, "pad": pad}
                     r = C.stream_chat(s.base_url, C.build_body("m", "p", 10, 1), 30, KEY)
                     self.assertIn("[api-key]", r["error"])
@@ -549,13 +1703,22 @@ class RedactionTests(RunBase):
         # no Content-Length and no close: more than 500 + the margin, and just over 500 (inside the margin)
         for size in (2000, 510):
             for key in (KEY, None):
-                with self.subTest(size=size, key=key), MockServer() as s:
+                with self.subTest(size=size, key=key), self.server() as s:
                     s.default = {"hold": size}
                     started = time.monotonic()
                     r = C.stream_chat(s.base_url, C.build_body("m", "p", 10, 1), 20, key)
                     self.assertLess(time.monotonic() - started, 10)
                     self.assertEqual(r["error"], "HTTP 500: " + "x" * 500)
                     self.assertEqual((r["http_status"], r["capped"]), (500, False))
+
+
+class TlsRedactionTests(TlsBase, RedactionTests):
+    """The echo, cut and held-open cases again, over HTTPS."""
+
+    test_several_echoes_pull_no_part_of_the_key_into_the_kept_text = None     # text handling, the same on any transport
+
+    def server(self):
+        return MockServer(tls=self.tls)
 
 
 @unittest.skipUnless(have_sandbox(), "needs podman and localhost/coding-sandbox-python:1")
@@ -600,7 +1763,7 @@ class EndToEnd(RunBase):
     def test_wrong_answer_graded_and_grade_only_resume(self):
         with MockServer() as s:
             s.default = {"content": fence(WRONG)}
-            self.assertEqual(R.main(self.args(s, "--no-warmup", "--no-grade")[:-2] + ["--no-grade"]), 0)
+            self.assertEqual(R.main(self.args(s, "--no-warmup", "--no-grade")), 0)
             gp = A.grade_path(A.record_path(self.dir, "mock/model:1", "tiny", "python", 0, 1))
             self.assertFalse(os.path.exists(gp))
             n = len(s.requests)

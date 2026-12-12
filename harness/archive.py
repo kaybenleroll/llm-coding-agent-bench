@@ -5,7 +5,7 @@ import os
 import re
 
 HARNESS_VERSION = "2"
-RECORD_SCHEMA = 2
+RECORD_SCHEMA = 3
 CHECKSUM_FIELD = "record_sha256"
 
 

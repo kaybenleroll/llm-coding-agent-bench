@@ -4,6 +4,8 @@
 
 Work files go to <repo>/.scratch/trusted-tests (git-ignored).
 """
+import io
+import contextlib
 import json
 import os
 import shutil
@@ -73,7 +75,7 @@ class RunTests(unittest.TestCase):
     def run_one(self, trusted_json, rung="0"):
         with MockServer() as s:
             s.default = {"content": "```python\nprint(0)\n```\n"}
-            code = R.main(["--base-url", s.base_url, "--model", "mock/model:1", "--tasks", "tiny", "--languages", "python",
+            code = R.main(["--base-url", s.base_url, "--billing", "free", "--model", "mock/model:1", "--tasks", "tiny", "--languages", "python",
                            "--rungs", rung, "--repeats", "1", "--archive", self.dir, "--tasks-file", os.path.join(TINY, "tasks.json"),
                            "--cap-s", "30", "--no-grade", "--no-warmup", "--trusted-json", trusted_json])
         return code
@@ -91,8 +93,11 @@ class RunTests(unittest.TestCase):
         self.assertEqual(TR.flag(TR.load(SHIPPED), "graph", 2, "cpp"), "no")
 
     def test_a_bad_or_missing_table_stops_the_run(self):
-        self.assertEqual(self.run_one(write("bad.json", {"trusted": {"t": {"0": {"python": "maybe"}}}})), 2)
-        self.assertEqual(self.run_one(os.path.join(WORK, "missing.json")), 2)
+        for path in (write("bad.json", {"trusted": {"t": {"0": {"python": "maybe"}}}}), os.path.join(WORK, "missing.json")):
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                self.assertEqual(self.run_one(path), 2)
+            self.assertTrue(err.getvalue().startswith("trusted table: "), err.getvalue())
         self.assertEqual(os.listdir(self.dir), [])
 
 

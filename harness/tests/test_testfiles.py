@@ -6,6 +6,7 @@ network. Standard library only. Run:
 
 Work files go to <repo>/.scratch/testfiles-tests (git-ignored).
 """
+import contextlib
 import io
 import json
 import os
@@ -186,7 +187,7 @@ class AgreementTests(Base):
 
 class RunCheckTests(Base):
     def run_main(self, *extra):
-        return R.main(["--base-url", "http://127.0.0.1:1/v1", "--model", "m", "--tasks", "tiny", "--languages", "python",
+        return R.main(["--base-url", "http://127.0.0.1:1/v1", "--billing", "free", "--model", "m", "--tasks", "tiny", "--languages", "python",
                        "--rungs", "0", "--repeats", "1", "--archive", os.path.join(self.dir, "results"), "--tasks-file",
                        os.path.join(TINY, "tasks.json"), "--tests-list", self.list, "--no-warmup", *extra])
 
@@ -202,10 +203,16 @@ class RunCheckTests(Base):
         # a changed copy of the tiny task's files no longer matches the list
         with open(os.path.join(self.dir, "work", "tests", "r0_a.out"), "a") as fh:
             fh.write("0\n")
-        code = R.main(["--base-url", "http://127.0.0.1:1/v1", "--model", "m", "--tasks", "tiny", "--languages", "python",
-                       "--rungs", "0", "--repeats", "1", "--archive", os.path.join(self.dir, "results"), "--tasks-file",
-                       os.path.join(self.dir, "work", "tasks.json"), "--tests-list", self.list])
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            code = R.main(["--base-url", "http://127.0.0.1:1/v1", "--billing", "free", "--model", "m", "--tasks", "tiny",
+                           "--languages", "python", "--rungs", "0", "--repeats", "1", "--archive",
+                           os.path.join(self.dir, "results"), "--tasks-file", os.path.join(self.dir, "work", "tasks.json"),
+                           "--tests-list", self.list])
         self.assertEqual(code, 2)
+        self.assertTrue(err.getvalue().startswith("test files: "), err.getvalue())
+        self.assertIn("do not match the list", err.getvalue())
+        self.assertIn("sha256 differs: tests/r0_a.out", err.getvalue())
         self.assertFalse(os.path.exists(os.path.join(self.dir, "results")))
 
 
