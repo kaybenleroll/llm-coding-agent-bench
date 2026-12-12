@@ -2,15 +2,19 @@
 Work files go to .scratch/harness-tests/. The sandbox end-to-end test needs podman and the python image of the
 current container version (containers/build python); it is skipped otherwise."""
 import contextlib
+import functools
+import http.client
 import io
 import json
 import os
 import shutil
 import socket
+import ssl
 import subprocess
 import sys
 import time
 import unittest
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 HARNESS = os.path.dirname(HERE)
@@ -22,7 +26,7 @@ import extract as X      # noqa: E402
 import limits as L       # noqa: E402
 import prompt as P       # noqa: E402
 import run as R          # noqa: E402
-from mock_server import MockServer   # noqa: E402
+from mock_server import MockServer, make_certs   # noqa: E402
 
 WORK = os.path.join(P.REPO, ".scratch", "harness-tests")
 TINY = os.path.join(HERE, "tiny_task")
@@ -443,12 +447,6 @@ class EndpointTests(RunBase):
         self.assertEqual(s.requests, [])
         self.assertEqual(os.listdir(self.dir), [])
 
-    def test_https_is_refused(self):
-        with MockServer() as s:
-            for url in ("https://127.0.0.1:%d/v1" % s.port, "HTTPS://127.0.0.1:%d/v1" % s.port):
-                with self.subTest(url=url):
-                    self.refused(s, url)
-
     def test_unsafe_urls_are_refused(self):
         with MockServer() as s:
             at = "127.0.0.1:%d" % s.port
@@ -468,9 +466,33 @@ class EndpointTests(RunBase):
     def test_plain_http_urls_are_accepted(self):
         for url in ("http://127.0.0.1:8080/v1", "http://127.0.0.1/v1/", "http://[::1]:8080/v1", "http://localhost/v1",
                     "HTTP://192.168.1.20:8080/v1"):
-            C.check_endpoint(url, KEY)
+            if "192.168" not in url:                # a key goes over plain http to this machine only
+                C.check_endpoint(url, KEY)
             C.check_endpoint(url, "")
             C.check_endpoint(url)
+
+    def test_a_key_over_plain_http_to_another_machine_is_refused_before_anything(self):
+        blocked = AssertionError("a refused endpoint must not be looked up or connected to")
+        with MockServer() as s:
+            for url, host in (("http://192.0.2.1/v1", "192.0.2.1"), ("http://example.invalid/v1", "example.invalid"),
+                              ("http://[::ffff:127.0.0.1]/v1", "::ffff"), ("http://localhost./v1", "localhost."),
+                              ("http://127.1/v1", "127.1")):
+                with self.subTest(url=url), mock.patch.object(socket.socket, "connect", side_effect=blocked) as connect, \
+                        mock.patch.object(socket, "getaddrinfo", side_effect=blocked) as lookup:
+                    self.refused(s, url, key=KEY, hidden=(KEY, host))
+                    connect.assert_not_called()
+                    lookup.assert_not_called()
+
+    def test_a_key_is_accepted_to_loopback_and_over_https(self):
+        for url in ("http://127.0.0.1/v1", "http://127.5.5.5:8080/v1", "http://[::1]:8080/v1", "http://LOCALHOST/v1",
+                    "https://192.0.2.1/v1", "https://example.invalid:8443/v1", "HTTPS://localhost./v1"):
+            with self.subTest(url=url):
+                C.check_endpoint(url, KEY)
+
+    def test_only_literal_loopback_forms_count(self):
+        for host in ("::1%lo", "2130706433", "127.0.0.1.example.invalid", "0.0.0.0", "::"):
+            with self.subTest(host=host):
+                self.assertFalse(C.is_loopback(host))
 
     def test_key_is_sent_as_bearer_and_an_empty_key_sends_no_header(self):
         with MockServer() as s:
@@ -481,6 +503,137 @@ class EndpointTests(RunBase):
             self.assertEqual(r["content"], "OK")
 
 
+_CERTS = {}
+
+
+def certs(name="certs"):
+    """A test CA and server certificate, made once per name for this test run."""
+    if name not in _CERTS:
+        _CERTS[name] = make_certs(os.path.join(WORK, name))
+    return _CERTS[name]
+
+
+class TlsBase(RunBase):
+    """Trusts the test CA through SSL_CERT_FILE, which the default TLS context reads."""
+
+    def setUp(self):
+        super().setUp()
+        ca, cert, key = certs()
+        self.tls = (cert, key)
+        env = mock.patch.dict(os.environ, {"SSL_CERT_FILE": ca})
+        env.start()
+        self.addCleanup(env.stop)
+
+
+class HttpsTests(TlsBase):
+    def test_https_run_checks_the_certificate_and_host_name(self):
+        cls = http.client.HTTPSConnection
+        with MockServer(tls=self.tls) as s, \
+                mock.patch.object(cls, "__init__", autospec=True, side_effect=cls.__init__) as made:
+            self.assertEqual(R.main(self.args(s, "--api-key", KEY)), 0)
+            self.assertEqual(len(s.requests), 2)            # warm-up and the attempt
+        self.assertEqual(self.rec()["outcome"], "ok")
+        self.assertEqual(made.call_count, 2)
+        for call in made.call_args_list:
+            context = call.kwargs["context"]
+            self.assertEqual(context.verify_mode, ssl.CERT_REQUIRED)
+            self.assertTrue(context.check_hostname)
+
+    def failed(self, url, **connect):
+        """One attempt against `url` ends as an endpoint error that is not marked."""
+        r = C.stream_chat(url, C.build_body("m", "p", 10, 1), 30, **connect)
+        self.assertIsNotNone(r["error"])
+        self.assertFalse(r["capped"])
+        with mock.patch.object(C, "stream_chat", functools.partial(C.stream_chat, **connect)):
+            with MockServer() as unused:             # only for the other arguments; the later --base-url wins
+                self.assertEqual(R.main(self.args(unused, "--no-warmup", "--base-url", url)), 0)
+        self.assertEqual(self.rec()["outcome"], R.ENDPOINT_ERROR)
+        g = A.load_verified(A.grade_path(A.record_path(self.dir, "mock/model:1", "tiny", "python", 0, 1)))
+        self.assertEqual((g["status"], g["reason"]), ("not-graded", R.ENDPOINT_ERROR))
+        return r["error"]
+
+    def test_untrusted_certificate_is_an_endpoint_error(self):
+        other_ca = certs("certs-other")[0]
+        with MockServer(tls=self.tls) as s, mock.patch.dict(os.environ, {"SSL_CERT_FILE": other_ca}):
+            self.assertIn("CERTIFICATE_VERIFY_FAILED", self.failed(s.base_url))
+            self.assertEqual(s.requests, [])
+
+    def test_name_not_in_the_certificate_is_an_endpoint_error(self):
+        with MockServer(tls=self.tls) as s:
+            self.assertIn("CERTIFICATE_VERIFY_FAILED", self.failed("https://localhost:%d/v1" % s.port))
+            self.assertEqual(s.requests, [])
+
+    def test_silent_handshake_ends_at_the_connect_timeout(self):
+        with socket.socket() as silent:              # connections are queued, and nothing ever answers them
+            silent.bind(("127.0.0.1", 0))
+            silent.listen(8)
+            started = time.monotonic()
+            self.assertIn("timed out", self.failed("https://127.0.0.1:%d/v1" % silent.getsockname()[1], connect_s=2))
+            self.assertLess(time.monotonic() - started, 15)
+
+
+class CapTests(TlsBase):
+    CHILD = ("import json, sys; sys.path.insert(0, sys.argv[1]); import client as C; "
+             "print(json.dumps(C.stream_chat(sys.argv[2], C.build_body('m', 'p', 10, 1), 1.0)))")
+
+    def capped_in_a_child(self, step, tls):
+        """A cap that fails to end the request fails the test at the timeout, instead of hanging it."""
+        with MockServer(tls=tls) as s:
+            s.script = [step]
+            done = subprocess.run([sys.executable, "-I", "-c", self.CHILD, HARNESS, s.base_url], capture_output=True,
+                                  text=True, timeout=20)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        r = json.loads(done.stdout)
+        self.assertTrue(r["capped"])
+        self.assertIsNone(r["error"])
+        self.assertTrue(r["content"].startswith("xxx"), r["content"][:20])
+        self.assertLess(r["wall_s"], 6)
+
+    def test_cap_ends_an_https_request(self):
+        self.capped_in_a_child({"endless": True}, self.tls)
+
+    def test_cap_ends_a_close_delimited_reply(self):
+        self.capped_in_a_child({"endless": True, "close_delimited": True}, None)
+
+    def test_cap_ends_a_close_delimited_https_reply(self):
+        self.capped_in_a_child({"endless": True, "close_delimited": True}, self.tls)
+
+    def test_cap_before_the_request_is_sent_is_an_endpoint_error(self):
+        fire = []
+
+        class Timer:                                  # never fires by itself: the patched connect fires it
+            def __init__(self, interval, function):
+                fire[:] = [function]
+
+            def start(self):
+                pass
+
+            def cancel(self):
+                pass
+
+        def during(conn):
+            fire[0]()
+            raise OSError("connect failed")
+
+        def then_fire(connect):
+            def after(conn):
+                connect(conn)
+                fire[0]()
+            return after
+
+        for tls in (None, self.tls):
+            cls = http.client.HTTPSConnection if tls else http.client.HTTPConnection
+            for name, connect in (("during connect", during), ("after connect", then_fire(cls.connect))):
+                with self.subTest(name=name, tls=bool(tls)), MockServer(tls=tls) as s, \
+                        mock.patch.object(C.threading, "Timer", Timer), \
+                        mock.patch.object(cls, "connect", autospec=True, side_effect=connect):
+                    r = C.stream_chat(s.base_url, C.build_body("m", "p", 10, 1), 30, KEY)
+                    self.assertEqual(r["error"], "wall-clock cap reached before the request was sent")
+                    self.assertFalse(r["capped"])
+                    self.assertIsNone(r["http_status"])
+                    self.assertEqual(s.requests, [])
+
+
 class RedactionTests(RunBase):
     ECHOES = {"body": {"echo": "body", "status": 500}, "body_escaped": {"echo": "body", "status": 500, "escape_slash": True},
               "error_line": {"echo": "error_line"}, "error_line_escaped": {"echo": "error_line", "escape_slash": True},
@@ -488,11 +641,14 @@ class RedactionTests(RunBase):
               "content": {"echo": "content"}, "reasoning": {"echo": "reasoning"}, "finish_reason": {"echo": "finish_reason"},
               "usage": {"echo": "usage"}, "timings": {"echo": "timings"}, "timings_key": {"echo": "timings_key"}}
 
+    def server(self):
+        return MockServer()
+
     def run_echo(self, name, step, warm):
         """Run one attempt against an echoing server. Returns every byte written and printed, and the records."""
         archive = os.path.join(self.dir, "%s-%d" % (name, warm))
         out, err = io.StringIO(), io.StringIO()
-        with MockServer() as s:
+        with self.server() as s:
             s.default = step
             argv = self.args(s, "--archive", archive, "--api-key", KEY, *([] if warm else ["--no-warmup"]))
             with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
@@ -538,7 +694,7 @@ class RedactionTests(RunBase):
         # each replacement shortens the text, which brings the end of what was read (part of a key) inside the cut
         for escape in (False, True):
             for pad in range(len(KEY) + 1):
-                with self.subTest(escape=escape, pad=pad), MockServer() as s:
+                with self.subTest(escape=escape, pad=pad), self.server() as s:
                     s.default = {"echo": "body", "status": 500, "escape_slash": escape, "times": 40, "pad": pad}
                     r = C.stream_chat(s.base_url, C.build_body("m", "p", 10, 1), 30, KEY)
                     self.assertIn("[api-key]", r["error"])
@@ -549,13 +705,22 @@ class RedactionTests(RunBase):
         # no Content-Length and no close: more than 500 + the margin, and just over 500 (inside the margin)
         for size in (2000, 510):
             for key in (KEY, None):
-                with self.subTest(size=size, key=key), MockServer() as s:
+                with self.subTest(size=size, key=key), self.server() as s:
                     s.default = {"hold": size}
                     started = time.monotonic()
                     r = C.stream_chat(s.base_url, C.build_body("m", "p", 10, 1), 20, key)
                     self.assertLess(time.monotonic() - started, 10)
                     self.assertEqual(r["error"], "HTTP 500: " + "x" * 500)
                     self.assertEqual((r["http_status"], r["capped"]), (500, False))
+
+
+class TlsRedactionTests(TlsBase, RedactionTests):
+    """The echo, cut and held-open cases again, over HTTPS."""
+
+    test_several_echoes_pull_no_part_of_the_key_into_the_kept_text = None     # text handling, the same on any transport
+
+    def server(self):
+        return MockServer(tls=self.tls)
 
 
 @unittest.skipUnless(have_sandbox(), "needs podman and localhost/coding-sandbox-python:1")

@@ -5,9 +5,11 @@ key raises ValueError before any connection. The wall-clock cap is enforced by a
 deadline (a plain socket timeout would only bound silence), keeping the partial output.
 """
 import http.client
+import ipaddress
 import json
 import re
 import socket
+import ssl
 import threading
 import time
 import urllib.parse
@@ -29,6 +31,21 @@ ERROR_CHARS = 500           # how much of a non-200 body is kept
 MARGIN_S = 1.0              # the longest wait for the bytes past that, wanted only to redact a key that straddles the cut
 # Neither repr nor JSON quoting changes these (but for the optional \/), and 8 characters keeps redaction off ordinary output.
 KEY_PATTERN = r"[A-Za-z0-9._~+/=-]{8,}"
+UNSENT = "wall-clock cap reached before the request was sent"
+
+
+def is_loopback(host):
+    """True only for the literal localhost, an address in 127.0.0.0/8, or ::1. No name is resolved."""
+    if host == "localhost":
+        return True
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    # not ip.is_loopback, which also accepts ::ffff:127.0.0.1 and ::1%lo
+    if ip.version == 4:
+        return ip in ipaddress.ip_network("127.0.0.0/8")
+    return ip == ipaddress.ip_address("::1")
 
 
 def check_endpoint(base_url, api_key=None):
@@ -42,14 +59,14 @@ def check_endpoint(base_url, api_key=None):
         scheme, host, _ = u.scheme.lower(), u.hostname, u.port       # .port raises on a bad port
     except ValueError:
         raise ValueError("the URL cannot be parsed (check the host and port)") from None
-    if scheme == "https":
-        raise ValueError("https is not supported yet (issue #2)")
-    if scheme != "http":
-        raise ValueError("the URL must start with http://")
+    if scheme not in ("http", "https"):
+        raise ValueError("the URL must start with http:// or https://")
     if not host:
         raise ValueError("the URL has no host")
     if api_key and not re.fullmatch(KEY_PATTERN, api_key):
         raise ValueError("the API key must be at least 8 characters from A-Z a-z 0-9 . _ ~ + / = -")
+    if scheme == "http" and api_key and not is_loopback(host):
+        raise ValueError("a key goes over plain http only to localhost, 127.0.0.0/8 or ::1; use https")
 
 
 class _Redactor:
@@ -103,9 +120,10 @@ def _error_body(resp, sock, redact):
 def stream_chat(base_url, body, cap_s, api_key=None, now=time.perf_counter, connect_s=CONNECT_S):
     """POST {base_url}/chat/completions with `body`. Returns a dict (see keys below).
 
-    Plain http only. A connection that is refused, does not open within connect_s seconds or breaks, and any HTTP or
-    stream error, is an endpoint error: `error` is set. It says nothing about the model. Errors are data, except a URL
-    or key refused by check_endpoint, which raises ValueError before any connection.
+    Over https the certificate and host name are checked. A connection that is refused, does not open within connect_s
+    seconds (TLS handshake included) or breaks, and any HTTP or stream error, is an endpoint error: `error` is set. It
+    says nothing about the model. So is a cap reached before the request was sent: `capped` stays false. Errors are data,
+    except a URL or key refused by check_endpoint, which raises ValueError before any connection.
 
     An API key the server sends back is replaced by [api-key] throughout, and `redactions` (present only then) counts
     the replacements.
@@ -119,15 +137,21 @@ def stream_chat(base_url, body, cap_s, api_key=None, now=time.perf_counter, conn
     headers = {"Content-Type": "application/json", "Accept": "text/event-stream"}
     if api_key:
         headers["Authorization"] = "Bearer " + api_key
-    conn = http.client.HTTPConnection(u.hostname, u.port or 80, timeout=connect_s)
-    state = {"capped": False}
+    if u.scheme == "https":
+        conn = http.client.HTTPSConnection(u.hostname, u.port or 443, timeout=connect_s,
+                                           context=ssl.create_default_context())
+    else:
+        conn = http.client.HTTPConnection(u.hostname, u.port or 80, timeout=connect_s)
+    state = {"capped": False, "sent": False, "sock": None}
     t0 = now()
 
     def on_cap():
         state["capped"] = True
+        sock = state["sock"]                    # not conn.sock: getresponse drops it when the response ends only at close
         try:
-            if conn.sock is not None:
-                conn.sock.shutdown(socket.SHUT_RDWR)
+            if sock is not None:
+                # not sock.shutdown: SSLSocket's also drops the TLS object while the reading thread uses it
+                socket.socket.shutdown(sock, socket.SHUT_RDWR)
         except OSError:
             pass
 
@@ -136,47 +160,49 @@ def stream_chat(base_url, body, cap_s, api_key=None, now=time.perf_counter, conn
     timer.start()
     try:
         conn.connect()
-        conn.sock.settimeout(cap_s + 30)
-        sock = conn.sock                       # getresponse drops conn.sock when the response ends only at close
-        conn.request("POST", u.path, json.dumps(body).encode("utf-8"), headers)
-        resp = conn.getresponse()
-        out["http_status"] = resp.status
-        if resp.status != 200:
-            out["error"] = "HTTP %d: %s" % (resp.status, _error_body(resp, sock, redact))
-        else:
-            for raw in resp:
-                line = raw.decode("utf-8", "replace").strip()
-                if line.startswith("error"):                 # llama-server can emit `error: {...}` mid-stream
-                    out["error"] = "server error line: " + redact(line)[:300]
-                    break
-                if not line.startswith("data:"):
-                    continue
-                payload = line[5:].strip()
-                if payload == "[DONE]":
-                    out["done_marker"] = True
-                    break
-                ch = json.loads(payload)
-                out["n_chunks"] += 1
-                if ch.get("error"):
-                    out["error"] = "stream error: " + str(redact(ch["error"]))[:300]
-                    break
-                if ch.get("usage"):
-                    out["usage"] = ch["usage"]
-                if ch.get("timings"):
-                    out["timings"] = ch["timings"]
-                for c in ch.get("choices") or []:
-                    d = c.get("delta") or {}
-                    cont, reas = d.get("content") or "", d.get("reasoning_content") or ""
-                    if (cont or reas) and out["ttft_s"] is None:
-                        out["ttft_s"] = round(now() - t0, 4)
-                    if cont and out["ttft_content_s"] is None:
-                        out["ttft_content_s"] = round(now() - t0, 4)
-                    out["content"] += cont
-                    out["reasoning"] += reas
-                    if c.get("finish_reason"):
-                        out["finish_reason"] = c["finish_reason"]
-            if out["error"] is None and not state["capped"] and not out["done_marker"] and out["finish_reason"] is None:
-                out["error"] = "truncated stream (no [DONE] and no finish_reason)"
+        sock = state["sock"] = conn.sock       # stored first, then the check: either this or on_cap sees the other
+        if not state["capped"]:
+            sock.settimeout(cap_s + 30)
+            state["sent"] = True
+            conn.request("POST", u.path, json.dumps(body).encode("utf-8"), headers)
+            resp = conn.getresponse()
+            out["http_status"] = resp.status
+            if resp.status != 200:
+                out["error"] = "HTTP %d: %s" % (resp.status, _error_body(resp, sock, redact))
+            else:
+                for raw in resp:
+                    line = raw.decode("utf-8", "replace").strip()
+                    if line.startswith("error"):                 # llama-server can emit `error: {...}` mid-stream
+                        out["error"] = "server error line: " + redact(line)[:300]
+                        break
+                    if not line.startswith("data:"):
+                        continue
+                    payload = line[5:].strip()
+                    if payload == "[DONE]":
+                        out["done_marker"] = True
+                        break
+                    ch = json.loads(payload)
+                    out["n_chunks"] += 1
+                    if ch.get("error"):
+                        out["error"] = "stream error: " + str(redact(ch["error"]))[:300]
+                        break
+                    if ch.get("usage"):
+                        out["usage"] = ch["usage"]
+                    if ch.get("timings"):
+                        out["timings"] = ch["timings"]
+                    for c in ch.get("choices") or []:
+                        d = c.get("delta") or {}
+                        cont, reas = d.get("content") or "", d.get("reasoning_content") or ""
+                        if (cont or reas) and out["ttft_s"] is None:
+                            out["ttft_s"] = round(now() - t0, 4)
+                        if cont and out["ttft_content_s"] is None:
+                            out["ttft_content_s"] = round(now() - t0, 4)
+                        out["content"] += cont
+                        out["reasoning"] += reas
+                        if c.get("finish_reason"):
+                            out["finish_reason"] = c["finish_reason"]
+                if out["error"] is None and not state["capped"] and not out["done_marker"] and out["finish_reason"] is None:
+                    out["error"] = "truncated stream (no [DONE] and no finish_reason)"
     except Exception as exc:                                  # noqa: BLE001  errors are data here
         if not state["capped"]:
             out["error"] = "%s: %s" % (type(exc).__name__, exc)
@@ -186,8 +212,10 @@ def stream_chat(base_url, body, cap_s, api_key=None, now=time.perf_counter, conn
             conn.close()
         except OSError:
             pass
-    out["capped"] = state["capped"]
-    if out["capped"]:
+    out["capped"] = state["capped"] and state["sent"]
+    if state["capped"] and not state["sent"]:
+        out["error"] = UNSENT          # the model was never asked, so this is not a capped answer
+    elif out["capped"]:
         out["error"] = None            # a cap is an outcome, not an error; partial output is kept
         out["finish_reason"] = out["finish_reason"] or "capped"
     out["wall_s"] = round(now() - t0, 3)

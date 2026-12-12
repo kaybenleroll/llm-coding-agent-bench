@@ -1,5 +1,8 @@
 """Mock OpenAI-compatible streaming server (stdlib only) for the harness tests. Binds 127.0.0.1 on an ephemeral port."""
 import json
+import os
+import ssl
+import subprocess
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -10,8 +13,26 @@ class _Server(ThreadingHTTPServer):
         pass        # clients that hit the wall-clock cap reset the connection on purpose
 
 
+def make_certs(folder):
+    """A test CA and a server certificate for 127.0.0.1, made with openssl. Returns (ca, cert, key) paths."""
+    os.makedirs(folder, exist_ok=True)
+    ca, ca_key, cert, key, csr, ext = (os.path.join(folder, n) for n in (
+        "ca.pem", "ca.key", "server.pem", "server.key", "server.csr", "server.ext"))
+    with open(ext, "w", encoding="ascii") as fh:
+        fh.write("basicConstraints=CA:FALSE\nsubjectAltName=IP:127.0.0.1\nextendedKeyUsage=serverAuth\n"
+                 "authorityKeyIdentifier=keyid\n")
+    new_key = ["-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes"]
+    for args in (["req", "-x509", *new_key, "-keyout", ca_key, "-out", ca, "-days", "2", "-subj", "/CN=harness test CA",
+                  "-addext", "basicConstraints=critical,CA:TRUE", "-addext", "keyUsage=critical,keyCertSign,cRLSign"],
+                 ["req", *new_key, "-keyout", key, "-out", csr, "-subj", "/CN=harness test server"],
+                 ["x509", "-req", "-in", csr, "-CA", ca, "-CAkey", ca_key, "-CAcreateserial", "-days", "2",
+                  "-extfile", ext, "-out", cert]):
+        subprocess.run(["openssl", *args], check=True, capture_output=True)
+    return ca, cert, key
+
+
 class MockServer:
-    def __init__(self):
+    def __init__(self, tls=None):
         self.script = []          # one dict per expected request, consumed in order; empty -> default OK reply
         self.requests = []        # request bodies received
         self.headers_seen = []    # request headers received, one dict per request
@@ -55,15 +76,16 @@ class MockServer:
                     self.end_headers()
                     self.wfile.write(data)
                     return
+                close = step.get("close_delimited")     # no length: the reply ends only when the connection does
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream")
-                self.send_header("Transfer-Encoding", "chunked")
+                self.send_header(*(("Connection", "close") if close else ("Transfer-Encoding", "chunked")))
                 self.end_headers()
 
                 def send(obj):
                     payload = (obj if isinstance(obj, str) else "data: " + json.dumps(obj)) + "\n\n"
                     b = payload.encode()
-                    self.wfile.write(b"%x\r\n" % len(b) + b + b"\r\n")
+                    self.wfile.write(b if close else b"%x\r\n" % len(b) + b + b"\r\n")
                     self.wfile.flush()
 
                 def chunk(delta, finish=None, **extra):
@@ -100,7 +122,8 @@ class MockServer:
                     send(chunk({}, auth if echo == "finish_reason" else "stop", timings=timings))
                     send({"choices": [], "usage": usage})
                     send("data: [DONE]")
-                    self.wfile.write(b"0\r\n\r\n")
+                    if not close:
+                        self.wfile.write(b"0\r\n\r\n")
                 except (BrokenPipeError, ConnectionResetError):
                     pass
 
@@ -108,6 +131,12 @@ class MockServer:
         self.httpd.daemon_threads = True
         self.port = self.httpd.server_address[1]
         self.base_url = "http://127.0.0.1:%d/v1" % self.port
+        if tls:
+            context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            context.load_cert_chain(*tls)
+            # the handshake happens in the request's own thread, so a client that stalls or refuses does not hold the server
+            self.httpd.socket = context.wrap_socket(self.httpd.socket, server_side=True, do_handshake_on_connect=False)
+            self.base_url = "https://127.0.0.1:%d/v1" % self.port
         self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
 
     def __enter__(self):

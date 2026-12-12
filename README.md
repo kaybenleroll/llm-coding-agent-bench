@@ -31,7 +31,7 @@ The folders `tests/T1` to `tests/T4` hold the test files for `recurrence`, `aggr
 
 - Linux with rootless podman and a systemd user session. Only podman is supported. See [containers/README.md](containers/README.md) for the details and a check of your machine.
 - Python 3.11 or newer. The harness uses only the standard library.
-- An endpoint that serves your model over plain `http://`. HTTPS is not supported yet (issue #2).
+- An endpoint that serves your model over `http://` or `https://`. An API key goes over plain `http` only to loopback (`localhost`, `127.0.0.0/8` or `::1`).
 - About 5 GB of disk space, and a network connection while building the images.
 
 ## Steps
@@ -71,7 +71,7 @@ The folders `tests/T1` to `tests/T4` hold the test files for `recurrence`, `aggr
 
 ## Status
 
-Early. In place: the language containers and the program timing, the harness, the task texts and examples, and the tool that fetches and checks the test files. Also in place: the published limits, the trusted flags and the list of test files. Also in place: the published test archive (test version 1). Not yet: the final checks (issue #17) and HTTPS endpoints (issue #2).
+Early. In place: the language containers and the program timing, the harness, the task texts and examples, and the tool that fetches and checks the test files. Also in place: the published limits, the trusted flags and the list of test files. Also in place: the published test archive (test version 1). Not yet: the final checks (issue #17).
 
 ## Maintainers
 
