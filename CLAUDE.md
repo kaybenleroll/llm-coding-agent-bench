@@ -27,8 +27,9 @@ Run from the repo root:
     python3 -m unittest discover -s harness/tests -p 'test_testfiles.py'
     python3 -m unittest discover -s harness/tests -p 'test_trusted.py'
     python3 -m unittest discover -s harness/tests -p 'test_pre_merge_check.py'
+    python3 -m unittest discover -s harness/tests -p 'test_report.py'
 
-Every commit leaves these five fast tests green. CI uses public gitleaks rules only.
+Every commit leaves these six fast tests green. CI uses public gitleaks rules only.
 
 Other tests in `harness/tests/`:
 
@@ -36,7 +37,7 @@ Other tests in `harness/tests/`:
 - `test_containers.py` needs podman and the built images for some tests (they skip without them). Run it when a change touches `containers/`.
 - `test_secret_check.py` needs real git and gitleaks. Run it when a change touches the pre-push hook or `check_text`.
 
-`test_containers.py` and `test_secret_check.py` are not part of `pre_merge_check` and do not count toward the merge gate. `pre_merge_check` itself runs `test_trusted`, `test_testfiles`, `test_grade` and `test_harness`; `test_pre_merge_check` is for changes to that tool.
+`test_containers.py` and `test_secret_check.py` are not part of `pre_merge_check` and do not count toward the merge gate. `pre_merge_check` itself runs `test_trusted`, `test_testfiles`, `test_grade`, `test_harness` and `test_report`; `test_pre_merge_check` is for changes to that tool.
 
 ## Pull requests
 

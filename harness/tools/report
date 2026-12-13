@@ -1,0 +1,254 @@
+#!/usr/bin/env -S python3 -I
+"""Compare the models in a results folder. It only reads: it writes no file and uses no network.
+
+    harness/tools/report [RESULTS_DIR]
+
+RESULTS_DIR is the --archive of run.py (default results/ in the repository). The report is Markdown on stdout; see
+harness/README.md for what counts. Exit status: 0 report printed, 2 bad folder, no records or a corrupt record.
+"""
+
+import argparse
+import itertools
+import json
+import math
+import os
+import statistics
+import sys
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import archive as A     # noqa: E402
+import client as C      # noqa: E402
+import run as R         # noqa: E402
+
+NOT_COUNTED_BILLING = {"free": "free", "time": "time-billed"}
+FINGERPRINT_FIELDS = ("url", "max_tokens", "temperature", "extra_body", "cap_s", "limits_sha256",
+                      "container_version", "machine_factor")     # model and provider may differ
+FIGURES = ["passed", "tests", "median s", "total s", "cost"]
+
+
+class ReportError(Exception):
+    pass
+
+
+def load(path):
+    try:
+        return A.load_verified(path)
+    except (OSError, ValueError, AttributeError):
+        raise ReportError("corrupt record %s" % path) from None
+
+
+def row_name(record):
+    """What identifies a row of the tables."""
+    return record["model"]
+
+
+def read_attempt(path):
+    """One attempt record and its grade, reduced to what the report needs."""
+    rec = load(path)
+    grade_path = A.grade_path(path)
+    grade = load(grade_path) if os.path.exists(grade_path) else {}
+    try:
+        a = {"rec": rec, "name": row_name(rec), "cell": (rec["task"], rec["rung"], rec["language"], rec["repeat"]),
+             "status": "not graded", "passed": False, "share": 0.0, "no_code": False, "grader_version": None}
+        if rec["outcome"] == R.ENDPOINT_ERROR:
+            a["status"] = "endpoint error"
+        elif grade.get("attempt_record_sha256") != rec[A.CHECKSUM_FIELD]:
+            pass                    # no grade, or the grade of another record
+        elif grade["status"] == "graded":
+            summary = grade["summary"]
+            a.update(status="counted", passed=bool(grade["all_pass"]), share=summary["pass"] / summary["total"],
+                     grader_version=summary["grader_version"])
+        elif grade["status"] == "not-graded" and grade["reason"].startswith("extraction-"):
+            a.update(status="counted", no_code=True)
+    except (KeyError, TypeError, AttributeError, ZeroDivisionError):
+        raise ReportError("cannot read the fields of %s or its grade" % path) from None
+    return a
+
+
+def read_results(folder):
+    """{model name: {"attempts": {(task, level, language, repeat): attempt}, "warmups": [record]}}."""
+    if not os.path.isdir(folder):
+        raise ReportError("not a folder: %s" % folder)
+    models = {}
+
+    def model(name):
+        return models.setdefault(name, {"attempts": {}, "warmups": []})
+
+    for entry in sorted(os.listdir(folder)):
+        sub = os.path.join(folder, entry)
+        if entry == ".work" or not os.path.isdir(sub):
+            continue
+        for name in sorted(os.listdir(sub)):
+            if name.startswith("warmup-") and name.endswith(".json"):
+                rec = load(os.path.join(sub, name))
+                try:
+                    model(row_name(rec))["warmups"].append(rec)
+                except (KeyError, TypeError):
+                    raise ReportError("no model in %s" % os.path.join(sub, name)) from None
+        for path in R.stored_records(sub):
+            a = read_attempt(path)
+            attempts = model(a["name"])["attempts"]
+            if a["cell"] in attempts:
+                raise ReportError("a second record of the same model and attempt: %s" % path)
+            attempts[a["cell"]] = a
+    if not any(m["attempts"] for m in models.values()):
+        raise ReportError("no attempt records in %s" % folder)
+    return models
+
+
+def cost_text(records, empty="-"):
+    """The cost of these records. An unknown or uncounted cost is never shown as 0."""
+    known, unknown, kinds = [], 0, set()
+    for rec in records:
+        billing, cost = rec.get("billing"), rec.get("cost")
+        usd = cost.get("usd") if isinstance(cost, dict) else None
+        if billing in NOT_COUNTED_BILLING:
+            kinds.add(NOT_COUNTED_BILLING[billing])
+        elif billing == "per-request" and C.is_cost(usd):
+            known.append(usd)
+        else:
+            unknown += 1
+    parts = []
+    if known and unknown:
+        parts.append(">=$%.4f (%d unknown)" % (math.fsum(known), unknown))
+    elif known:
+        parts.append("$%.4f" % math.fsum(known))
+    elif unknown:
+        parts.append("unknown (%d)" % unknown)
+    return " + ".join(parts + sorted(kinds)) or empty
+
+
+def counted_of(attempts):
+    return [a for a in attempts if a["status"] == "counted"]
+
+
+def fraction(count, expected):
+    return "%d%s" % (count, "*" if count < expected else "")
+
+
+def figures(attempts, expected):
+    """The FIGURES cells for the counted attempts among these; expected is how many the grid has."""
+    counted = counted_of(attempts)
+    n = len(counted)
+    if not n:
+        return ["0/%s" % fraction(0, expected), "-", "-", "-", "-"]
+    passed = sum(a["passed"] for a in counted)
+    times = [a["rec"]["wall_s"] for a in counted]
+    return ["%d/%s %.1f%%" % (passed, fraction(n, expected), 100 * passed / n),
+            "%.1f%%" % (100 * math.fsum(a["share"] for a in counted) / n),
+            "%.0f" % statistics.median(times), "%.0f" % math.fsum(times),
+            cost_text([a["rec"] for a in counted])]
+
+
+def table(title, header, rows):
+    lines = ["", "## " + title, "", "| " + " | ".join(header) + " |", "|" + "---|" * len(header)]
+    return lines + ["| " + " | ".join(row) + " |" for row in rows]
+
+
+def coverage_row(name, model, grid):
+    attempts = model["attempts"].values()
+    counted = counted_of(attempts)
+    not_counted = [a for a in attempts if a["status"] != "counted"]
+    every = model["warmups"] + [a["rec"] for a in attempts]
+    per_request = any(rec.get("billing") == "per-request" for rec in every)
+    return [name, fraction(len(counted), len(grid)), str(len(grid) - len(attempts)),
+            str(sum(a["status"] == "endpoint error" for a in not_counted)),
+            str(sum(a["status"] == "not graded" for a in not_counted)),
+            str(sum(a["no_code"] for a in counted)),
+            str(sum(bool(a["rec"].get("capped")) for a in counted)),
+            cost_text(model["warmups"] + [a["rec"] for a in not_counted], "$0.0000" if per_request else "-")]
+
+
+def settings_of(a):
+    """(field, what it is specific to, value) of the settings behind one attempt."""
+    rec, (task, level, language, repeat) = a["rec"], a["cell"]
+    yield "harness_version", "", rec.get("harness_version")
+    if a["grader_version"] is not None:
+        yield "grader_version", "", a["grader_version"]
+    fp = rec.get("fingerprint")
+    if fp is None:
+        return
+    for field in FINGERPRINT_FIELDS:
+        yield field, "", fp.get(field)
+    seed = fp.get("seed")
+    yield "seed_base", "", seed - repeat if isinstance(seed, int) else None
+    yield "test_version", task, fp.get("test_version")
+    yield "prompt_sha256", "%s %s %s" % (task, level, language), fp.get("prompt_sha256")
+
+
+def settings_lines(models):
+    """One line for each setting that differs between or within models, and one for records without a fingerprint."""
+    seen = {}       # (field, specific to) -> model -> full value as JSON -> value as shown
+    bare = {}
+    for name in sorted(models):
+        for cell in sorted(models[name]["attempts"]):
+            a = models[name]["attempts"][cell]
+            if a["rec"].get("fingerprint") is None:
+                bare[name] = bare.get(name, 0) + 1
+            for field, scope, value in settings_of(a):
+                full = json.dumps(value, sort_keys=True)
+                shown = value if isinstance(value, str) else full
+                if field == "container_version" or field.endswith("sha256"):
+                    shown = shown[:12]
+                seen.setdefault((field, scope), {}).setdefault(name, {})[full] = shown
+    lines = []
+    for (field, scope), by_model in sorted(seen.items()):
+        if len(set().union(*by_model.values())) > 1:
+            values = "; ".join("%s: %s" % (name, ", ".join(sorted(v.values()))) for name, v in by_model.items())
+            lines.append("Settings differ: %s%s (%s)" % (field, " for " + scope if scope else "", values))
+    if bare:
+        lines.append("No fingerprint, so settings not compared (%s)"
+                     % "; ".join("%s: %d records" % item for item in bare.items()))
+    return lines
+
+
+def report(label, models):
+    attempts = [a for m in models.values() for a in m["attempts"].values()]
+    tasks, levels, languages, repeats = (sorted({a["cell"][i] for a in attempts}) for i in range(4))
+    grid = set(itertools.product(tasks, levels, languages, repeats))
+    untrusted = {a["cell"][:3] for a in attempts if a["rec"].get("trusted") == "no"}
+    lines = ["Results: %s   Grid: %d tasks x %d levels x %d languages x %d repeats = %d per model"
+             % (label, len(tasks), len(levels), len(languages), len(repeats), len(grid)),
+             "", "%d of %d grid attempts are on combinations marked untrusted."
+             % (sum(cell[:3] in untrusted for cell in grid), len(grid))]
+    for line in settings_lines(models):
+        lines += ["", line]
+    names = sorted(models)
+
+    lines += table("Coverage", ["model", "counted", "missing", "endpoint error", "not graded", "no code", "capped",
+                                "other spend"], [coverage_row(n, models[n], grid) for n in names])
+    lines += table("Totals", ["model"] + FIGURES,
+                   [[n] + figures(models[n]["attempts"].values(), len(grid)) for n in names])
+
+    def grouped(title, column, key, label_of):
+        rows = []
+        for group in sorted({key(cell) for cell in grid}):
+            expected = sum(key(cell) == group for cell in grid)
+            for n in names:
+                mine = [a for cell, a in models[n]["attempts"].items() if key(cell) == group]
+                rows.append([label_of(group), n] + figures(mine, expected))
+        return table(title, [column, "model"] + FIGURES, rows)
+
+    lines += grouped("By task and level", "task, level", lambda cell: cell[:2], lambda g: "%s %s" % g)
+    lines += grouped("By language", "language", lambda cell: cell[2], str)
+    return "\n".join(lines)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(prog="report", description=__doc__.split("\n", 1)[0])
+    parser.add_argument("results", nargs="?", help="the results folder (default results/ in the repository)")
+    args = parser.parse_args(argv)
+    try:
+        models = read_results(R.DEFAULT_ARCHIVE if args.results is None else args.results)
+        text = report("results/" if args.results is None else args.results, models)
+    except (ReportError, OSError) as exc:
+        print("report: %s" % exc, file=sys.stderr)
+        return 2
+    print(text)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
