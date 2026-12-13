@@ -17,7 +17,7 @@ Runs one model through the tasks, one attempt at a time, and marks each program.
 | `testfiles.py`, `tools/fetch_tests` | Download the test archive and check every file against the list in git |
 | `trusted.py` | The trusted table (task, level, language): whether the marking of that combination has been checked |
 | `archive.py` | Attempt records: one sealed JSON file per attempt |
-| `tools/` | `time_machine`, `measure_limits`, `check_text`, `fetch_tests` |
+| `tools/` | `time_machine`, `measure_limits`, `check_text`, `fetch_tests`, `report` |
 
 ## Endpoints, run files and keys
 
@@ -116,6 +116,20 @@ An existing record counts as done, an endpoint error included. There is no retry
 
 Exit codes of `run.py`: 0 done, 2 usage or configuration error, a refusal, a corrupt archive, records made with other settings or test files that do not match the list, 3 the gate command failed, 4 the warm-up request failed, 5 too many endpoint errors in a row, 6 a request was held back because recorded spend had reached the cost cap, or the cost of a request could not be found. If the last request of the matrix is the one that crosses the cap, the run exits 0, so 0 does not by itself mean that spend is within the cap. A warm-up that failed and whose cost is unknown gives 6. With several models, 2 and 3 stop the run, and so does an unknown cost; at the cap nothing more is sent, but the marking still finishes for all models; 4 and 5 end that model only. The exit status is the code that stopped the run, else the first per-model failure.
 
+## Report
+
+    python3 -I harness/tools/report [RESULTS_DIR]
+
+Compares the models in a results folder (default `results/`), in Markdown on stdout. It writes no file and uses no network. To compare models, run them into one `--archive`. The tables are coverage, totals, by task and level, and by language; rows are in model name order, and there is no ranking or combined score. Each gives the attempts that passed every test out of those counted, the mean share of tests passed, the median and total request time (`wall_s`) and the cost.
+
+- The grid is every combination of the tasks, levels, languages and repeat numbers seen in any model's records, so something that no model ran does not show. `*` marks a row with fewer counted attempts than the grid has.
+- Counted: every graded attempt, whatever the result, and an answer with no usable program (`no code`, a fail with 0% of tests). Attempts on untrusted combinations count too; their number is in the header.
+- Not counted, shown in the coverage table: no record (`missing`), an endpoint error, and no grade, a `grade-error` or the grade of another record (`not graded`).
+- Cost is the sum of the known costs. An unknown one is counted, as `>=$x (n unknown)` or `unknown (n)`; `free` and `time-billed` endpoints show as such. `other spend` is the warm-ups and the attempts that are not counted. A cost that a later resume looked up is not stored, so it stays unknown here.
+- A setting that differs between or within models is named in the header. The model and the provider pin are not compared. A differing URL is shown as a short hash, never as the URL, which may name a private host.
+
+Exit codes: 0 report printed, 2 a bad folder, no attempt records or a corrupt record.
+
 ## Tests
 
     python3 -m unittest discover -s harness/tests -p 'test_harness.py'
@@ -124,6 +138,7 @@ Exit codes of `run.py`: 0 done, 2 usage or configuration error, a refusal, a cor
     python3 -m unittest discover -s harness/tests -p 'test_trusted.py'
     python3 -m unittest discover -s harness/tests -p 'test_pre_merge_check.py'
     python3 -m unittest discover -s harness/tests -p 'test_setup_pat.py'
+    python3 -m unittest discover -s harness/tests -p 'test_report.py'
 
 The container and timing tests are described in [../containers/README.md](../containers/README.md). Tests that need an image are skipped when the image is missing. `tests/tiny_task/` is a small task with good, wrong, slow and crashing programs, used by the tests.
 
