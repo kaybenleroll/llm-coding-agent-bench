@@ -1,6 +1,6 @@
 # llm-coding-agent-bench
 
-Benchmark language models on coding tasks and as coding agents, against any endpoint that speaks the OpenAI chat-completions protocol, such as a llama.cpp server (local or remote), OpenRouter or Amazon Bedrock.
+Benchmark language models on coding tasks and as coding agents, against any endpoint that speaks the OpenAI chat-completions protocol, such as a llama.cpp server (local or remote) or OpenRouter.
 
 ## Roles
 
