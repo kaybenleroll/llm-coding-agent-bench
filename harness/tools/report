@@ -8,6 +8,7 @@ harness/README.md for what counts. Exit status: 0 report printed, 2 bad folder, 
 """
 
 import argparse
+import hashlib
 import itertools
 import json
 import math
@@ -190,7 +191,9 @@ def settings_lines(models):
             for field, scope, value in settings_of(a):
                 full = json.dumps(value, sort_keys=True)
                 shown = value if isinstance(value, str) else full
-                if field == "container_version" or field.endswith("sha256"):
+                if field == "url":          # it may name a private host, so only its hash is ever shown
+                    shown = hashlib.sha256(full.encode()).hexdigest()
+                if field in ("url", "container_version") or field.endswith("sha256"):
                     shown = shown[:12]
                 seen.setdefault((field, scope), {}).setdefault(name, {})[full] = shown
     lines = []

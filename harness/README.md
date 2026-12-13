@@ -126,7 +126,7 @@ Compares the models in a results folder (default `results/`), in Markdown on std
 - Counted: every graded attempt, whatever the result, and an answer with no usable program (`no code`, a fail with 0% of tests). Attempts on untrusted combinations count too; their number is in the header.
 - Not counted, shown in the coverage table: no record (`missing`), an endpoint error, and no grade, a `grade-error` or the grade of another record (`not graded`).
 - Cost is the sum of the known costs. An unknown one is counted, as `>=$x (n unknown)` or `unknown (n)`; `free` and `time-billed` endpoints show as such. `other spend` is the warm-ups and the attempts that are not counted. A cost that a later resume looked up is not stored, so it stays unknown here.
-- A setting that differs between or within models is named in the header. The model and the provider pin are not compared.
+- A setting that differs between or within models is named in the header. The model and the provider pin are not compared. A differing URL is shown as a short hash, never as the URL, which may name a private host.
 
 Exit codes: 0 report printed, 2 a bad folder, no attempt records or a corrupt record.
 

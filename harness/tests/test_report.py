@@ -5,6 +5,8 @@ network. Standard library only. Run:
 
 Work files go to <repo>/.scratch/report-tests (git-ignored).
 """
+import hashlib
+import json
 import os
 import shutil
 import subprocess
@@ -32,7 +34,7 @@ class Base(unittest.TestCase):
         return A.record_path(self.dir, model, task, language, level, repeat)
 
     def attempt(self, model="alder", task="graph", level=0, language="go", repeat=1, passed=4, grade="graded",
-                wall_s=10, billing="per-request", usd=0.01, fingerprint=(), **more):
+                wall_s=10, billing="per-request", usd=0.01, fingerprint=(), grader="3", **more):
         """A record and its grade. passed is out of 4 tests; grade is a status, a not-graded reason or None."""
         cost = {"usd": usd, "source": "usage" if usd is not None else "unknown"}
         if billing != "per-request":
@@ -52,7 +54,7 @@ class Base(unittest.TestCase):
         made = {"attempt_record_sha256": rec["record_sha256"]}
         if grade == "graded":
             made.update(status="graded", all_pass=passed == 4,
-                        summary={"pass": passed, "total": 4, "grader_version": "3"})
+                        summary={"pass": passed, "total": 4, "grader_version": grader})
         elif grade == "grade-error":
             made.update(status="grade-error", reason="x")
         else:
@@ -195,6 +197,36 @@ class Settings(Base):
         self.attempt("alder")
         self.attempt("birch", fingerprint={"max_tokens": 200})
         self.assertEqual(self.lines(), ["Settings differ: max_tokens (alder: 100; birch: 200)"])
+
+    def test_every_other_global_field(self):
+        self.attempt("alder")
+        for field, value, alder, birch in (
+                ("temperature", 0.5, "null", "0.5"),
+                ("extra_body", {"cache_prompt": False}, "{}", '{"cache_prompt": false}'),
+                ("cap_s", 90.0, "60.0", "90.0"),
+                ("limits_sha256", "e" * 64, "b" * 12, "e" * 12),
+                ("container_version", "f" * 64, "c" * 12, "f" * 12),
+                ("machine_factor", 1.5, "1.0", "1.5")):
+            with self.subTest(field):
+                self.attempt("birch", fingerprint={field: value})
+                self.assertEqual(self.lines(), ["Settings differ: %s (alder: %s; birch: %s)" % (field, alder, birch)])
+        self.attempt("birch", grader="4")
+        self.assertEqual(self.lines(), ["Settings differ: grader_version (alder: 3; birch: 4)"])
+
+    def test_a_url_is_flagged_and_never_printed(self):
+        urls = {"alder": "http://private-host.invalid:8080/v1", "birch": "https://other-host.invalid/v1"}
+        for model, url in urls.items():
+            path = self.attempt(model, fingerprint={"url": url})
+        hashes = {m: hashlib.sha256(json.dumps(u).encode()).hexdigest()[:12] for m, u in urls.items()}
+        self.assertEqual(self.lines(), ["Settings differ: url (alder: %(alder)s; birch: %(birch)s)" % hashes])
+        done = [self.tool()]
+        with open(path, "ab") as fh:            # a refusal must not quote the record either
+            fh.write(b"x")
+        done.append(self.tool())
+        self.assertEqual([d.returncode for d in done], [0, 2])
+        for text in [d.stdout + d.stderr for d in done]:
+            self.assertNotIn("-host", text)
+            self.assertNotIn("://", text)
 
     def test_a_per_task_field_and_a_hash(self):
         for task in ("graph", "orderbook"):
