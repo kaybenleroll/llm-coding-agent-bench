@@ -1,0 +1,298 @@
+"""Tests of the comparison report (harness/tools/report), run on made-up sealed records. Needs no podman and no
+network. Standard library only. Run:
+
+    python3 -I harness/tests/test_report.py
+
+Work files go to <repo>/.scratch/report-tests (git-ignored).
+"""
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import sys
+import unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+HARNESS = os.path.dirname(HERE)
+REPO = os.path.dirname(HARNESS)
+sys.path.insert(0, HARNESS)
+import archive as A      # noqa: E402
+
+WORK = os.path.join(REPO, ".scratch", "report-tests")
+TOOL = os.path.join(HARNESS, "tools", "report")
+FIGURES = "passed | tests | median s | total s | cost |"
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        self.dir = os.path.join(WORK, self.id().split(".")[-1])
+        shutil.rmtree(self.dir, ignore_errors=True)
+        os.makedirs(self.dir)
+
+    def path(self, model, task="graph", level=0, language="go", repeat=1):
+        return A.record_path(self.dir, model, task, language, level, repeat)
+
+    def attempt(self, model="alder", task="graph", level=0, language="go", repeat=1, passed=4, grade="graded",
+                wall_s=10, billing="per-request", usd=0.01, fingerprint=(), grader="3", **more):
+        """A record and its grade. passed is out of 4 tests; grade is a status, a not-graded reason or None."""
+        cost = {"usd": usd, "source": "usage" if usd is not None else "unknown"}
+        if billing != "per-request":
+            cost = {"usd": None, "source": "not-counted"}
+        fp = {"url": "http://127.0.0.1:1/v1", "model": model, "provider": None, "max_tokens": 100, "temperature": None,
+              "extra_body": {}, "cap_s": 60.0, "seed": 1000 + repeat, "prompt_sha256": "a" * 64, "test_version": "1",
+              "limits_sha256": "b" * 64, "container_version": "c" * 64, "machine_factor": 1.0}
+        if fingerprint is not None:
+            fp.update(fingerprint)
+        rec = A.seal(dict({"kind": "attempt", "harness_version": "2", "model": model, "task": task, "rung": level,
+                           "language": language, "repeat": repeat, "trusted": "yes", "outcome": "ok", "capped": False,
+                           "wall_s": wall_s, "billing": billing, "cost": cost, "fingerprint": None if fingerprint is None else fp}, **more))
+        path = self.path(model, task, level, language, repeat)
+        A.write_json_atomic(path, rec)
+        if grade is None:
+            return path
+        made = {"attempt_record_sha256": rec["record_sha256"]}
+        if grade == "graded":
+            made.update(status="graded", all_pass=passed == 4,
+                        summary={"pass": passed, "total": 4, "grader_version": grader})
+        elif grade == "grade-error":
+            made.update(status="grade-error", reason="x")
+        else:
+            made.update(status="not-graded", reason=grade)
+        A.write_record(A.grade_path(path), made)
+        return path
+
+    def warmup(self, model, billing="per-request", usd=0.5, name="warmup-1.json"):
+        A.write_record(os.path.join(self.dir, A.slug(model), name),
+                       {"kind": "warmup", "model": model, "billing": billing,
+                        "cost": {"usd": usd, "source": "usage" if usd is not None else "unknown"}})
+
+    def tool(self, folder=None):
+        return subprocess.run([TOOL, folder or self.dir], capture_output=True, text=True)
+
+    def report(self):
+        done = self.tool()
+        self.assertEqual(done.returncode, 0, done.stderr)
+        return done.stdout
+
+    def section(self, title, text=None):
+        """The table lines of one section, without the separator."""
+        body = (text or self.report()).split("## %s\n\n" % title)[1].split("\n\n")[0].strip().split("\n")
+        return [body[0]] + body[2:]
+
+
+class Tables(Base):
+    def test_exact_rows_without_ranking(self):
+        # "birch" scores higher and is later in the alphabet: it still comes second.
+        self.attempt("birch", "graph", 0, "go", wall_s=4)
+        self.attempt("birch", "graph", 1, "go", wall_s=8)
+        self.attempt("birch", "graph", 0, "rust", wall_s=2)
+        self.attempt("birch", "graph", 1, "rust", wall_s=2)
+        self.attempt("alder", "graph", 0, "go", wall_s=10)
+        self.attempt("alder", "graph", 1, "go", passed=1, wall_s=30)
+        self.attempt("alder", "graph", 0, "rust", grade="extraction-no-code", wall_s=20)
+        self.attempt("alder", "graph", 1, "rust", passed=2, wall_s=40, capped=True, outcome="capped")
+        out = self.report()
+        self.assertIn("Grid: 1 tasks x 2 levels x 2 languages x 1 repeats = 4 per model\n", out)
+        self.assertNotIn("Settings differ", out)
+        self.assertEqual(self.section("Coverage", out), [
+            "| model | counted | missing | endpoint error | not graded | no code | capped | other spend |",
+            "| alder | 4 | 0 | 0 | 0 | 1 | 1 | $0.0000 |",
+            "| birch | 4 | 0 | 0 | 0 | 0 | 0 | $0.0000 |"])
+        self.assertEqual(self.section("Totals", out), [
+            "| model | " + FIGURES,
+            "| alder | 1/4 25.0% | 43.8% | 25 | 100 | $0.0400 |",
+            "| birch | 4/4 100.0% | 100.0% | 3 | 16 | $0.0400 |"])
+        self.assertEqual(self.section("By task and level", out), [
+            "| task, level | model | " + FIGURES,
+            "| graph 0 | alder | 1/2 50.0% | 50.0% | 15 | 30 | $0.0200 |",
+            "| graph 0 | birch | 2/2 100.0% | 100.0% | 3 | 6 | $0.0200 |",
+            "| graph 1 | alder | 0/2 0.0% | 37.5% | 35 | 70 | $0.0200 |",
+            "| graph 1 | birch | 2/2 100.0% | 100.0% | 5 | 10 | $0.0200 |"])
+        self.assertEqual(self.section("By language", out), [
+            "| language | model | " + FIGURES,
+            "| go | alder | 1/2 50.0% | 62.5% | 20 | 40 | $0.0200 |",
+            "| go | birch | 2/2 100.0% | 100.0% | 6 | 12 | $0.0200 |",
+            "| rust | alder | 0/2 0.0% | 25.0% | 30 | 60 | $0.0200 |",
+            "| rust | birch | 2/2 100.0% | 100.0% | 2 | 4 | $0.0200 |"])
+
+    def test_untrusted_attempts_are_counted_and_their_number_stated(self):
+        for repeat in (1, 2):
+            self.attempt(repeat=repeat, trusted="no")
+            self.attempt(language="rust", repeat=repeat)
+        out = self.report()
+        self.assertIn("2 of 4 grid attempts are on combinations marked untrusted.", out)
+        self.assertIn("| alder | 4/4 100.0% |", out)
+
+
+class Cost(Base):
+    def cost_of(self, model, out):
+        return [line for line in self.section("Totals", out) if line.startswith("| %s |" % model)][0].split(" | ")[-1]
+
+    def test_unknown_and_uncounted_are_never_zero(self):
+        self.attempt("mixed", repeat=1, usd=0.21)
+        self.attempt("mixed", repeat=2, usd=None)
+        self.attempt("mixed", repeat=3, usd=None)
+        self.attempt("nocost", repeat=1, cost=None)
+        self.attempt("nocost", repeat=2, usd=None)
+        self.attempt("local", billing="free")
+        self.attempt("rented", billing="time")
+        self.attempt("two", repeat=1, usd=0.1)
+        self.attempt("two", repeat=2, billing="free")
+        out = self.report()
+        self.assertEqual(self.cost_of("mixed", out), ">=$0.2100 (2 unknown) |")
+        self.assertEqual(self.cost_of("nocost", out), "unknown (2) |")
+        self.assertEqual(self.cost_of("local", out), "free |")
+        self.assertEqual(self.cost_of("rented", out), "time-billed |")
+        self.assertEqual(self.cost_of("two", out), "$0.1000 + free |")
+        self.assertNotIn("$0 ", out)
+        for model in ("nocost", "local", "rented"):
+            for line in out.split("## Totals")[1].split("\n"):     # coverage has other spend, a real zero
+                if "| %s |" % model in line:
+                    self.assertNotIn("$", line)
+
+    def test_warmups_and_uncounted_attempts_are_other_spend(self):
+        self.attempt(repeat=1, usd=0.01)
+        self.attempt(repeat=2, usd=0.02, grade="grade-error")
+        self.attempt(repeat=3, usd=0.04, outcome="endpoint-error", grade="endpoint-error")
+        self.warmup("alder", usd=0.5)
+        self.warmup("alder", usd=None, name="warmup-2.json")
+        out = self.report()
+        self.assertTrue(self.section("Coverage", out)[1].endswith("| >=$0.5600 (1 unknown) |"))
+        self.assertEqual(self.cost_of("alder", out), "$0.0100 |")
+
+
+class Coverage(Base):
+    def test_missing_and_not_graded_are_shown(self):
+        for repeat in range(1, 7):
+            self.attempt("full", repeat=repeat)
+        self.attempt(repeat=1)
+        os.remove(self.attempt(repeat=2))                               # no record
+        self.attempt(repeat=3, grade=None)
+        self.attempt(repeat=4, grade="grade-error")
+        stale = self.attempt(repeat=5)
+        self.attempt(repeat=5, grade=None, wall_s=11)                   # the grade is now of another record
+        self.attempt(repeat=6, outcome="endpoint-error", grade="endpoint-error")
+        self.warmup("idle")
+        self.assertTrue(os.path.exists(A.grade_path(stale)))
+        out = self.report()
+        self.assertEqual(self.section("Coverage", out)[1:], [
+            "| alder | 1* | 1 | 1 | 3 | 0 | 0 | $0.0400 |",
+            "| full | 6 | 0 | 0 | 0 | 0 | 0 | $0.0000 |",
+            "| idle | 0* | 6 | 0 | 0 | 0 | 0 | $0.5000 |"])
+        self.assertIn("| alder | 1/1* 100.0% | 100.0% | 10 | 10 | $0.0100 |", out)
+        self.assertIn("| idle | 0/0* | - | - | - | - |", out)
+
+
+class Settings(Base):
+    def lines(self):
+        return [line for line in self.report().split("\n") if line.startswith(("Settings differ", "No fingerprint"))]
+
+    def test_model_and_provider_alone_say_nothing(self):
+        self.attempt("alder", fingerprint={"provider": "one"})
+        self.attempt("birch", fingerprint={"provider": "two"})
+        self.assertEqual(self.lines(), [])
+
+    def test_a_global_field(self):
+        self.attempt("alder")
+        self.attempt("birch", fingerprint={"max_tokens": 200})
+        self.assertEqual(self.lines(), ["Settings differ: max_tokens (alder: 100; birch: 200)"])
+
+    def test_every_other_global_field(self):
+        self.attempt("alder")
+        for field, value, alder, birch in (
+                ("temperature", 0.5, "null", "0.5"),
+                ("extra_body", {"cache_prompt": False}, "{}", '{"cache_prompt": false}'),
+                ("cap_s", 90.0, "60.0", "90.0"),
+                ("limits_sha256", "e" * 64, "b" * 12, "e" * 12),
+                ("container_version", "f" * 64, "c" * 12, "f" * 12),
+                ("machine_factor", 1.5, "1.0", "1.5")):
+            with self.subTest(field):
+                self.attempt("birch", fingerprint={field: value})
+                self.assertEqual(self.lines(), ["Settings differ: %s (alder: %s; birch: %s)" % (field, alder, birch)])
+        self.attempt("birch", grader="4")
+        self.assertEqual(self.lines(), ["Settings differ: grader_version (alder: 3; birch: 4)"])
+
+    def test_a_url_is_flagged_and_never_printed(self):
+        urls = {"alder": "http://private-host.invalid:8080/v1", "birch": "https://other-host.invalid/v1"}
+        for model, url in urls.items():
+            path = self.attempt(model, fingerprint={"url": url})
+        hashes = {m: hashlib.sha256(json.dumps(u).encode()).hexdigest()[:12] for m, u in urls.items()}
+        self.assertEqual(self.lines(), ["Settings differ: url (alder: %(alder)s; birch: %(birch)s)" % hashes])
+        done = [self.tool()]
+        with open(path, "ab") as fh:            # a refusal must not quote the record either
+            fh.write(b"x")
+        done.append(self.tool())
+        self.assertEqual([d.returncode for d in done], [0, 2])
+        for text in [d.stdout + d.stderr for d in done]:
+            self.assertNotIn("-host", text)
+            self.assertNotIn("://", text)
+
+    def test_a_per_task_field_and_a_hash(self):
+        for task in ("graph", "orderbook"):
+            self.attempt("alder", task, fingerprint={"test_version": "1" if task == "graph" else "2"})
+        self.assertEqual(self.lines(), [])                  # tasks may differ from each other
+        self.attempt("birch", "graph", fingerprint={"test_version": "3", "prompt_sha256": "d" * 64})
+        self.assertEqual(self.lines(), [
+            "Settings differ: prompt_sha256 for graph 0 go (alder: aaaaaaaaaaaa; birch: dddddddddddd)",
+            "Settings differ: test_version for graph (alder: 1; birch: 3)"])
+
+    def test_within_one_model_and_without_a_fingerprint(self):
+        self.attempt(repeat=1)
+        self.attempt(repeat=2, fingerprint={"seed": 9002}, harness_version="1")
+        self.attempt(repeat=3, fingerprint=None)
+        self.assertEqual(self.lines(), [
+            "Settings differ: harness_version (alder: 1, 2)",
+            "Settings differ: seed_base (alder: 1000, 9000)",
+            "No fingerprint, so settings not compared (alder: 1 records)"])
+
+
+class Refusals(Base):
+    def snapshot(self):
+        found = {}
+        for root, dirs, files in os.walk(self.dir):
+            found[root] = sorted(dirs)
+            for name in files:
+                with open(os.path.join(root, name), "rb") as fh:
+                    found[os.path.join(root, name)] = fh.read()
+        return found
+
+    def refused(self, path, folder=None):
+        done = self.tool(folder)
+        self.assertEqual((done.returncode, done.stdout), (2, ""), done.stderr)
+        self.assertIn(path, done.stderr)
+
+    def test_the_folder_is_left_as_it_was(self):
+        self.attempt()
+        self.warmup("alder")
+        os.makedirs(os.path.join(self.dir, ".work", "x", "src"))
+        with open(os.path.join(self.dir, "alder", "run-1.json"), "w") as fh:
+            fh.write("not read")
+        before = self.snapshot()
+        self.report()
+        self.assertEqual(self.snapshot(), before)
+
+    def test_a_corrupt_record_grade_or_warmup_is_named(self):
+        record = self.attempt()
+        self.warmup("alder")
+        for path in (record, A.grade_path(record), os.path.join(self.dir, "alder", "warmup-1.json")):
+            with open(path, "rb") as fh:
+                good = fh.read()
+            for bad in (good.replace(b'"', b'"x', 1), b"{", b"[]"):
+                with open(path, "wb") as fh:
+                    fh.write(bad)
+                self.refused(path)
+            with open(path, "wb") as fh:
+                fh.write(good)
+        self.report()
+
+    def test_a_bad_folder_or_no_records(self):
+        missing = os.path.join(self.dir, "none")
+        self.refused(missing, missing)
+        self.refused(self.dir)
+        self.warmup("alder")
+        self.refused(self.dir)
+
+
+if __name__ == "__main__":
+    unittest.main()

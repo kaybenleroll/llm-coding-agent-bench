@@ -39,7 +39,7 @@ sys.path.insert(0, str(HERE))
 import secretcheck  # noqa: E402
 from secretcheck import CheckError  # noqa: E402
 
-FAST_TESTS = ("test_trusted.py", "test_testfiles.py", "test_grade.py", "test_harness.py")
+FAST_TESTS = ("test_trusted.py", "test_testfiles.py", "test_grade.py", "test_harness.py", "test_report.py")
 FULL_TESTS = ("test_timing.py",)
 MAX_SHOWN = 100
 CLOSING_WORD = re.compile(r"\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\b", re.IGNORECASE)
