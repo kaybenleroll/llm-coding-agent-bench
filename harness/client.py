@@ -43,6 +43,8 @@ KEY_PATTERN = r"[A-Za-z0-9._~+/=-]{8,}"
 UNSENT = "wall-clock cap reached before the request was sent"
 LOOKUP_S = 30.0             # wall-clock bound of one cost lookup
 LOOKUP_BYTES = 1 << 20
+NAME_CHARS = 200            # longest provider name taken from a lookup
+MAX_COUNT = 10 ** 12        # largest token count taken from a lookup
 
 
 def is_loopback(host):
@@ -158,11 +160,19 @@ def _watchdog(cap_s, state):
     return timer
 
 
-def lookup_generation(base_url, gen_id, api_key=None, connect_s=CONNECT_S, cap_s=LOOKUP_S):
-    """The cost OpenRouter reports for one reply: data.total_cost of GET {base_url}/generation?id=, or None.
+def _count(value):
+    """A token count, or None for anything that is not a plain integer in range (bool is not one)."""
+    return value if type(value) is int and 0 <= value <= MAX_COUNT else None
 
-    A read, not a model request. Same checks and TLS as stream_chat, and bounded in time. Only a number leaves this
-    function, so nothing the server sends (a key echoed back included) is kept or printed.
+
+def lookup_generation(base_url, gen_id, api_key=None, connect_s=CONNECT_S, cap_s=LOOKUP_S):
+    """What OpenRouter reports for one reply (GET {base_url}/generation?id=), or None if it gives no usable cost.
+
+    {"usd", "served", "tokens": {"prompt", "completion", "reasoning"}, "redactions"}: data.total_cost,
+    data.provider_name and the data.native_tokens_* counts (the tokenizer of the model, as in the usage of a reply).
+    A read, not a model request. Same checks and TLS as stream_chat, and bounded in time. Only checked numbers and a
+    short printable name, with the key redacted, leave this function; a field that fails its check is None and does not
+    lose the cost. "redactions" counts the key in provider_name even if the name then fails its check and is dropped.
     """
     check_endpoint(base_url, api_key)
     if not isinstance(gen_id, str) or not gen_id:
@@ -182,7 +192,8 @@ def lookup_generation(base_url, gen_id, api_key=None, connect_s=CONNECT_S, cap_s
         resp = conn.getresponse()
         if resp.status != 200:
             return None
-        cost = json.loads(resp.read(LOOKUP_BYTES))["data"]["total_cost"]
+        data = json.loads(resp.read(LOOKUP_BYTES))["data"]
+        cost = data["total_cost"]
     except Exception:                                           # noqa: BLE001  any failure means not found
         return None
     finally:
@@ -191,7 +202,14 @@ def lookup_generation(base_url, gen_id, api_key=None, connect_s=CONNECT_S, cap_s
             conn.close()
         except OSError:
             pass
-    return float(cost) if is_cost(cost) else None
+    if not is_cost(cost):
+        return None
+    redact = _Redactor(api_key)
+    name = redact(data.get("provider_name"))
+    if not (isinstance(name, str) and name.isprintable() and 0 < len(name) <= NAME_CHARS):
+        name = None
+    tokens = {k: _count(data.get("native_tokens_" + k)) for k in ("prompt", "completion", "reasoning")}
+    return {"usd": float(cost), "served": name, "tokens": tokens, "redactions": redact.count}
 
 
 def stream_chat(base_url, body, cap_s, api_key=None, now=time.perf_counter, connect_s=CONNECT_S, extra_headers=None):

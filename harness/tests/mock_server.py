@@ -39,7 +39,7 @@ class MockServer:
         self.requests = []        # request bodies received
         self.headers_seen = []    # request headers received, one dict per request
         self.default = {"content": "OK"}
-        self.generation = []      # one dict per GET /v1/generation, consumed in order: {"total_cost": x} or {"status": n}; empty -> 404
+        self.generation = []      # one dict per GET /v1/generation, consumed in order: {"total_cost": x, other data fields} or {"status": n}; empty -> 404
         self.gets = []            # (path with query, headers) of each GET
         self.release = threading.Event()      # ends every "hold" when the server stops
         outer = self
@@ -54,7 +54,7 @@ class MockServer:
                 outer.gets.append((self.path, dict(self.headers)))
                 step = outer.generation.pop(0) if outer.generation else {"status": 404}
                 found = self.path.startswith("/v1/generation?") and "total_cost" in step
-                data = json.dumps({"data": {"total_cost": step["total_cost"]}} if found else {"error": "not found"}).encode()
+                data = json.dumps({"data": {k: v for k, v in step.items() if k != "status"}} if found else {"error": "not found"}).encode()
                 self.send_response(200 if found else step.get("status", 404))
                 self.send_header("Content-Length", str(len(data)))
                 self.end_headers()
