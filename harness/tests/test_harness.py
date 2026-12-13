@@ -1198,7 +1198,7 @@ class CostBase(ConfigBase):
 
     def setUp(self):
         super().setUp()
-        delays = mock.patch.object(R, "LOOKUP_DELAYS", (0, 0, 0, 0))
+        delays = mock.patch.object(R, "LOOKUP_DELAYS", (0,) * len(R.LOOKUP_DELAYS))
         delays.start()
         self.addCleanup(delays.stop)
 
@@ -1452,7 +1452,7 @@ class UnknownCostTests(CostBase):
             rc, _, err = self.main(self.paid(s.base_url, "--cap-s", "1", repeats=2, **kw))
             self.assertEqual(rc, 6, err)
             self.assertEqual(len(s.requests), 1)
-            self.assertLessEqual(len(s.gets), 5)
+            self.assertLessEqual(len(s.gets), 7)
             self.gets = len(s.gets)
         for words in ("cost unknown for ", "check the cost on the provider's account", "credit limit"):
             self.assertIn(words, err)
@@ -1464,7 +1464,81 @@ class UnknownCostTests(CostBase):
 
     def test_a_lookup_that_never_answers_stops_the_run(self):
         rec = self.stops({"content": "OK", "id": "gen-1"})
-        self.assertEqual((self.gets, rec["cost"]["lookups"]), (5, 5))
+        self.assertEqual((self.gets, rec["cost"]["lookups"]), (7, 7))
+
+    def test_a_cost_found_at_the_last_lookup_counts(self):
+        with MockServer() as s:
+            s.script = [{"content": "OK", "id": "gen-1"}]
+            s.generation = [{"status": 404}] * 6 + [{"total_cost": 0.5}]
+            rc, _, err = self.main(self.paid(s.base_url))
+            self.assertEqual(rc, 0, err)
+            self.assertEqual((len(s.requests), len(s.gets)), (1, 7))
+        self.assertEqual(self.rec()["cost"], {"usd": 0.5, "source": "generation", "lookups": 7})
+
+    def test_the_waits_between_lookups_are_about_a_minute_and_bounded(self):
+        mock.patch.stopall()                    # the real delays, with no real waiting
+        with mock.patch.object(R.time, "sleep") as sleep, \
+                mock.patch.object(R.C, "lookup_generation", return_value=None) as lookup:
+            cfg = mock.Mock(base_url="http://127.0.0.1:1/v1", api_key=KEY)
+            self.assertEqual(R.looked_up_cost(cfg, "gen-1"), (None, 7))
+        self.assertEqual([c.args[0] for c in sleep.call_args_list], [0, 1, 2, 4, 8, 15, 30])
+        self.assertEqual(lookup.call_count, 7)
+
+    FOUND = {"total_cost": 0.5, "provider_name": "Prov", "native_tokens_prompt": 11,
+             "native_tokens_completion": 22, "native_tokens_reasoning": 7}
+
+    def cut_off(self, found, warm=False):
+        """One attempt cut off by the cap, its cost and the rest taken from the lookup. Returns the record."""
+        shutil.rmtree(self.dir)
+        os.makedirs(self.dir)
+        with MockServer() as s:
+            s.script = [{"endless": True, "id": "gen-1"}]
+            s.generation = [found]
+            rc, _, err = self.main(self.paid(s.base_url, "--cap-s", "1"))
+            self.assertEqual(rc, 0, err)
+        return self.rec()
+
+    def test_the_lookup_fills_what_a_cut_off_reply_left_empty(self):
+        rec = self.cut_off(self.FOUND)
+        self.assertEqual(rec["provider"]["served"], "Prov")
+        self.assertEqual(rec["tokens"], {"prompt": 11, "completion": 22, "reasoning": 7, "source": "generation"})
+        self.assertIsNone(rec["usage"])
+        self.assertIsNone(rec["speed"]["decode_tok_s"])
+
+    def test_the_lookup_never_overwrites_the_reply(self):
+        with MockServer() as s:
+            s.script = [{"content": "OK", "id": "gen-1",
+                         "metadata": {"endpoints": {"available": [{"provider": "First", "selected": True}]}}}]
+            s.generation = [self.FOUND]
+            self.assertEqual(self.main(self.paid(s.base_url))[0], 0)
+        rec = self.rec()
+        self.assertEqual(rec["cost"]["source"], "generation")
+        self.assertEqual(rec["provider"]["served"], "First")
+        self.assertEqual(rec["tokens"], {"prompt": 10, "completion": 5, "reasoning": None, "source": "usage"})
+
+    def test_odd_lookup_fields_do_not_lose_the_cost(self):
+        for name, count in ((None, None), (5, "11"), (["Prov"], True), ("x" * 201, -1), ("bad\ud800", 1.5),
+                            ("", 10 ** 13), ({}, [1])):
+            with self.subTest(name=name, count=count):
+                rec = self.cut_off({"total_cost": 0.5, "provider_name": name, "native_tokens_prompt": count,
+                                    "native_tokens_completion": count})
+                self.assertEqual(rec["cost"], {"usd": 0.5, "source": "generation", "lookups": 1})
+                self.assertIsNone(rec["provider"]["served"])
+                self.assertEqual(rec["tokens"], {"prompt": None, "completion": None, "reasoning": None, "source": None})
+
+    def test_a_key_echoed_by_the_lookup_is_redacted(self):
+        rec = self.cut_off(dict(self.FOUND, provider_name="P " + KEY))
+        self.assertEqual(rec["provider"]["served"], "P [api-key]")
+        self.assertEqual(rec["redactions"], 1)
+        self.assertNotIn(KEY, json.dumps(rec))
+
+    def test_a_warm_up_takes_the_served_provider_from_the_lookup(self):
+        with MockServer() as s:
+            s.script = [{"content": "OK", "id": "gen-1"}]
+            s.default = {"cost": 0.1}
+            s.generation = [self.FOUND]
+            self.assertEqual(self.main(self.paid(s.base_url, warm=True))[0], 0)
+        self.assertEqual(self.warm_record()["provider"]["served"], "Prov")
 
     def test_a_useless_lookup_figure_is_not_a_cost(self):
         for value in (None, -1, "0.1", True, float("nan"), float("inf")):
@@ -1578,7 +1652,7 @@ class UnknownCostTests(CostBase):
         self.assertEqual((rc, posts), (6, 0))
 
     def test_a_resume_is_refused_if_the_lookup_fails_or_there_is_no_id(self):
-        for step, gets, warm in (({"content": "OK", "id": "gen-1"}, 5, False), ({"content": "OK"}, 0, False),
+        for step, gets, warm in (({"content": "OK", "id": "gen-1"}, 7, False), ({"content": "OK"}, 0, False),
                                  ({"reset": True}, 0, True)):
             with self.subTest(step=step, warm=warm):
                 shutil.rmtree(self.dir)

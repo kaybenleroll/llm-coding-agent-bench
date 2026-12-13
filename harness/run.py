@@ -54,7 +54,7 @@ DEFAULT_TESTS_LIST = os.path.join(REPO, "tasks", "tests.json")
 DEFAULT_TRUSTED = os.path.join(REPO, "tasks", "trusted.json")
 ENDPOINT_ERROR = "endpoint-error"   # the request failed: the endpoint is at fault, not the model
 WARMUP_PROMPT = "Reply with the single word OK."
-LOOKUP_DELAYS = (1, 2, 4, 8)        # seconds between the (at most 5) cost lookups of one reply
+LOOKUP_DELAYS = (1, 2, 4, 8, 15, 30)   # seconds between the (at most 7) cost lookups of one reply, 60 in all
 
 
 def utc_now():
@@ -238,17 +238,20 @@ def extra_headers(cfg):
 
 
 def looked_up_cost(cfg, gen_id):
-    """(cost or None, lookups made) for one OpenRouter reply id. The figure may not be there at once."""
+    """(what lookup_generation found or None, lookups made) for one OpenRouter reply id. It may not be there at once."""
     for n, delay in enumerate((0,) + LOOKUP_DELAYS, 1):
         time.sleep(delay)
-        usd = C.lookup_generation(cfg.base_url, gen_id, cfg.api_key)
-        if usd is not None:
-            return usd, n
+        found = C.lookup_generation(cfg.base_url, gen_id, cfg.api_key)
+        if found is not None:
+            return found, n
     return None, n
 
 
 def request_cost(cfg, res):
-    """{"usd", "source", "lookups"} of one request. usd None means unknown: it is never taken as 0."""
+    """{"usd", "source", "lookups"} of one request. usd None means unknown: it is never taken as 0.
+
+    A lookup that found the cost is kept in res["generation"], for the fields of the record the reply left empty.
+    """
     def cost(usd, source, lookups=0):
         return {"usd": usd, "source": source, "lookups": lookups}
 
@@ -264,9 +267,12 @@ def request_cost(cfg, res):
         return cost(0.0, "rejected")
     lookups = 0
     if cfg.kind == "openrouter" and res["id"]:
-        usd, lookups = looked_up_cost(cfg, res["id"])
-        if usd is not None:
-            return cost(usd, "generation", lookups)
+        found, lookups = looked_up_cost(cfg, res["id"])
+        if found is not None:
+            res["generation"] = found
+            if found["redactions"]:
+                res["redactions"] = res.get("redactions", 0) + found["redactions"]
+            return cost(found["usd"], "generation", lookups)
     return cost(None, "unknown", lookups)
 
 
@@ -283,8 +289,22 @@ def served_provider(router):
 
 
 def provider_record(cfg, model, res):
-    return {"pinned": cfg.pins.get(model), "served": served_provider(res["router"]),
+    served = served_provider(res["router"])
+    if served is None and "generation" in res:
+        served = res["generation"]["served"]
+    return {"pinned": cfg.pins.get(model), "served": served,
             "response_model": res["response_model"], "response_id": res["id"]}
+
+
+def token_record(res):
+    """{"prompt", "completion", "reasoning", "source"}. Only a reply with no count at all takes those of the lookup,
+    all three together. thinking.reasoning_tokens stays what the reply said, so it can be None when tokens.reasoning is not.
+    """
+    pt, ct, rt, source = C.token_counts(res)
+    found = res.get("generation")
+    if found and pt is ct is rt is None and any(v is not None for v in found["tokens"].values()):
+        return dict(found["tokens"], source="generation")
+    return {"prompt": pt, "completion": ct, "reasoning": rt, "source": source}
 
 
 class Money:
@@ -361,11 +381,11 @@ def add_recorded_costs(cfg, money):
             return 2
         provider = rec.get("provider")
         gen_id = provider.get("response_id") if isinstance(provider, dict) else None
-        usd = looked_up_cost(cfg, gen_id)[0] if cfg.kind == "openrouter" and gen_id else None
-        if usd is None:
+        found = looked_up_cost(cfg, gen_id)[0] if cfg.kind == "openrouter" and gen_id else None
+        if found is None:
             unknown_cost(path)
             return 6
-        money.costs.append(usd)
+        money.costs.append(found["usd"])
     return 0
 
 
@@ -383,7 +403,7 @@ def build_record(cfg, tcfg, model, task, language, rung, repeat, versions, trust
     cost = request_cost(cfg, res)
     ex = X.extract(res["content"], language) if not res["error"] else {
         "rule_version": X.EXTRACT_VERSION, "status": "no-code", "branch": ENDPOINT_ERROR, "code": None}
-    pt, ct, rt, tsrc = C.token_counts(res)
+    tokens = token_record(res)
     settings = {k: v for k, v in body.items() if k != "messages"}
     settings.update({"endpoint": cfg.base_url.rstrip("/") + "/chat/completions", "cap_s": cfg.cap_s,
                      "temperature_sent": body.get("temperature"),
@@ -405,15 +425,15 @@ def build_record(cfg, tcfg, model, task, language, rung, repeat, versions, trust
         "error": ({"message": res["error"], "http_status": res["http_status"]} if res["error"] else None),
         "raw_answer": res["content"], "reasoning_text": res["reasoning"],
         "thinking": {"reasoning_content_seen": bool(res["reasoning"]), "reasoning_chars": len(res["reasoning"]),
-                     "reasoning_tokens": rt, "control_sent": False},
+                     "reasoning_tokens": C.token_counts(res)[2], "control_sent": False},
         "extraction": ex, "code": ex.get("code"),
-        "tokens": {"prompt": pt, "completion": ct, "reasoning": rt, "source": tsrc},
+        "tokens": tokens,
         "ttft_s": res["ttft_s"], "ttft_content_s": res["ttft_content_s"], "wall_s": res["wall_s"],
         "timings": res["timings"], "speed": C.speed_summary(res["timings"]), "usage": res["usage"],
         "billing": cfg.billing, "cost": cost, "provider": provider_record(cfg, model, res),
         "started_utc": started, "finished_utc": finished,
     }
-    if "redactions" in res:                 # an answer altered by redaction must be visible
+    if "redactions" in res:                 # the server sent the key back, even if what held it was not kept
         record["redactions"] = res["redactions"]
     return record
 
