@@ -1,0 +1,648 @@
+"""A pass-through relay between the agent and the model endpoint, on a unix socket (stdlib only).
+
+One Relay serves one role of one run. The agent, which has no network, posts its chat requests to the socket; the relay
+rebuilds each body from an allowlist, adds the key, forwards one request at a time and passes the streamed reply on line
+by line. It holds the request cap and the budget, and writes a ledger: one JSON line, fsynced, before a request is sent
+and another when it ends.
+
+    with Relay(cfg, money, Role(...), socket_path, ledger_path) as relay:
+        ...run the agent; on a kill, relay.abort()...
+    relay.requests, relay.refusals, relay.upstream_errors, money.unknown, relay.lookup_wait_s()
+
+`cfg` is what run.py's configure() leaves (base_url, kind, billing, api_key, budget_usd, pins) and `money` is the one
+run.Money of the invocation. A URL or key refused by client.check_endpoint raises ValueError before anything is made.
+
+Ledger lines, by "event": "start" (before sending), "id" (the reply's id, as soon as it is known, so that the cost of a
+request with no "end" line can be looked up), "end" and "refused" (nothing was sent).
+"""
+import dataclasses
+import http.client
+import json
+import os
+import re
+import select
+import socket
+import socketserver
+import sys
+import threading
+import time
+import urllib.parse
+from http.server import BaseHTTPRequestHandler
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import client as C       # noqa: E402
+import run as R          # noqa: E402
+
+PATH = "/v1/chat/completions"
+MAX_BODY = 8 << 20              # longest request body taken from the agent
+MAX_CONNECTIONS = 8             # live at once; one more is closed unread
+CLIENT_S = 60.0                 # longest wait for the agent to send, or to take, the next bytes
+SOCKET_PATH_BYTES = 107         # sun_path holds 108 with the closing NUL
+ERROR_SEARCH = 64 << 10         # most of a non-200 body searched for the context-length pattern
+MAX_REFUSALS = 20               # noted per reason: the agent must not fill the disk with refused requests
+ROLES = ("system", "developer", "user", "assistant", "tool")
+FIXED_FIELDS = ("type", "role", "format", "id")     # in a delta: whole values repeated by each piece, never joined
+# What llama-server, OpenAI-style servers and OpenRouter say when a conversation no longer fits the model.
+CONTEXT_LENGTH = re.compile(r"context_length_exceeded|exceed_context_size|maximum context length|"
+                            r"exceeds? the (?:available )?context|context (?:length|size|window) (?:is )?exceeded", re.I)
+
+
+@dataclasses.dataclass
+class Role:
+    """What one role sends and is limited to. The request cap is twice the turn cap, so that turns run out first."""
+    name: str
+    model: str
+    turns: int
+    max_tokens: int
+    seed: int
+    temperature: float = None       # None: not sent
+    idle_s: float = 1200.0          # longest silence of the endpoint; the run's wall limit is the caller's
+
+    @property
+    def max_requests(self):
+        return 2 * self.turns
+
+
+def _text(value, what):
+    if not isinstance(value, str):
+        raise ValueError("%s must be a string" % what)
+    return value
+
+
+def _content(value):
+    """Text only: a string, null, or a list of text parts. Nothing that names a URL or a file."""
+    if value is None or isinstance(value, str):
+        return value
+    if not isinstance(value, list) or not all(isinstance(p, dict) and p.get("type") == "text" for p in value):
+        raise ValueError("message content must be text")
+    return [{"type": "text", "text": _text(p.get("text"), "a text part")} for p in value]
+
+
+def _message(m):
+    if not isinstance(m, dict) or m.get("role") not in ROLES:
+        raise ValueError("each message needs a known role")
+    out = {"role": m["role"], "content": _content(m.get("content"))}
+    if m["role"] == "tool":
+        out["tool_call_id"] = _text(m.get("tool_call_id"), "tool_call_id")
+    if m["role"] == "assistant":        # some thinking models refuse a tool-call turn sent back without its reasoning
+        out.update({k: m[k] for k in ("reasoning_content", "reasoning") if isinstance(m.get(k), str)})
+    calls = m.get("tool_calls")
+    if m["role"] == "assistant" and calls:
+        if not isinstance(calls, list):
+            raise ValueError("tool_calls must be a list")
+        out["tool_calls"] = []
+        for call in calls:
+            f = call.get("function") if isinstance(call, dict) else None
+            if not isinstance(f, dict):
+                raise ValueError("a tool call needs a function")
+            out["tool_calls"].append({"id": _text(call.get("id"), "a tool call id"), "type": "function",
+                                      "function": {"name": _text(f.get("name"), "a tool name"),
+                                                   "arguments": _text(f.get("arguments"), "tool arguments")}})
+    return out
+
+
+# What separates two parts of a path: / also as JSON writes it, and \ as in a Windows path or in the mount table (\134).
+_SEP = r"(?:\\?/|\\134|\\{1,2})"
+# What comes before a user name in a path to a home folder: /home/, /Users/ (also on a Windows drive) or /media/; or the
+# start of a path inside a file system, as the mount table ("98:0 /name") and findmnt ("[/name") give it, for a /home
+# that is a file system of its own.
+_HOMES = r"((?:%s(?:home|homes|Users|media)|(?<![\w.-])(?:home|homes|Users))%s|\b\d+:\d+ \\?/|\[\\?/)" % (_SEP, _SEP)
+
+
+def _host_scrubber():
+    """A function that takes this machine's home folder, and the user name where it names a home folder (_HOMES), out
+    of strings, lists and dicts. The container's mount table can show both to the agent. The name anywhere else is left
+    alone: a login such as "dev" or "src" is an ordinary folder name too. Only the plain form is found: an encoded,
+    split or respelt copy goes through (containers/agent/README.md)."""
+    home = os.path.expanduser("~").rstrip("/")          # from HOME
+    names = {os.path.basename(home), os.environ.get("USER"), os.environ.get("LOGNAME")}
+    rules = []
+    if home:
+        rules.append((re.compile(r"\\?/".join(map(re.escape, home.split("/"))) + r"(?![\w-])"), "/home/user"))
+    for name in sorted(filter(None, names), key=len, reverse=True):
+        rules.append((re.compile(_HOMES + re.escape(name) + r"(?![\w-]|\.\w)"), r"\g<1>user"))
+
+    def scrub(value):
+        if isinstance(value, str):
+            for pattern, neutral in rules:
+                value = pattern.sub(neutral, value)
+            return value
+        if isinstance(value, list):
+            return [scrub(v) for v in value]
+        if isinstance(value, dict):
+            return {scrub(k): scrub(v) for k, v in value.items()}
+        return value
+
+    return scrub
+
+
+def clean_body(body, cfg, role):
+    """The request to send, built from an allowlist of what the agent sent; raises ValueError on one that cannot be.
+
+    Kept: messages (role, text content, tool calls, an assistant's reasoning text), function tools and tool_choice. The
+    relay sets the model, max_tokens, temperature, seed and provider pin, and asks for a stream with its usage. Anything
+    else is dropped. Messages and tools go through _host_scrubber().
+    """
+    if not isinstance(body, dict) or body.get("stream") is not True:
+        raise ValueError("only a streaming chat request is relayed")
+    messages = body.get("messages")
+    if not isinstance(messages, list) or not messages:
+        raise ValueError("messages must be a non-empty list")
+    scrub = _host_scrubber()
+    out = {"model": role.model, "messages": scrub([_message(m) for m in messages]), "stream": True,
+           "stream_options": {"include_usage": True}, "max_tokens": role.max_tokens, "seed": role.seed}
+    if role.temperature is not None:
+        out["temperature"] = role.temperature
+    pin = cfg.pins.get(role.model)
+    if pin is not None:                 # as build_body does: the pin fields, and no stream_options
+        del out["stream_options"]
+        out["provider"] = C.build_body(role.model, "", 1, 0, provider=pin)["provider"]
+    tools, given = [], body.get("tools")
+    for tool in given if isinstance(given, list) else []:
+        f = tool.get("function") if isinstance(tool, dict) and tool.get("type") == "function" else None
+        if isinstance(f, dict):
+            _text(f.get("name"), "a tool name")
+            tools.append({"type": "function",
+                          "function": {k: f[k] for k in ("name", "description", "parameters") if k in f}})
+    if tools:
+        out["tools"] = scrub(tools)
+        choice = body.get("tool_choice")
+        if choice in ("auto", "none", "required"):
+            out["tool_choice"] = choice
+        elif isinstance(choice, dict) and choice.get("type") == "function" and isinstance(choice.get("function"), dict):
+            out["tool_choice"] = {"type": "function",
+                                  "function": {"name": _text(choice["function"].get("name"), "a tool name")}}
+    return out
+
+
+class _Split:
+    """Redacts a key that arrives in pieces. Every string in a delta, but for FIXED_FIELDS, holds back an end that could
+    be the start of the key until a later piece settles it; the chunk that finishes a choice releases what is held.
+
+    A field is named by its path: the choice, then object keys, and for a list item its "index" (else its position).
+    A function name is held back whole, as a client may take the first one it gets, and released with the next part of
+    its call. A next part equal to the held name is taken as the server repeating the name."""
+
+    def __init__(self, redact):
+        self.redact, self.held = redact, {}         # path: (text, the fixed fields of the list items on the path)
+
+    def take(self, path, items, piece, last):
+        held = self.held.pop(path, ("",))[0]
+        if path[-1] == "name" and held and self.redact(piece) == held:
+            piece = ""                              # the whole name again, not its next part
+        text = self.redact(held + piece)
+        if not last:
+            safe = self.redact.drop_partial(text)
+            if len(safe) < len(text):
+                cut = 0 if path[-1] == "name" else len(safe)
+                self.held[path] = (text[cut:], items)
+                return text[:cut]
+        return text
+
+    def walk(self, value, path, items, last, seen):
+        """`value` with its strings passed through take(); `seen` gets the paths of the strings and list items."""
+        if isinstance(value, str):
+            seen.add(path)
+            return self.take(path, items, value, last)
+        if isinstance(value, dict):
+            return {k: v if k in FIXED_FIELDS else self.walk(v, path + (k,), items, last, seen) for k, v in value.items()}
+        if not isinstance(value, list):
+            return value
+        out = []
+        for n, item in enumerate(value):
+            if isinstance(item, dict):
+                n = item["index"] if type(item.get("index")) is int else n
+                seen.add(path + (n,))
+                fixed = {k: item[k] for k in ("index",) + FIXED_FIELDS if k in item}
+                item = self.walk(item, path + (n,), items + (fixed,), last, seen)
+            out.append(item)
+        return out
+
+    @staticmethod
+    def put(node, path, items, text):
+        """Appends `text` to the field at `path` under `node`, making what is missing on the way."""
+        items = iter(items)
+        for step, following in zip(path, path[1:]):
+            if type(step) is int:
+                fixed = next(items)
+                found = [x for n, x in enumerate(node) if isinstance(x, dict) and x.get("index", n) == step]
+                if not found:
+                    found = [dict(fixed)]
+                    node.append(found[0])
+                node = found[0]
+            else:
+                kind = list if type(following) is int else dict
+                if not isinstance(node.get(step), kind):
+                    node[step] = kind()
+                node = node[step]
+        node[path[-1]] = (node.get(path[-1]) or "") + text
+
+    def apply(self, chunk):
+        """Rewrites the deltas of one parsed chunk in place."""
+        choices = chunk.get("choices")
+        for c in choices if isinstance(choices, list) else []:
+            if not isinstance(c, dict):
+                continue
+            i, last, seen = str(c.get("index", 0)), bool(c.get("finish_reason")), set()
+            delta = self.walk(C._object(c.get("delta")), (i,), (), last, seen)
+            for path in [w for w in self.held if w[0] == i and w not in seen]:
+                if last or (path[-1] == "name" and path[:-2] in seen):
+                    text, items = self.held.pop(path)
+                    self.put(delta, path[1:], items, text)
+            if delta or "delta" in c:
+                c["delta"] = delta
+
+
+class _Flight:
+    """The upstream connection of the request being forwarded, so that another thread can cancel it."""
+
+    def __init__(self):
+        self.sock, self.cancelled = None, False
+
+    def cancel(self):
+        self.cancelled = True
+        sock = self.sock
+        try:
+            if sock is not None:
+                socket.socket.shutdown(sock, socket.SHUT_RDWR)     # not sock.shutdown: see client._watchdog
+        except OSError:
+            pass
+
+
+def _gone(sock):
+    """True if the other end has closed."""
+    try:
+        return bool(select.select([sock], [], [], 0)[0]) and sock.recv(1, socket.MSG_PEEK) == b""
+    except (OSError, ValueError):
+        return True
+
+
+def _error_text(resp, sock, redact):
+    """The start of a non-200 body, redacted: at most ERROR_SEARCH characters, for _fault() to search and then cut.
+
+    The first read is client._error_body's. The rest gets C.MARGIN_S in all, as the server may hold the connection
+    open. A key is redacted before the cut, and a part of one left at the end of what arrived is dropped.
+    """
+    data = resp.read(C.ERROR_CHARS)
+    want = ERROR_SEARCH + 2 * max(map(len, redact.forms), default=0)    # a key that starts before the cut ends in this
+    deadline = time.monotonic() + C.MARGIN_S
+    try:
+        while len(data) < want:
+            sock.settimeout(max(deadline - time.monotonic(), 0.001))
+            piece = resp.read1(want - len(data))
+            if not piece:
+                break
+            data += piece
+    except (OSError, http.client.HTTPException):
+        pass                                    # what has arrived is enough to report the error
+    # Always dropped: a server that closes early leaves a part of a key too.
+    return redact.drop_partial(redact(data.decode("utf-8", "replace")))[:ERROR_SEARCH]
+
+
+class _Server(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
+    daemon_threads = True
+    request_queue_size = 16
+
+    def __init__(self, path, handler):
+        self.slots = threading.BoundedSemaphore(MAX_CONNECTIONS)
+        super().__init__(path, handler)
+
+    def process_request(self, request, client_address):
+        if not self.slots.acquire(blocking=False):
+            return self.shutdown_request(request)   # nothing is read or noted: no cap is used and nothing is at fault
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self.slots.release()                    # no thread was started
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self.slots.release()
+
+    def server_bind(self):
+        super().server_bind()
+        os.chmod(self.server_address, 0o600)        # before listen, so that nobody else can have connected
+
+    def handle_error(self, request, client_address):
+        pass        # an agent that is killed resets its connection
+
+
+class _Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    streaming = False
+
+    def log_message(self, *a):
+        pass
+
+    def setup(self):
+        self.timeout = CLIENT_S
+        super().setup()
+        self.server.relay._clients.add(self.connection)
+
+    def finish(self):
+        self.server.relay._clients.discard(self.connection)
+        super().finish()
+
+    def do_GET(self):
+        self.reply(404, "not found")
+
+    def do_POST(self):
+        self.streaming = False
+        try:
+            self.server.relay._serve(self)
+        except Exception as exc:                    # noqa: BLE001  noted, so that the run is not taken as the model's
+            self.server.relay._fault("relay", None, "%s: %s" % (type(exc).__name__, exc))
+            self.close_connection = True
+
+    def reply(self, status, message, code=None):
+        """An error reply. It closes the connection, and tells the OpenAI SDK not to try again."""
+        data = json.dumps({"error": {"message": message, "type": "relay_error", "code": code}}).encode("utf-8")
+        self.close_connection = True
+        try:
+            self.send_response(status)
+            for name, value in (("Content-Type", "application/json"), ("Content-Length", str(len(data))),
+                                ("x-should-retry", "false"), ("Connection", "close")):
+                self.send_header(name, value)
+            self.end_headers()
+            self.wfile.write(data)
+        except OSError:
+            pass
+
+    def send_piece(self, data):
+        """One piece of the streamed reply, after the headers if it is the first."""
+        if not self.streaming:
+            self.streaming = True
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Transfer-Encoding", "chunked")
+            self.send_header("Connection", "close")     # one request each, so no idle connection holds a slot
+            self.end_headers()
+        self.wfile.write(b"%x\r\n%s\r\n" % (len(data), data))
+        self.wfile.flush()
+
+
+class Relay:
+    """See the module text. `requests` counts those forwarded; `refusals` holds {"reason", "detail"} for those that
+    were not ("budget", "requests", "unknown-cost" or "bad-request"); `upstream_errors` holds {"kind", "status",
+    "message"}, kind "context-length" for a conversation too long for the model, else "http", "stream", "connection"
+    or "relay" (a fault of the relay itself). Messages are redacted."""
+
+    def __init__(self, cfg, money, role, socket_path, ledger_path):
+        C.check_endpoint(cfg.base_url, cfg.api_key)
+        if len(os.fsencode(socket_path)) > SOCKET_PATH_BYTES:
+            raise ValueError("the socket path is longer than %d bytes: %s" % (SOCKET_PATH_BYTES, socket_path))
+        self.cfg, self.money, self.role = cfg, money, role
+        self.socket_path, self.ledger_path = socket_path, ledger_path
+        self.requests, self.refusals, self.upstream_errors = 0, [], []
+        self._busy = threading.Lock()           # one request at a time, from the cap check to its "end" line
+        self._state = threading.Lock()          # _closed and _flight
+        self._writing = threading.RLock()
+        self._closed, self._flight, self._server = False, None, None
+        self._clients = set()
+        self._lookup_s, self._lookup_since = 0.0, None
+
+    def start(self):
+        os.makedirs(os.path.dirname(os.path.abspath(self.ledger_path)), exist_ok=True)
+        server = _Server(self.socket_path, _Handler)
+        server.relay = self
+        threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
+        self._server = server
+        return self
+
+    def abort(self):
+        """For a killed agent: cancels the request upstream, waits for its "end" line (and any cost lookup), and takes
+        nothing more. The ledger does not change after this returns."""
+        with self._state:
+            self._closed = True
+            flight = self._flight
+        if flight is not None:
+            flight.cancel()
+        for conn in list(self._clients):        # also ends a write to a client that has stopped reading
+            try:
+                conn.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+        with self._busy:
+            pass
+        with self._writing:                     # a refusal being written
+            pass
+
+    def close(self):
+        self.abort()
+        if self._server is not None:
+            self._server.shutdown()
+            self._server.server_close()
+            self._server = None
+            try:
+                os.unlink(self.socket_path)
+            except FileNotFoundError:
+                pass
+
+    def __enter__(self):
+        return self.start()
+
+    def __exit__(self, *a):
+        self.close()
+
+    def lookup_wait_s(self):
+        """Seconds spent so far looking up costs, which the agent spent waiting: not part of the run's wall time."""
+        since = self._lookup_since
+        return self._lookup_s + (time.monotonic() - since if since is not None else 0.0)
+
+    def _ledger(self, event, **fields):
+        line = json.dumps(dict({"event": event, "role": self.role.name, "model": self.role.model}, **fields))
+        with self._writing:
+            with open(self.ledger_path, "a", encoding="utf-8") as fh:
+                fh.write(line + "\n")
+                fh.flush()
+                os.fsync(fh.fileno())
+
+    def _fault(self, kind, status, message):
+        message = C._Redactor(self.cfg.api_key)(message)
+        if kind != "relay" and CONTEXT_LENGTH.search(message):     # searched before the cut
+            kind = "context-length"
+        error = {"kind": kind, "status": status, "message": message[:C.ERROR_CHARS]}
+        self.upstream_errors.append(error)
+        return error
+
+    def _refuse(self, handler, status, reason, detail):
+        with self._writing:                 # abort() takes it too: no line after it has returned
+            if not self._closed and sum(r["reason"] == reason for r in self.refusals) < MAX_REFUSALS:
+                self.refusals.append({"reason": reason, "detail": detail})
+                self._ledger("refused", refusal=reason, detail=detail, time_utc=R.utc_now())
+        handler.reply(status, "relay refused the request: %s" % detail, reason)
+
+    def _serve(self, handler):
+        if handler.path != PATH:
+            return handler.reply(404, "not found")
+        length = handler.headers.get("Content-Length", "")
+        if not re.fullmatch(r"[0-9]{1,12}", length) or handler.headers.get("Transfer-Encoding"):
+            return self._refuse(handler, 411, "bad-request", "a request needs a Content-Length")
+        if int(length) > MAX_BODY:
+            return self._refuse(handler, 413, "bad-request", "the request body is over %d bytes" % MAX_BODY)
+        try:
+            raw = handler.rfile.read(int(length))
+        except OSError:                                         # too slow, or gone: the agent's own doing
+            handler.close_connection = True
+            return None
+        with self._busy:                                        # so only one parsed body is held at a time
+            if self._closed or _gone(handler.connection):       # nobody left to answer: nothing is sent or billed
+                handler.close_connection = True
+                return None
+            try:
+                data = json.dumps(clean_body(json.loads(raw), self.cfg, self.role)).encode("utf-8")
+            except RecursionError:
+                return self._refuse(handler, 400, "bad-request", "the request is nested too deeply")
+            except ValueError as exc:
+                detail = "the body is not JSON" if isinstance(exc, (json.JSONDecodeError, UnicodeError)) else str(exc)
+                return self._refuse(handler, 400, "bad-request", detail)
+            if self.money.unknown:
+                return self._refuse(handler, 403, "unknown-cost", "the cost of an earlier request is unknown")
+            if self.requests >= self.role.max_requests:
+                return self._refuse(handler, 403, "requests", "the request cap of %d is reached" % self.role.max_requests)
+            if not self.money.may_send():
+                return self._refuse(handler, 403, "budget", "the cost cap is reached")
+            return self._forward(handler, data)
+
+    def _forward(self, handler, data):
+        flight = _Flight()
+        with self._state:
+            if self._closed:
+                handler.close_connection = True
+                return
+            self._flight = flight
+        cfg, redact = self.cfg, C._Redactor(self.cfg.api_key)
+        self.requests += 1
+        n, started, t0 = self.requests, R.utc_now(), time.monotonic()
+        self._ledger("start", n=n, billing=cfg.billing, started_utc=started)
+        res = {"sent": False, "http_status": None, "usage": None, "timings": None, "id": None, "response_model": None,
+               "router": None, "finish_reason": None, "done": False}
+        fault = None            # (kind, message) of what went wrong upstream
+        done = threading.Event()
+
+        def watch():            # a client that closes while the endpoint is silent is noticed too
+            while not done.wait(0.1):
+                if _gone(handler.connection):
+                    flight.cancel()
+                    return
+
+        threading.Thread(target=watch, daemon=True).start()
+        u = urllib.parse.urlparse(cfg.base_url.rstrip("/") + "/chat/completions")
+        headers = dict({"Content-Type": "application/json", "Accept": "text/event-stream"}, **R.extra_headers(cfg))
+        if cfg.api_key:
+            headers["Authorization"] = "Bearer " + cfg.api_key
+        conn = C._connection(u, C.CONNECT_S)
+        try:
+            conn.connect()
+            sock = flight.sock = conn.sock      # stored first, then the check: either this or cancel() sees the other
+            if not flight.cancelled:
+                sock.settimeout(self.role.idle_s)
+                res["sent"] = True
+                conn.request("POST", u.path, data, headers)
+                resp = conn.getresponse()
+                res["http_status"] = resp.status
+                if resp.status != 200:
+                    fault = ("http", "HTTP %d: %s" % (resp.status, _error_text(resp, sock, redact)))
+                else:
+                    fault = self._pump(handler, resp, res, redact, flight, n)
+                    if fault is None and not flight.cancelled and not res["done"] and res["finish_reason"] is None:
+                        fault = ("connection", "truncated stream (no [DONE] and no finish_reason)")
+        except Exception as exc:                # noqa: BLE001  errors are data here
+            fault = ("connection", "%s: %s" % (type(exc).__name__, exc))
+        finally:
+            done.set()
+            try:
+                conn.close()
+            except OSError:
+                pass
+        cancelled = flight.cancelled
+        if cancelled and fault and fault[0] == "connection":
+            fault = None                        # the cancel broke the connection, not the endpoint
+        wall_s = round(time.monotonic() - t0, 3)
+
+        self._lookup_since = time.monotonic()   # the reply's end is held back until its cost is known
+        cost = R.request_cost(cfg, res)
+        lookup_s = time.monotonic() - self._lookup_since if cost["lookups"] else 0.0
+        self._lookup_s, self._lookup_since = self._lookup_s + lookup_s, None
+        self.money.add(cost, self.ledger_path)
+
+        error = self._fault(fault[0], res["http_status"], fault[1]) if fault else None
+        provider = R.provider_record(cfg, self.role.model, res)
+        redactions = redact.count + res.get("redactions", 0)
+        self._ledger("end", n=n, billing=cfg.billing, started_utc=started, finished_utc=R.utc_now(), wall_s=wall_s,
+                     lookup_s=round(lookup_s, 3), sent=res["sent"], upstream_status=res["http_status"],
+                     response_id=res["id"], provider=redact(provider), tokens=redact(R.token_record(res)),
+                     usd=cost["usd"], cost_source=cost["source"], lookups=cost["lookups"],
+                     finish_reason=res["finish_reason"], cancelled=cancelled, error=error, refusal=None,
+                     redactions=redactions)
+
+        if error and not handler.streaming:
+            status = res["http_status"]
+            handler.reply(status if status and status >= 400 else 502, error["message"], error["kind"])
+        elif error or cancelled:
+            handler.close_connection = True     # no last chunk: the agent sees a reply that was cut off
+        else:
+            try:
+                if res["done"]:
+                    handler.send_piece(b"data: [DONE]\n\n")
+                handler.wfile.write(b"0\r\n\r\n")
+                handler.wfile.flush()
+            except OSError:
+                handler.close_connection = True
+
+    def _pump(self, handler, resp, res, redact, flight, n):
+        """Passes the reply's lines on as they arrive, noting what the ledger needs. Returns a fault, or None.
+
+        A line is sent as it came unless the key has to be taken out of it. [DONE] is not sent here (res["done"]).
+        """
+        split = _Split(redact)
+
+        def send(data):
+            try:
+                handler.send_piece(data)
+            except OSError:
+                flight.cancel()
+
+        for raw in resp:
+            if flight.cancelled:
+                break
+            text = raw.decode("utf-8", "replace")
+            line = text.strip()
+            if not line.startswith("data:"):
+                clean = redact(text)
+                send(raw if clean == text else clean.encode("utf-8"))
+                if line.startswith("error"):                    # llama-server can emit `error: {...}` mid-stream
+                    return "stream", "server error line: " + redact(line)
+                continue
+            payload = line[5:].strip()
+            if payload == "[DONE]":
+                res["done"] = True
+                break
+            ch = json.loads(payload)
+            if not isinstance(ch, dict):
+                raise ValueError("a stream chunk that is not an object")
+            if redact.forms:
+                split.apply(ch)
+                ch = redact(ch)
+                changed = ch != json.loads(payload)
+            else:
+                changed = False
+            # before the error check: an error chunk can carry the id and the usage of a billed reply
+            if isinstance(ch.get("id"), str) and res["id"] is None and ch["id"]:
+                res["id"] = ch["id"][:C.NAME_CHARS]
+                self._ledger("id", n=n, response_id=res["id"])
+            if isinstance(ch.get("model"), str):
+                res["response_model"] = ch["model"][:C.NAME_CHARS]
+            for key, name in (("usage", "usage"), ("openrouter_metadata", "router"), ("timings", "timings")):
+                if ch.get(key):
+                    res[name] = ch[key]
+            for c in ch["choices"] if isinstance(ch.get("choices"), list) else []:
+                if isinstance(c, dict) and isinstance(c.get("finish_reason"), str):
+                    res["finish_reason"] = c["finish_reason"][:C.NAME_CHARS]
+            send(("data: %s\n" % json.dumps(ch)).encode("utf-8") if changed else raw)
+            if ch.get("error"):
+                return "stream", "stream error: " + str(ch["error"])
+        return None

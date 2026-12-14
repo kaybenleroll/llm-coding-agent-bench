@@ -39,6 +39,7 @@ class MockServer:
         self.requests = []        # request bodies received
         self.headers_seen = []    # request headers received, one dict per request
         self.default = {"content": "OK"}
+        self.turns = []           # if set, replies by conversation: the one at the number of assistant messages received
         self.generation = []      # one dict per GET /v1/generation, consumed in order: {"total_cost": x, other data fields} or {"status": n}; empty -> 404
         self.gets = []            # (path with query, headers) of each GET
         self.release = threading.Event()      # ends every "hold" when the server stops
@@ -65,7 +66,13 @@ class MockServer:
                 body = json.loads(self.rfile.read(n))
                 outer.requests.append(body)
                 outer.headers_seen.append(dict(self.headers))
-                step = outer.script.pop(0) if outer.script else outer.default
+                if outer.turns:
+                    n_turn = sum(m.get("role") == "assistant" for m in body.get("messages", []))
+                    step = outer.turns[min(n_turn, len(outer.turns) - 1)]
+                else:
+                    step = outer.script.pop(0) if outer.script else outer.default
+                if "wait" in step:            # a threading.Event: nothing is answered before the test sets it
+                    step["wait"].wait(60)
                 # "echo": send the received Authorization value back in the named place
                 echo, auth = step.get("echo"), self.headers.get("Authorization", "")
                 if step.get("escape_slash"):
@@ -93,7 +100,8 @@ class MockServer:
                     self.close_connection = True
                     return
                 if echo == "body" or step.get("status", 200) != 200:
-                    data = auth.encode() if echo == "body" else json.dumps({"error": {"message": "boom"}}).encode()
+                    data = auth.encode() if echo == "body" else json.dumps(
+                        step.get("error_body", {"error": {"message": "boom"}})).encode()
                     self.send_response(step.get("status", 500))
                     self.send_header("Content-Length", str(len(data)))
                     self.end_headers()
@@ -139,6 +147,21 @@ class MockServer:
                         send(chunk({"reasoning": r}))
                     for c in _split("```python\n# %s\n```\n" % auth if echo == "content" else step.get("content", "")):
                         send(chunk({"content": c}))
+                    for c in step.get("pieces", []):              # content, split exactly here
+                        send(chunk({"content": c}))
+                    # [{"id", "name", "arguments": a str or dict, or a list of the exact pieces}], streamed as OpenAI does
+                    for i, call in enumerate(step.get("tool_calls", [])):
+                        send(chunk({"tool_calls": [{"index": i, "id": call.get("id", "call_%d" % i), "type": "function",
+                                                    "function": {"name": call["name"], "arguments": ""}}]}))
+                        args = call.get("arguments", {})
+                        if not isinstance(args, list):
+                            args = _split(args if isinstance(args, str) else json.dumps(args))
+                        for a in args:
+                            send(chunk({"tool_calls": [{"index": i, "function": {"arguments": a}}]}))
+                    for delta in step.get("deltas", []):          # any other delta, as given
+                        send(chunk(delta))
+                    if "wait_midway" in step:     # a threading.Event: the reply so far is out, the end is not
+                        step["wait_midway"].wait(60)
                     if "error_usage" in step:     # an error inside the 200 stream, on a chunk that also holds the usage
                         send(dict(named, error={"message": "boom"}, usage=step["error_usage"]))
                         send("data: [DONE]")
@@ -156,7 +179,8 @@ class MockServer:
                         timings = dict(timings, **{auth: 1})
                     if echo == "usage":
                         usage = dict(usage, echo=[auth])
-                    send(chunk({}, auth if echo == "finish_reason" else "stop", timings=timings))
+                    finish = "tool_calls" if "tool_calls" in step else "stop"
+                    send(chunk({}, auth if echo == "finish_reason" else finish, timings=timings))
                     if "cost" in step:
                         usage = dict(usage, cost=step["cost"])
                     last = dict(named, choices=[], usage=usage)
