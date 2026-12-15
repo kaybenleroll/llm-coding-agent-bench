@@ -468,7 +468,7 @@ class RedactionTests(RelayBase):
 
     def test_a_key_the_server_echoes(self):
         for step, status in (({"echo": "body", "status": 401}, 401), ({"echo": "reasoning"}, 200),
-                             ({"echo": "error_line"}, 200), ({"echo": "error_object"}, 200),
+                             ({"echo": "error_line"}, 502), ({"echo": "error_object"}, 502),
                              ({"echo": "router"}, 200), ({"echo": "usage"}, 200)):
             with self.subTest(echo=step["echo"]):
                 self.mock.script = [step]
@@ -524,6 +524,50 @@ class ErrorTests(RelayBase):
         self.assertNotIn("wxyz", text)
         self.assertNotIn("sk-", text)
 
+    def test_upstream_text_in_a_200_reply_does_not_reach_the_agent(self):
+        masked = "Incorrect API key provided: sk-...wxyz"
+        bare = "Incorrect API key provided: 7f3a...wxyz"
+        star = "Incorrect API key provided: abcd****wxyz"
+        ctx = "Incorrect key sk-...wxyz; maximum context length is 8 tokens"
+        err = lambda m: json.dumps({"error": {"message": m}})
+        self.mock.script = [
+            {"lines": ["error: " + err(masked)]},
+            {"lines": ["error: " + err(bare)]},
+            {"lines": ["data: " + err(star)]},
+            {"error_usage": {"prompt_tokens": 1}, "error_message": ctx},
+            {"plain_body": err(masked)},
+            {"plain_body": err(bare)},
+            {"plain_body": err(ctx)},
+        ]
+        relay = self.relay()
+        replies = [self.post() for _ in range(7)]
+        for status, body in replies:
+            self.assertEqual(status, 502)
+            self.assertIn("HTTP 502", body.decode())
+            for word in ("wxyz", "Incorrect", "sk-", "7f3a", "abcd"):
+                self.assertNotIn(word, body.decode())
+        self.assertEqual([e["kind"] for e in relay.upstream_errors],
+                         ["stream", "stream", "stream", "context-length", "stream", "stream", "context-length"])
+        with open(self.ledger, encoding="utf-8") as fh:
+            text = fh.read() + json.dumps(relay.upstream_errors)
+        for word in ("wxyz", "sk-", "7f3a", "abcd"):
+            self.assertNotIn(word, text)
+
+    def test_the_ledger_scrub_keeps_names_and_codes_and_drops_masked_keys(self):
+        keep = "ConnectionResetError invalid_request_error exceed_context_size_error context_length_exceeded"
+        self.assertEqual(RL.scrub_text(keep), keep)
+        for key in ("sk-...wxyz", "sk-proj-abcdefgh****", "abcd****wxyz", "abcd...wxyz", "abcd\u2026wxyz",
+                    "sk" + "_" + "li" + "ve_" + "abcdefghijklmnopqrstuv", "Abcdefghij1234567890Klmnop"):
+            out = RL.scrub_text("bad key %s here" % key)
+            self.assertEqual(out, "bad key [token] here", key)
+
+    def test_the_scrub_is_fast_on_long_non_ascii_text(self):
+        import time
+        for text in ("\u00e9" * 1000000, "a\u00e9-" * 300000, "\u00e9" * 5000 + "x" * 25):
+            start = time.monotonic()
+            RL.scrub_text(text)
+            self.assertLess(time.monotonic() - start, 0.5)
+
     def test_a_long_error_body_is_searched_before_it_is_cut(self):
         long = {"error": {"message": "x " * 300 + " maximum context length is 8 tokens " + "y " * 300}}
         echo = {"error": {"message": "x " * 235 + KEY + "y " * 300 + KEY}}
@@ -544,7 +588,7 @@ class ErrorTests(RelayBase):
         self.mock.script = [{"error_usage": {"prompt_tokens": 1}}, {"drop": True, "content": "partial"},
                             {"reset": True}]
         relay = self.relay()
-        for status in (200, 200, 502):
+        for status in (502, 200, 502):
             got, data = self.cut_off(relay)
             self.assertEqual(got, status)
             self.assertNotIn(b"[DONE]", data)

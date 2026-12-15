@@ -42,8 +42,22 @@ ERROR_SEARCH = 64 << 10         # most of a non-200 body searched for the contex
 MAX_REFUSALS = 20               # noted per reason: the agent must not fill the disk with refused requests
 ROLES = ("system", "developer", "user", "assistant", "tool")
 FIXED_FIELDS = ("type", "role", "format", "id")     # in a delta: whole values repeated by each piece, never joined
+# Best-effort scrub of the upstream text kept in the ledger: a server may echo a masked key that no redaction knows.
+# It is not a guarantee. Masked forms (asterisks, an ellipsis, a key prefix) and long token-like runs become [token]
+# unless the whole match is an exception class name or an error code (letters, digits and underscores only).
+TOKEN_LIKE = re.compile(r"[\w-]*\*{2,}[\w*-]*|[\w-]{2,}(?:\.{3}|\u2026)[\w-]{2,}"
+                        r"|\b(?:sk|pk|rk|key|tok|token)[-_][\w.*\u2026-]*|[A-Za-z0-9_\-]{20,}", re.I | re.ASCII)
+SCRUB_CHARS = 4096              # text cut to this before scrubbing: keeps the scrub's work bounded
+SAFE_NAME = re.compile(r"(?:[A-Z][a-z0-9]+)+(?:Error|Exception)|[a-z][a-z0-9]*(?:_[a-z0-9]+)*(?:_error|_exceeded|_exception)")
+
+
+def scrub_text(message):
+    """Best-effort removal of key-like strings from upstream text; error class names and codes survive."""
+    message = message[:SCRUB_CHARS]
+    return TOKEN_LIKE.sub(lambda m: m.group(0) if SAFE_NAME.fullmatch(m.group(0)) else "[token]", message)
+
+
 # What llama-server, OpenAI-style servers and OpenRouter say when a conversation no longer fits the model.
-TOKEN_LIKE = re.compile(r"[A-Za-z0-9_\-]{20,}|\b(?:sk|pk|rk|key|tok|token)[-_][\w.*\u2026-]*", re.I)  # a masked key echo
 CONTEXT_LENGTH = re.compile(r"context_length_exceeded|exceed_context_size|maximum context length|"
                             r"exceeds? the (?:available )?context|context (?:length|size|window) (?:is )?exceeded", re.I)
 
@@ -484,7 +498,7 @@ class Relay:
         message = C._Redactor(self.cfg.api_key)(message)
         if kind != "relay" and CONTEXT_LENGTH.search(message):     # searched before the cut
             kind = "context-length"
-        message = TOKEN_LIKE.sub("[token]", message)
+        message = scrub_text(message)
         error = {"kind": kind, "status": status, "message": message[:C.ERROR_CHARS]}
         self.upstream_errors.append(error)
         return error
@@ -623,6 +637,9 @@ class Relay:
         A line is sent as it came unless the key has to be taken out of it. [DONE] is not sent here (res["done"]).
         """
         split = _Split(redact)
+        ctype = resp.getheader("Content-Type") or ""
+        if ctype and "event-stream" not in ctype.lower():       # a 200 that is not a stream: its text stays here
+            return "stream", "non-stream reply: " + _error_text(resp, flight.sock, redact)
 
         def send(data):
             try:
@@ -637,9 +654,9 @@ class Relay:
             line = text.strip()
             if not line.startswith("data:"):
                 clean = redact(text)
-                send(raw if clean == text else clean.encode("utf-8"))
                 if line.startswith("error"):                    # llama-server can emit `error: {...}` mid-stream
-                    return "stream", "server error line: " + redact(line)
+                    return "stream", "server error line: " + clean.strip()     # not sent: the agent gets a fixed phrase
+                send(raw if clean == text else clean.encode("utf-8"))
                 continue
             payload = line[5:].strip()
             if payload == "[DONE]":
@@ -666,7 +683,7 @@ class Relay:
             for c in ch["choices"] if isinstance(ch.get("choices"), list) else []:
                 if isinstance(c, dict) and isinstance(c.get("finish_reason"), str):
                     res["finish_reason"] = c["finish_reason"][:C.NAME_CHARS]
-            send(("data: %s\n" % json.dumps(ch)).encode("utf-8") if changed else raw)
-            if ch.get("error"):
+            if ch.get("error"):                                 # not sent: the agent gets a fixed phrase
                 return "stream", "stream error: " + str(ch["error"])
+            send(("data: %s\n" % json.dumps(ch)).encode("utf-8") if changed else raw)
         return None

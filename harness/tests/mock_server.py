@@ -107,6 +107,14 @@ class MockServer:
                     self.end_headers()
                     self.wfile.write(data)
                     return
+                if "plain_body" in step:                # a 200 that is not a stream
+                    data = step["plain_body"].encode()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(data)))
+                    self.end_headers()
+                    self.wfile.write(data)
+                    return
                 close = step.get("close_delimited")     # no length: the reply ends only when the connection does
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream")
@@ -162,8 +170,10 @@ class MockServer:
                         send(chunk(delta))
                     if "wait_midway" in step:     # a threading.Event: the reply so far is out, the end is not
                         step["wait_midway"].wait(60)
+                    for text in step.get("lines", []):     # raw lines, sent as they are
+                        send(text)
                     if "error_usage" in step:     # an error inside the 200 stream, on a chunk that also holds the usage
-                        send(dict(named, error={"message": "boom"}, usage=step["error_usage"]))
+                        send(dict(named, error={"message": step.get("error_message", "boom")}, usage=step["error_usage"]))
                         send("data: [DONE]")
                         self.wfile.write(b"0\r\n\r\n")
                         return
