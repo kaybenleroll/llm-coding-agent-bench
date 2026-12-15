@@ -507,9 +507,26 @@ class ErrorTests(RelayBase):
         self.assertEqual([(x["usd"], x["cost_source"]) for x in self.lines("end")], [(0.0, "rejected")] * 4)
         self.assertIsNone(relay.money.unknown)
 
+    def test_the_agent_sees_only_a_generic_error(self):
+        masked = {"error": {"message": "Incorrect API key provided: sk-...wxyz. maximum context length is 8 tokens"}}
+        plain = {"error": {"message": "Incorrect API key provided: sk-...wxyz"}}
+        self.mock.script = [{"status": 401, "error_body": masked}, {"status": 401, "error_body": plain}]
+        relay = self.relay(key=KEY)
+        replies = [self.post() for _ in range(2)]
+        self.assertEqual([r[0] for r in replies], [401, 401])
+        for _, body in replies:
+            self.assertNotIn("wxyz", body.decode())
+            self.assertNotIn("Incorrect", body.decode())
+            self.assertIn("HTTP 401", body.decode())
+        self.assertEqual([e["kind"] for e in relay.upstream_errors], ["context-length", "http"])
+        with open(self.ledger, encoding="utf-8") as fh:
+            text = fh.read() + json.dumps(relay.upstream_errors)
+        self.assertNotIn("wxyz", text)
+        self.assertNotIn("sk-", text)
+
     def test_a_long_error_body_is_searched_before_it_is_cut(self):
-        long = {"error": {"message": "x" * 600 + " maximum context length is 8 tokens " + "y" * 600}}
-        echo = {"error": {"message": "x" * 470 + KEY + "y" * 600 + KEY}}
+        long = {"error": {"message": "x " * 300 + " maximum context length is 8 tokens " + "y " * 300}}
+        echo = {"error": {"message": "x " * 235 + KEY + "y " * 300 + KEY}}
         self.mock.script = [{"status": 400, "error_body": long}, {"status": 400, "error_body": echo}]
         relay = self.relay(key=KEY)
         replies = [self.post()[1] for _ in range(2)]

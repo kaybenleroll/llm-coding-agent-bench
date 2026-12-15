@@ -43,6 +43,7 @@ MAX_REFUSALS = 20               # noted per reason: the agent must not fill the 
 ROLES = ("system", "developer", "user", "assistant", "tool")
 FIXED_FIELDS = ("type", "role", "format", "id")     # in a delta: whole values repeated by each piece, never joined
 # What llama-server, OpenAI-style servers and OpenRouter say when a conversation no longer fits the model.
+TOKEN_LIKE = re.compile(r"[A-Za-z0-9_\-]{20,}|\b(?:sk|pk|rk|key|tok|token)[-_][\w.*\u2026-]*", re.I)  # a masked key echo
 CONTEXT_LENGTH = re.compile(r"context_length_exceeded|exceed_context_size|maximum context length|"
                             r"exceeds? the (?:available )?context|context (?:length|size|window) (?:is )?exceeded", re.I)
 
@@ -483,6 +484,7 @@ class Relay:
         message = C._Redactor(self.cfg.api_key)(message)
         if kind != "relay" and CONTEXT_LENGTH.search(message):     # searched before the cut
             kind = "context-length"
+        message = TOKEN_LIKE.sub("[token]", message)
         error = {"kind": kind, "status": status, "message": message[:C.ERROR_CHARS]}
         self.upstream_errors.append(error)
         return error
@@ -600,7 +602,10 @@ class Relay:
 
         if error and not handler.streaming:
             status = res["http_status"]
-            handler.reply(status if status and status >= 400 else 502, error["message"], error["kind"])
+            status = status if status and status >= 400 else 502
+            phrase = "context length exceeded" if error["kind"] == "context-length" else "request failed"
+            # the upstream detail stays in the ledger: a server may echo a masked key that no redaction knows
+            handler.reply(status, "upstream error (HTTP %d): %s" % (status, phrase), error["kind"])
         elif error or cancelled:
             handler.close_connection = True     # no last chunk: the agent sees a reply that was cut off
         else:
