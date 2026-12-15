@@ -78,6 +78,23 @@ def _content(value):
     return [{"type": "text", "text": _text(p.get("text"), "a text part")} for p in value]
 
 
+MAX_DETAILS = 256               # entries of reasoning_details kept on one message
+MAX_DETAIL_ITEMS = 64           # items in a list inside one entry
+
+
+def _details_ok(value):
+    """Whether `value` is a list of at most MAX_DETAILS dicts whose values are strings, numbers, null or short lists of
+    those; the keys are strings. Anything else is not forwarded (the caller drops all of it)."""
+    def scalar(v):
+        return v is None or isinstance(v, (str, int, float)) and not isinstance(v, bool)
+
+    def field(v):
+        return scalar(v) or isinstance(v, list) and len(v) <= MAX_DETAIL_ITEMS and all(map(scalar, v))
+
+    return (isinstance(value, list) and len(value) <= MAX_DETAILS
+            and all(isinstance(d, dict) and all(isinstance(k, str) and field(v) for k, v in d.items()) for d in value))
+
+
 def _message(m):
     if not isinstance(m, dict) or m.get("role") not in ROLES:
         raise ValueError("each message needs a known role")
@@ -85,7 +102,9 @@ def _message(m):
     if m["role"] == "tool":
         out["tool_call_id"] = _text(m.get("tool_call_id"), "tool_call_id")
     if m["role"] == "assistant":        # some thinking models refuse a tool-call turn sent back without its reasoning
-        out.update({k: m[k] for k in ("reasoning_content", "reasoning") if isinstance(m.get(k), str)})
+        out.update({k: m[k] for k in ("reasoning_content", "reasoning", "reasoning_text") if isinstance(m.get(k), str)})
+        if _details_ok(m.get("reasoning_details")):     # OpenRouter's structured form; Pi replays it as streamed
+            out["reasoning_details"] = m["reasoning_details"]
     calls = m.get("tool_calls")
     if m["role"] == "assistant" and calls:
         if not isinstance(calls, list):
@@ -139,17 +158,17 @@ def _host_scrubber():
 def clean_body(body, cfg, role):
     """The request to send, built from an allowlist of what the agent sent; raises ValueError on one that cannot be.
 
-    Kept: messages (role, text content, tool calls, an assistant's reasoning text), function tools and tool_choice. The
+    Kept: messages (role, text content, tool calls, an assistant's reasoning text and reasoning_details), function tools and tool_choice. The
     relay sets the model, max_tokens, temperature, seed and provider pin, and asks for a stream with its usage. Anything
-    else is dropped. Messages and tools go through _host_scrubber().
+    else is dropped. Messages and tools go through _host_scrubber(); messages also have the key redacted.
     """
     if not isinstance(body, dict) or body.get("stream") is not True:
         raise ValueError("only a streaming chat request is relayed")
     messages = body.get("messages")
     if not isinstance(messages, list) or not messages:
         raise ValueError("messages must be a non-empty list")
-    scrub = _host_scrubber()
-    out = {"model": role.model, "messages": scrub([_message(m) for m in messages]), "stream": True,
+    scrub, key = _host_scrubber(), C._Redactor(cfg.api_key)
+    out = {"model": role.model, "messages": key(scrub([_message(m) for m in messages])), "stream": True,
            "stream_options": {"include_usage": True}, "max_tokens": role.max_tokens, "seed": role.seed}
     if role.temperature is not None:
         out["temperature"] = role.temperature

@@ -177,10 +177,35 @@ class AllowlistTests(RelayBase):
         messages = [{"role": "user", "content": "q", "reasoning": "r"},
                     {"role": "assistant", "content": "a", "reasoning_content": "one", "reasoning": "two"},
                     {"role": "assistant", "content": "b", "reasoning_content": {"x": 1}, "reasoning": ["y"],
-                     "reasoning_details": [{}]}]
+                     "reasoning_text": 5, "reasoning_details": "x"}]
         self.assertEqual(self.post(dict(ASK, messages=messages))[0], 200)
         self.assertEqual(self.mock.requests[0]["messages"], [{"role": "user", "content": "q"}, messages[1],
                                                              {"role": "assistant", "content": "b"}])
+
+    def test_reasoning_details_are_kept_when_valid_and_dropped_when_not(self):
+        self.relay()
+        good = [{"type": "reasoning.text", "text": "t", "signature": None, "index": 0, "id": "i", "x": [1, "a", None]},
+                {}]
+        bad = ([1], [{"a": {"b": 1}}], [{"a": [[1]]}], [{"a": True}], [{"a": [0] * 65}], [{}] * 257, {"a": 1}, "s")
+        messages = [{"role": "assistant", "content": "a", "reasoning_text": "rt", "reasoning_details": good}]
+        messages += [{"role": "assistant", "content": "b", "reasoning_details": b} for b in bad]
+        self.assertEqual(self.post(dict(ASK, messages=messages))[0], 200)
+        sent = self.mock.requests[0]["messages"]
+        self.assertEqual(sent[0], messages[0])
+        self.assertEqual(sent[1:], [{"role": "assistant", "content": "b"}] * len(bad))
+
+    def test_reasoning_details_are_scrubbed_and_the_key_is_redacted(self):
+        self.relay(key="sk-zz-secret")
+        fake = {"HOME": "/srv/homes/zz-fake", "USER": "zz-fake", "LOGNAME": "zz-fake"}
+        detail = {"type": "reasoning.text", "text": "see /srv/homes/zz-fake/x and sk-zz-secret", "data": ["sk-zz-secret"]}
+        messages = [{"role": "assistant", "content": "a", "reasoning_text": "sk-zz-secret",
+                     "reasoning_details": [detail]}]
+        with mock.patch.dict(os.environ, fake):
+            self.assertEqual(self.post(dict(ASK, messages=messages))[0], 200)
+        sent = self.mock.requests[0]["messages"][0]
+        self.assertNotIn("sk-zz-secret", json.dumps(sent))
+        self.assertNotIn("zz-fake", json.dumps(sent))
+        self.assertIn("/home/user/x", sent["reasoning_details"][0]["text"])
 
     def test_the_home_folder_and_user_name_are_not_sent_upstream(self):
         self.relay()
