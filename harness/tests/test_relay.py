@@ -554,16 +554,20 @@ class ErrorTests(RelayBase):
             self.assertNotIn(word, text)
 
     def test_the_ledger_scrub_keeps_names_and_codes_and_drops_masked_keys(self):
-        keep = "ConnectionResetError invalid_request_error exceed_context_size_error context_length_exceeded"
+        keep = ("ConnectionResetError SSLCertVerificationError CERTIFICATE_VERIFY_FAILED invalid_request_error "
+                "exceed_context_size_error context_length_exceeded tokens_per_minute_limit_reached "
+                "token_limit_exceeded key_not_found_error")
         self.assertEqual(RL.scrub_text(keep), keep)
-        for key in ("sk-...wxyz", "sk-proj-abcdefgh****", "abcd****wxyz", "abcd...wxyz", "abcd\u2026wxyz",
-                    "sk" + "_" + "li" + "ve_" + "abcdefghijklmnopqrstuv", "Abcdefghij1234567890Klmnop"):
-            out = RL.scrub_text("bad key %s here" % key)
-            self.assertEqual(out, "bad key [token] here", key)
+        stars, dots = "*" * 4, "." * 3
+        for parts in (("sk", "-", dots, "wxyz"), ("sk", "-proj-abcdefgh", stars), ("abcd", stars, "wxyz"),
+                      ("abcd", dots, "wxyz"), ("abcd", "…", "wxyz"), ("sk", "_li", "ve_", "abcdefghij"),
+                      ("token", "_abcd", stars), ("key", "-abcd", dots, "wxyz")):
+            key = "".join(parts)
+            self.assertEqual(RL.scrub_text("bad key %s here" % key), "bad key [token] here", key)
 
-    def test_the_scrub_is_fast_on_long_non_ascii_text(self):
+    def test_the_scrub_is_fast_on_long_text(self):
         import time
-        for text in ("\u00e9" * 1000000, "a\u00e9-" * 300000, "\u00e9" * 5000 + "x" * 25):
+        for text in ("é" * 1000000, "aé-" * 300000, "x" * 1000000, "x-" * 500000, "*a" * 500000):
             start = time.monotonic()
             RL.scrub_text(text)
             self.assertLess(time.monotonic() - start, 0.5)

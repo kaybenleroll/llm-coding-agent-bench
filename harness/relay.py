@@ -43,18 +43,16 @@ MAX_REFUSALS = 20               # noted per reason: the agent must not fill the 
 ROLES = ("system", "developer", "user", "assistant", "tool")
 FIXED_FIELDS = ("type", "role", "format", "id")     # in a delta: whole values repeated by each piece, never joined
 # Best-effort scrub of the upstream text kept in the ledger: a server may echo a masked key that no redaction knows.
-# It is not a guarantee. Masked forms (asterisks, an ellipsis, a key prefix) and long token-like runs become [token]
-# unless the whole match is an exception class name or an error code (letters, digits and underscores only).
-TOKEN_LIKE = re.compile(r"[\w-]*\*{2,}[\w*-]*|[\w-]{2,}(?:\.{3}|\u2026)[\w-]{2,}"
-                        r"|\b(?:sk|pk|rk|key|tok|token)[-_][\w.*\u2026-]*|[A-Za-z0-9_\-]{20,}", re.I | re.ASCII)
+# It is not a guarantee. Masked forms (asterisks, an ellipsis, a key prefix) become [token]. The lookbehind lets the
+# first two forms start only where a run starts, which keeps the matching linear.
+TOKEN_LIKE = re.compile(r"(?<![\w-])(?:[\w-]*\*{2,}[\w*-]*|[\w-]{2,}(?:\.{3}|…)[\w-]{2,})"
+                        r"|\b(?:sk|pk|rk)[-_][\w.*…-]*", re.I | re.ASCII)
 SCRUB_CHARS = 4096              # text cut to this before scrubbing: keeps the scrub's work bounded
-SAFE_NAME = re.compile(r"(?:[A-Z][a-z0-9]+)+(?:Error|Exception)|[a-z][a-z0-9]*(?:_[a-z0-9]+)*(?:_error|_exceeded|_exception)")
 
 
 def scrub_text(message):
-    """Best-effort removal of key-like strings from upstream text; error class names and codes survive."""
-    message = message[:SCRUB_CHARS]
-    return TOKEN_LIKE.sub(lambda m: m.group(0) if SAFE_NAME.fullmatch(m.group(0)) else "[token]", message)
+    """Best-effort removal of masked keys from upstream text."""
+    return TOKEN_LIKE.sub("[token]", message[:SCRUB_CHARS])
 
 
 # What llama-server, OpenAI-style servers and OpenRouter say when a conversation no longer fits the model.
