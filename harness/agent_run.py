@@ -1,0 +1,1081 @@
+#!/usr/bin/env python3
+"""Agent run loop: the Pi coding agent writes each program in a locked-down container (containers/agent/).
+
+    python3 -I harness/agent_run.py --run-file run.local.json [--model NAME] [--rerun-void] [--dry-run]
+    python3 -I harness/agent_run.py --base-url http://HOST:PORT/v1 --billing free --model NAME \
+        --tasks recurrence --languages python --rungs 0 --repeats 1
+
+Endpoint, models, keys and run size are those of run.py; the "agent" object of the run file holds the limits. One
+attempt at a time. The agent has no network: its requests go through harness/relay.py, which holds the key, the
+request cap and the budget, and writes a ledger beside each record (<record>.ledger.jsonl).
+
+Records go to results-agent/<role>__<model>/<task>/<language>/r<rung>_rep<repeat>.json. An existing record is
+skipped. A run whose outcome is endpoint-error is void: --rerun-void renames its record and ledger to .void-<n> and
+runs it again. The cost already spent is the sum over every ledger under the archive, void ones included.
+
+Exit codes: 0 done, 2 usage, configuration, corrupt record or settings mismatch, 3 gate command failed, an agent
+container is still running (or podman cannot say) or Pi did not start (no event and no request; nothing written for that
+attempt), 5 too many consecutive endpoint errors, 6 a request held back at the cost cap or a cost unknown.
+"""
+import argparse
+import errno
+import json
+import math
+import os
+import queue
+import re
+import secrets
+import shutil
+import signal
+import stat
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import archive as A      # noqa: E402
+import client as C       # noqa: E402
+import config as CF      # noqa: E402
+import extract as X      # noqa: E402
+import prompt as P       # noqa: E402
+import relay as RL       # noqa: E402
+import run as R          # noqa: E402
+import testfiles         # noqa: E402
+import trusted as TR     # noqa: E402
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+REPO = P.REPO
+AGENT_FILES = os.path.join(REPO, "containers", "agent")
+SANDBOX_IMAGES = os.path.join(REPO, "containers", "image")
+RUN_AGENT = [os.path.join(AGENT_FILES, "run_agent.sh")]
+PODMAN = "podman"
+DEFAULT_ARCHIVE = os.path.join(REPO, "results-agent")
+SOCKET_ROOT = os.path.join(REPO, ".scratch", "ar")     # short: a unix socket path holds at most 107 bytes
+TEMPLATE_NAME = "agent_v1"
+TEMPLATE_PATH = os.path.join(HERE, "templates", TEMPLATE_NAME + ".txt")
+
+ROLE = "worker"
+TOOLS = {"worker": ("read", "bash", "edit", "write")}
+PI = "/opt/pi/pi"
+EXTENSIONS = ("/opt/agent/command_timeout.ts",)
+PI_PROVIDER, PI_MODEL = "relay", "agent"       # names inside the container only; the relay sets the real model
+
+MAX_PROGRAM = 1 << 20           # longest program file taken from the agent's folder
+EVENT_LINE = 32 << 20           # longest event line read from Pi; a longer one is skipped
+MAX_TOOL_LOG = 2000
+MAX_TEXT = 100000               # of the final text kept
+STDERR_TAIL = 4000
+POLL_S = 0.1
+DISK_POLL_S = 1.0
+MAX_TREE_ENTRIES = 100000       # in the work folder; more, or deeper, counts as over the disk limit
+MAX_TREE_DEPTH = 64             # folder levels; each holds one open file while the size is counted
+SETTLED_GRACE_S = 30.0          # for the container to end after Pi says it has finished
+KILL_WAIT_S = 10.0              # after "podman kill", before the runner script is signalled
+CRASH = "agent-crash"
+MAX_EVENT_DEPTH = 16            # levels of lists and objects kept of an event
+MAX_INT_CHARS = 20              # longest whole number kept of an event
+TOO_DEEP, TOO_LONG, NOT_FINITE = "[too deep]", "[number too long]", "[not a finite number]"
+SURROGATES = re.compile("[\ud800-\udfff]")
+LEDGER_NAME = re.compile(r"r\d+_rep\d+(\.void-\d+)?\.ledger\.jsonl")
+
+# The grader's compile and run commands (containers/run_sandboxed.sh) as typed in the agent's folder.
+BUILD_COMMANDS = {
+    "python": "python {entry_file}",
+    "go": "go build -p 2 -o /tmp/solution . && /tmp/solution",
+    "rust": "mkdir -p /tmp/p/src && cp Cargo.toml Cargo.lock /tmp/p && cp {entry_file} /tmp/p/src/main.rs && "
+            "(cd /tmp/p && cargo build --release --offline --locked -j 2 --target-dir /tmp/t) && /tmp/t/release/solution",
+    "typescript": "tsc -p tsconfig.json && node /tmp/build/solution.js",
+    "cpp": "g++ -O2 -std=c++23 -isystem /usr/include/eigen3 -o /tmp/solution {entry_file} && /tmp/solution",
+    "java": "mkdir -p /tmp/build && javac -cp '/usr/share/java/*' -d /tmp/build {entry_file} && java -XX:+UseSerialGC "
+            "-XX:MaxRAMPercentage=75 -Xss512m -XX:-UsePerfData -cp '/tmp/build:/usr/share/java/*' Main",
+}
+# Copied from the sandbox images' folders into the agent's folder: what grading builds with.
+BUILD_FILES = {"go": ("go/go.mod", "go/go.sum"), "rust": ("rust/Cargo.toml", "rust/Cargo.lock")}
+TSCONFIG = {"extends": "/opt/ts/tsconfig.base.json",
+            "compilerOptions": {"outDir": "/tmp/build", "rootDir": "."}, "files": ["solution.ts"]}
+
+
+class NotStarted(Exception):
+    """Pi never started (no event, no request): a fault of the machine or the harness, not an outcome."""
+
+
+# -- versions, Pi settings and the prompt ------------------------------------------------------------------------------
+
+def agent_version():
+    """The fingerprint of the agent images (containers/agent/fingerprint)."""
+    done = subprocess.run([sys.executable, "-I", os.path.join(AGENT_FILES, "fingerprint")], capture_output=True,
+                          text=True, check=True)
+    return done.stdout.strip()
+
+
+def pi_version():
+    with open(os.path.join(AGENT_FILES, "pins"), encoding="utf-8") as fh:
+        return re.search(r"/earendil-works/pi/releases/download/v([\d.]+)/", fh.read()).group(1)
+
+
+def pi_config(cfg):
+    """(models.json, settings.json) of a run."""
+    models = {"providers": {PI_PROVIDER: {
+        "baseUrl": "http://127.0.0.1:8080/v1", "api": "openai-completions", "apiKey": "dummy",
+        "compat": {"maxTokensField": "max_tokens", "supportsStore": False, "supportsDeveloperRole": False,
+                   "supportsReasoningEffort": False},
+        "models": [{"id": PI_MODEL, "reasoning": False, "contextWindow": cfg.agent["context_window"],
+                    "maxTokens": cfg.max_tokens}]}}}
+    settings = {"compaction": {"enabled": False},
+                "retry": {"enabled": False, "maxRetries": 0, "provider": {"maxRetries": 0}},
+                "cacheWarming": "off", "defaultThinkingLevel": "off"}
+    return models, settings
+
+
+def pi_command(prompt, role=ROLE):
+    command = [PI, "--mode", "json", "-p", "--no-session", "--thinking", "off", "-nc", "-ne", "-ns", "-np", "-na",
+               "--no-mcp", "--no-themes", "--offline", "--tools", ",".join(TOOLS[role]), "--provider", PI_PROVIDER,
+               "--model", PI_MODEL]
+    for extension in EXTENSIONS:
+        command += ["-e", extension]
+    return command + [prompt]
+
+
+def example_files(tcfg, rung):
+    """The worked example of this level beside the spec: [(name, path)]. Never anything from the tests folder."""
+    folder = os.path.join(os.path.dirname(tcfg["spec"]), "examples")
+    names = ["r%d_example%s" % (rung, suffix) for suffix in (".in", ".out")]
+    return [(n, os.path.join(folder, n)) for n in names if os.path.isfile(os.path.join(folder, n))]
+
+
+def build_prompt(tcfg, rung, language, command_s):
+    """The prompt and its provenance, as prompt.build_prompt gives it."""
+    L = P.load_languages()[language]
+    with open(TEMPLATE_PATH, encoding="utf-8") as fh:
+        template = fh.read()
+    task_text = P.spec_part_a(tcfg["spec"], rung)
+    also = ""
+    if L.get("also_installed"):
+        also = "Also present as dependencies of the above: %s.\n" % ", ".join(L["also_installed"])
+    files = ["- `TASK.md`: the task above."]
+    files += ["- `examples/%s`: a worked example." % name for name, _ in example_files(tcfg, rung)]
+    files += ["- `%s`: a build file as the marker uses it." % os.path.basename(f) for f in BUILD_FILES.get(language, ())]
+    if language == "typescript":
+        files.append("- `tsconfig.json`: the compiler settings the marker uses.")
+    prompt = template.format(
+        language_name=L["name"], task_text=task_text, toolchain=L["toolchain"], build_run=L["build_run"],
+        packages=", ".join(L["packages"]), also_installed=also, entry_file=L["entry_file"], command_s=command_s,
+        build_command=BUILD_COMMANDS[language].format(entry_file=L["entry_file"]), files="\n".join(files) + "\n")
+    return {"prompt": prompt, "prompt_sha256": P.sha256_text(prompt), "template": TEMPLATE_NAME,
+            "template_sha256": P.sha256_file(TEMPLATE_PATH), "languages_sha256": P.sha256_file(P.LANGUAGES_PATH),
+            "spec_sha256": P.sha256_file(tcfg["spec"]), "task_text": task_text, "entry_file": L["entry_file"]}
+
+
+# -- files ----------------------------------------------------------------------------------------------------------------
+
+# The agent writes its folder while the harness reads it, and can swap a folder for a link at any moment. So below the
+# top nothing is opened, changed or removed by a path: only by one name in a folder already held open, links refused.
+
+def _open_dir(name, dir_fd=None):
+    """A descriptor of the folder `name`, which is given its permissions back; NotADirectoryError if it is a link."""
+    held = os.open(name, os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dir_fd)      # needs no permission on it
+    try:
+        os.chmod("/proc/self/fd/%d" % held, 0o700)      # the folder held, whatever is at `name` by now
+        return os.open(".", os.O_RDONLY | os.O_DIRECTORY, dir_fd=held)
+    finally:
+        os.close(held)
+
+
+def _empty(fd, top):
+    """Removes what is in folder `fd` but its subfolders, which it moves into folder `top`; returns their names there.
+    So the depth the agent chose costs no recursion, no open files and no long path."""
+    with os.scandir(fd) as entries:
+        found = [(entry.name, entry.is_dir(follow_symlinks=False)) for entry in entries]
+    folders = []
+    for name, is_dir in found:
+        if is_dir and fd != top:
+            try:
+                os.close(_open_dir(name, fd))           # a folder without write permission cannot be moved
+            except NotADirectoryError:                  # swapped since it was listed
+                is_dir = False
+            else:
+                moved = ".rm-" + secrets.token_hex(16)
+                os.rename(name, moved, src_dir_fd=fd, dst_dir_fd=top)
+                name = moved
+        if is_dir:
+            folders.append(name)
+        else:
+            os.unlink(name, dir_fd=fd)
+    return folders
+
+
+def remove_tree(path):
+    """Removes a file or folder that the agent may have written: no link is followed, and a folder without
+    permissions is given them back."""
+    if os.path.islink(path) or not os.path.isdir(path):
+        if os.path.lexists(path):
+            os.unlink(path)
+        return
+    top = _open_dir(path)
+    try:
+        folders = _empty(top, top)
+        while folders:
+            name = folders.pop()
+            try:
+                fd = _open_dir(name, top)
+            except NotADirectoryError:                  # swapped since it was listed
+                os.unlink(name, dir_fd=top)
+                continue
+            try:
+                folders += _empty(fd, top)
+            finally:
+                os.close(fd)
+            os.rmdir(name, dir_fd=top)
+    finally:
+        os.close(top)
+    os.rmdir(path)
+
+
+def tree_size(path):
+    """Bytes on disk under `path`, for the disk limit while the agent runs: nothing is changed and no link is followed.
+
+    math.inf where it cannot be told, so that nothing can be hidden or stall the run: a folder that cannot be read, or
+    more than MAX_TREE_ENTRIES entries or MAX_TREE_DEPTH levels. What goes away or is swapped meanwhile is left out.
+    """
+    total, count, held = 0, 0, []       # held: (descriptor, names of its subfolders still to count), one per level
+    name, parent = path, None
+    try:
+        while True:
+            try:
+                fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+                below = []
+                held.append((fd, below))
+                with os.scandir(fd) as entries:
+                    for entry in entries:
+                        count += 1
+                        if count > MAX_TREE_ENTRIES:
+                            return math.inf
+                        try:
+                            info = entry.stat(follow_symlinks=False)
+                        except FileNotFoundError:
+                            continue
+                        total += info.st_blocks * 512
+                        if stat.S_ISDIR(info.st_mode):
+                            below.append(entry.name)
+            except OSError as exc:
+                if exc.errno not in (errno.ENOENT, errno.ENOTDIR, errno.ELOOP):
+                    return math.inf
+            while held and not held[-1][1]:
+                os.close(held.pop()[0])
+            if not held:
+                return total
+            if len(held) > MAX_TREE_DEPTH:
+                return math.inf
+            parent, below = held[-1]
+            name = below.pop()
+    finally:
+        for fd, _ in held:
+            os.close(fd)
+
+
+def safe_copy(path):
+    """(text, branch) of the program file the agent left. text is None unless `path` is a regular file, not a link,
+    of at most MAX_PROGRAM bytes of UTF-8 that is not blank; branch says which."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return None, "missing"
+    except OSError:
+        return None, "not-regular"
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return None, "not-regular"
+        data = b""
+        while len(data) <= MAX_PROGRAM:
+            piece = os.read(fd, MAX_PROGRAM + 1 - len(data))
+            if not piece:
+                break
+            data += piece
+    except OSError:
+        return None, "not-regular"
+    finally:
+        os.close(fd)
+    if len(data) > MAX_PROGRAM:
+        return None, "too-large"
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        return None, "undecodable"
+    return (text, "safe-copy") if text.strip() else (None, "empty")
+
+
+def prepare_workspace(run_dir, cfg, tcfg, rung, language, pr):
+    """Fresh work and agent-config folders under run_dir. Returns their paths."""
+    remove_tree(run_dir)
+    work, config = os.path.join(run_dir, "work"), os.path.join(run_dir, "cfg")
+    os.makedirs(work)
+    os.makedirs(config)
+
+    def write(path, text):
+        with open(path, "w", encoding="utf-8", newline="") as fh:
+            fh.write(text)
+
+    write(os.path.join(work, "TASK.md"), pr["task_text"] + "\n")
+    examples = example_files(tcfg, rung)
+    if examples:
+        os.mkdir(os.path.join(work, "examples"))
+        for name, path in examples:
+            shutil.copyfile(path, os.path.join(work, "examples", name))
+    for name in BUILD_FILES.get(language, ()):
+        shutil.copyfile(os.path.join(SANDBOX_IMAGES, name), os.path.join(work, os.path.basename(name)))
+    if language == "typescript":
+        write(os.path.join(work, "tsconfig.json"), json.dumps(TSCONFIG, indent=1) + "\n")
+    for name, data in zip(("models.json", "settings.json"), pi_config(cfg)):
+        write(os.path.join(config, name), json.dumps(data, indent=1) + "\n")
+    return work, config
+
+
+# -- Pi's events ----------------------------------------------------------------------------------------------------------
+
+def summary(args):
+    """A tool call's arguments, short enough for a record."""
+    if not isinstance(args, dict):
+        return str(args)[:200]
+    out = {}
+    for key, value in list(args.items())[:20]:
+        key = str(key)[:100]
+        if key == "content" and isinstance(value, str):
+            out["content_chars"] = len(value)
+        elif isinstance(value, str):
+            out[key] = value[:500 if key == "command" else 200]
+        elif isinstance(value, list):
+            out[key + "_items"] = len(value)
+        elif value is None or isinstance(value, (bool, int, float)):
+            out[key] = value
+        else:
+            out[key] = json.dumps(value)[:200]
+    return out
+
+
+def bounded(value, levels=MAX_EVENT_DEPTH):
+    """`value`, as parsed from an event, fit for a record: a list or object deeper than `levels` and a number that
+    JSON cannot hold are each replaced by a marker. The agent chooses both, and a record that fails to seal is lost."""
+    if isinstance(value, (list, dict)):
+        if not levels:
+            return TOO_DEEP
+        if isinstance(value, list):
+            return [bounded(v, levels - 1) for v in value]
+        return {k: bounded(v, levels - 1) for k, v in value.items()}
+    if isinstance(value, float) and not math.isfinite(value):
+        return NOT_FINITE
+    return value
+
+
+def parse_int(text):
+    return int(text) if len(text) <= MAX_INT_CHARS else TOO_LONG
+
+
+class Events:
+    """What the record needs from Pi's JSON event stream (docs/json.md of Pi). A line that is not an event is left."""
+
+    def __init__(self):
+        self.turns, self.tool_calls, self.settled = 0, 0, False
+        self.started = False        # Pi printed at least one event: the container was launched and Pi ran
+        self.tool_log, self.stop_reason, self.error_message, self.final_text = [], None, None, ""
+        self._open = {}
+
+    def feed(self, line):
+        try:
+            # nothing of an event is used before this; a line too deep even to parse is left (RecursionError)
+            event = bounded(json.loads(line, parse_int=parse_int))
+            kind = event.get("type")
+            self.started = self.started or isinstance(kind, str)
+            if kind == "turn_start":
+                self.turns += 1
+            elif kind == "tool_execution_start":
+                self.tool_calls += 1
+                if len(self.tool_log) < MAX_TOOL_LOG:
+                    entry = {"turn": self.turns, "name": str(event.get("toolName"))[:100],
+                             "args": summary(event.get("args")), "duration_ms": None, "is_error": None}
+                    self.tool_log.append(entry)
+                    self._open[event.get("toolCallId")] = entry
+            elif kind == "tool_execution_end":
+                entry = self._open.pop(event.get("toolCallId"), None)
+                if entry is not None:
+                    entry.update(duration_ms=event.get("durationMs"), is_error=event.get("isError"))
+            elif kind == "message_end" and event["message"].get("role") == "assistant":
+                message = event["message"]
+                self.stop_reason = message.get("stopReason")
+                self.error_message = message.get("errorMessage")
+                content = message.get("content")
+                text = "".join(p.get("text", "") for p in content if isinstance(p, dict) and p.get("type") == "text") \
+                    if isinstance(content, list) else ""
+                self.final_text = text[:MAX_TEXT]
+            elif kind == "agent_settled":
+                self.settled = True
+        except (ValueError, TypeError, KeyError, AttributeError, RecursionError):
+            pass
+
+
+def _read_lines(stream, out):
+    """Puts each LF-terminated line of `stream` on the queue, then None. Over-long lines are dropped whole."""
+    skipping = False
+    try:
+        while True:
+            line = stream.readline(EVENT_LINE)
+            if not line:
+                break
+            whole = line.endswith(b"\n")
+            if not skipping and (whole or len(line) < EVENT_LINE):
+                out.put(line)
+            skipping = not whole
+    except (OSError, ValueError):
+        pass
+    out.put(None)
+
+
+def stop_container(proc, name, relay):
+    """Cancels the request upstream, kills the container by name, and signals the runner if that does not end it."""
+    aborting = threading.Thread(target=relay.abort, daemon=True)
+    aborting.start()
+    try:
+        subprocess.run([PODMAN, "kill", name], stdin=subprocess.DEVNULL, capture_output=True, timeout=60)
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    try:
+        proc.wait(KILL_WAIT_S)
+    except subprocess.TimeoutExpired:
+        proc.terminate()                # run_agent.sh ends "podman run" and removes the container
+        try:
+            proc.wait(60)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+    aborting.join()
+
+
+def drive(command, name, err_path, relay, work, limits):
+    """Runs the agent to its end or to a limit. Returns (events, limit that stopped it or None, exit status, seconds).
+
+    The seconds are the harness's own, without the time the agent waited for cost lookups.
+    """
+    events, killed = Events(), None
+    with open(err_path, "wb") as err:
+        began = time.monotonic()
+        proc = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=err,
+                                start_new_session=True)
+    lines = queue.Queue(64)                             # bounds memory if the lines are long
+    threading.Thread(target=_read_lines, args=(proc.stdout, lines), daemon=True).start()
+    stopper, open_stream, ended, settled_at, seconds, next_disk = None, True, None, None, None, began
+    try:
+        while True:
+            line = None
+            if open_stream:
+                try:
+                    line = lines.get(timeout=POLL_S)
+                    open_stream = line is not None
+                except queue.Empty:
+                    pass
+            else:
+                time.sleep(POLL_S)
+            if line is not None and killed is None:      # after a limit, what Pi says no longer counts
+                events.feed(line)
+            now = time.monotonic()
+            running = proc.poll() is None
+            if not running and ended is None:
+                ended, seconds = now, now - began - relay.lookup_wait_s()
+            if stopper is None:
+                reason = None
+                if killed is None and events.turns > limits["turns"]:
+                    reason = "turns"                    # whether or not the process is still there
+                elif running and not events.settled:
+                    if now - began - relay.lookup_wait_s() >= limits["wall_s"]:
+                        reason = "wall"
+                    elif now >= next_disk:
+                        next_disk = now + DISK_POLL_S
+                        if tree_size(work) > limits["disk_mb"] << 20:
+                            reason = "disk"
+                elif running:
+                    settled_at = settled_at or now
+                if reason or (running and settled_at and now - settled_at > SETTLED_GRACE_S):
+                    killed = reason
+                    stopper = threading.Thread(target=stop_container, args=(proc, name, relay), daemon=True)
+                    stopper.start()
+            # a process left behind may hold the pipe open: it gets 10 s after the runner has gone
+            if ended is not None and (not open_stream or now - ended > 10):
+                break
+    finally:
+        if stopper is not None:
+            stopper.join()
+        elif proc.poll() is None:       # an interrupt or a fault of the harness: no container is left behind
+            stop_container(proc, name, relay)
+    if not open_stream:
+        proc.stdout.close()
+    return events, killed, proc.returncode, max(seconds, 0.0)
+
+
+def well_formed(value):
+    """`value` with each surrogate in its strings and keys made U+FFFD. What Pi or a server says can hold a lone one
+    (the JSON escape \\ud800), and nothing holding one can be written as UTF-8."""
+    if isinstance(value, str):
+        return SURROGATES.sub("\ufffd", value)
+    if isinstance(value, list):
+        return [well_formed(v) for v in value]
+    if isinstance(value, dict):
+        return {well_formed(k): well_formed(v) for k, v in value.items()}
+    return value
+
+
+def running_agents():
+    """Names of the agent containers still running (run_agent.sh labels them), or None if podman cannot say."""
+    try:
+        done = subprocess.run([PODMAN, "ps", "--filter", "label=coding-agent=1", "--format", "{{.Names}}"],
+                              stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return done.stdout.split() if done.returncode == 0 else None
+
+
+# -- ledgers and outcome -----------------------------------------------------------------------------------------------
+
+def read_ledger(path):
+    """(lines, whether any line could not be read)."""
+    lines, bad = [], False
+    with open(path, encoding="utf-8", errors="replace") as fh:
+        for text in fh:
+            try:
+                line = json.loads(text)
+                if not isinstance(line, dict):
+                    raise ValueError
+            except ValueError:
+                bad = True
+                continue
+            lines.append(line)
+    return lines, bad
+
+
+def ledger_requests(lines):
+    """One {"n", "start", "id", "end"} per request sent, in order."""
+    out, pending = [], {}
+    for line in lines:
+        event, n = line.get("event"), line.get("n")
+        if event == "start":
+            pending[n] = {"n": n, "start": line, "id": None, "end": None}
+            out.append(pending[n])
+        elif event in ("id", "end") and n in pending:
+            pending[n][event] = line.get("response_id") if event == "id" else line
+    return out
+
+
+def ledger_files(root):
+    """Every ledger under an agent archive (root/role/task/language/), void ones included. The agents' own folders
+    (.work) are not looked into."""
+    for folder, dirs, files in os.walk(root):
+        dirs[:] = sorted(d for d in dirs if d != ".work")
+        if os.path.relpath(folder, root).count(os.sep) == 2:
+            for name in sorted(files):
+                if LEDGER_NAME.fullmatch(name):
+                    yield os.path.join(folder, name)
+
+
+def recorded_costs(root):
+    """(known costs, [(path, request or None)] of unknown cost) over every ledger under root."""
+    known, unknown = [], []
+    for path in ledger_files(root):
+        try:
+            lines, bad = read_ledger(path)
+        except OSError:
+            unknown.append((path, None))
+            continue
+        if bad:
+            unknown.append((path, None))
+        for request in ledger_requests(lines):
+            line = request["end"] or request["start"]
+            if line.get("billing") != "per-request":
+                continue
+            usd = request["end"].get("usd") if request["end"] else None
+            if C.is_cost(usd):
+                known.append(usd)
+            else:
+                unknown.append((path, request))
+    return known, unknown
+
+
+def add_recorded_costs(cfg, money):
+    """Counts what the ledgers hold, before the first request. Returns 0, or 6 if a cost is unknown.
+
+    A finished request without a cost is looked up again by its reply id, as run.py does; one with no "end" line is
+    not: it has to be checked by hand.
+    """
+    known, unknown = recorded_costs(cfg.archive)
+    money.costs.extend(known)
+    for path, request in unknown:
+        if request is None:
+            print("cost unknown: a line of %s cannot be read; check the spend on the provider's account, then move the "
+                  "ledger out of the archive (that spend then drops out of the cap)" % path, file=sys.stderr)
+            return 6
+        end = request["end"]
+        gen_id = end.get("response_id") if end else request["id"]
+        if end and gen_id and cfg.kind == "openrouter":
+            found = R.looked_up_cost(cfg, gen_id)[0]
+            if found is not None:
+                money.costs.append(found["usd"])
+                continue
+        print("cost unknown: request %s of %s %s (reply id: %s). Look it up on the provider's account, then add the "
+              "cost to the ledger or move the ledger out of the archive (that spend then drops out of the cap)"
+              % (request["n"], path, "has no end line" if end is None else "has no cost", gen_id or "none received"),
+              file=sys.stderr)
+        return 6
+    return 0
+
+
+def totals(requests, billing):
+    """(tokens, cost, providers served) over one run's requests. A cost that is not all known is not a number."""
+    tokens = {"prompt": None, "completion": None, "reasoning": None, "source": "ledger", "requests_without_usage": 0}
+    known, unknown, served = [], 0, []
+    for request in requests:
+        end = request["end"] or {}
+        counts = end.get("tokens") or {}
+        for field in ("prompt", "completion", "reasoning"):
+            if type(counts.get(field)) is int:
+                tokens[field] = (tokens[field] or 0) + counts[field]
+        tokens["requests_without_usage"] += type(counts.get("completion")) is not int
+        if C.is_cost(end.get("usd")):
+            known.append(end["usd"])
+        else:
+            unknown += 1
+        name = (end.get("provider") or {}).get("served")
+        if name and name not in served:
+            served.append(name)
+    if billing != "per-request":
+        cost = {"usd": None, "source": "not-counted"}
+    elif unknown:
+        cost = {"usd": None, "source": "unknown", "known_usd": math.fsum(known), "unknown_requests": unknown}
+    else:
+        cost = {"usd": math.fsum(known), "source": "ledger"}
+    return tokens, cost, served
+
+
+def delivered(requests):
+    """Whether the last request got a whole reply: then an error Pi reports is about what was in it."""
+    end = requests[-1]["end"] if requests else None
+    return bool(end and end.get("finish_reason") and not end.get("error") and not end.get("cancelled"))
+
+
+def decide_outcome(refusals, upstream_errors, killed, events, requests):
+    """(outcome, cap_limit): the first rule that matches, the relay's account before Pi's."""
+    reasons = [r["reason"] for r in refusals]
+    for reason in reasons:
+        if reason in ("budget", "requests"):
+            return "capped", reason
+    if killed:
+        return "capped", killed
+    if any(e["kind"] == "context-length" for e in upstream_errors):
+        return "capped", "context"
+    # "unknown-cost": the relay ended the run because the endpoint did not say what a request cost
+    if upstream_errors or "unknown-cost" in reasons:
+        return R.ENDPOINT_ERROR, None
+    if events.stop_reason in ("error", "aborted") and not delivered(requests):
+        return R.ENDPOINT_ERROR, None       # the connection to the relay failed
+    if not events.settled:
+        return CRASH, None
+    return "ok", None
+
+
+# -- one attempt -----------------------------------------------------------------------------------------------------------
+
+def role_slug(model, role=ROLE):
+    return "%s__%s" % (role, A.slug(model))
+
+
+def agent_limits(cfg, role=ROLE):
+    limits = cfg.agent["roles"][role]
+    return {"turns": limits["turns"], "requests": 2 * limits["turns"], "wall_s": float(limits["wall_s"]),
+            "command_s": cfg.agent["command_s"], "disk_mb": cfg.agent["disk_mb"]}
+
+
+def fingerprint(cfg, model, tcfg, language, rung, repeat, versions):
+    """What has to be the same for two records to stand side by side. A resume compares it (preflight). Without a
+    task (tcfg None) there is no prompt and no test version."""
+    limits = agent_limits(cfg)
+    pr = build_prompt(tcfg, rung, language, limits["command_s"]) if tcfg else None
+    models, settings = pi_config(cfg)
+    pi = json.dumps([models, settings, pi_command("")], sort_keys=True)
+    return {"url": cfg.base_url.rstrip("/"), "provider": cfg.pins.get(model), "model": model, "role": ROLE,
+            "max_tokens": cfg.max_tokens, "temperature": cfg.temperature, "seed": cfg.seed_base + repeat,
+            "extra_body": {}, "cap_s": limits["wall_s"], "turns": limits["turns"], "command_s": limits["command_s"],
+            "disk_mb": limits["disk_mb"], "context_window": cfg.agent["context_window"],
+            "tools": list(TOOLS[ROLE]), "pi_settings_sha256": P.sha256_text(pi),
+            "agent_version": versions["agent_version"], "prompt_sha256": pr and pr["prompt_sha256"],
+            "test_version": tcfg and tcfg.get("tests_version"), "limits_sha256": versions["limits_sha256"],
+            "container_version": versions["container_version"], "machine_factor": versions["machine_factor"]}
+
+
+def run_attempt(cfg, tcfg, model, task, language, rung, repeat, versions, trusted_table, money, rec_path):
+    """Run the agent once and return the (unsealed) record. Raises NotStarted if Pi never started."""
+    slug = role_slug(model)
+    attempt_id = A.attempt_id(slug, task, language, rung, repeat)
+    limits, seed = agent_limits(cfg), cfg.seed_base + repeat
+    pr = build_prompt(tcfg, rung, language, limits["command_s"])
+    fp = fingerprint(cfg, model, tcfg, language, rung, repeat, versions)
+    run_dir = os.path.join(cfg.archive, ".work", attempt_id)
+    work, config = prepare_workspace(run_dir, cfg, tcfg, rung, language, pr)
+    ledger = ledger_path(rec_path)
+    err_path = os.path.join(run_dir, "stderr.log")
+    role = RL.Role(name=ROLE, model=model, turns=limits["turns"], max_tokens=cfg.max_tokens, seed=seed,
+                   temperature=cfg.temperature)
+    name = "coding-agent-run-%d-%s" % (os.getpid(), secrets.token_hex(4))
+    # the container's own end, for a harness that dies: past the wall limit and every cost lookup
+    backstop = int(limits["wall_s"]) + 300 + (90 * limits["requests"] if cfg.billing == "per-request" else 0)
+    os.makedirs(SOCKET_ROOT, exist_ok=True)
+    sock_dir = tempfile.mkdtemp(dir=SOCKET_ROOT, prefix="")
+    started = R.utc_now()
+    try:
+        socket_path = os.path.join(sock_dir, "s")
+        command = RUN_AGENT + [
+            "--work", work, "--agent-config", config, "--socket", socket_path, "--name", name,
+            "--tag", versions["agent_version"][:12], "--command-s", str(limits["command_s"]),
+            "--backstop-s", str(backstop), language, "--"] + pi_command(pr["prompt"])
+        with RL.Relay(cfg, money, role, socket_path, ledger) as relay:
+            events, killed, status, wall_s = drive(command, name, err_path, relay, work, limits)
+        finished = R.utc_now()
+        lookup_s = relay.lookup_wait_s()
+    finally:
+        shutil.rmtree(sock_dir, ignore_errors=True)
+    with open(err_path, "rb") as fh:
+        fh.seek(max(os.path.getsize(err_path) - STDERR_TAIL, 0))
+        stderr = fh.read().decode("utf-8", "replace")
+    redact, scrub = C._Redactor(cfg.api_key), RL._host_scrubber()
+    stderr = scrub(redact(stderr))
+    if not events.started and relay.requests == 0 and not relay.refusals:
+        raise NotStarted("exit status %s; %s" % (status, stderr.strip()[-1000:] or "no message"))
+    requests = ledger_requests(read_ledger(ledger)[0]) if os.path.exists(ledger) else []
+    outcome, cap_limit = decide_outcome(relay.refusals, relay.upstream_errors, killed, events, requests)
+    tokens, cost, served = totals(requests, cfg.billing)
+    code, branch = safe_copy(os.path.join(work, pr["entry_file"]))
+    if outcome == R.ENDPOINT_ERROR:
+        code, branch = None, R.ENDPOINT_ERROR
+    models, settings = pi_config(cfg)
+    record = {
+        "kind": "agent-attempt", "record_schema": A.AGENT_RECORD_SCHEMA, "harness_version": A.HARNESS_VERSION,
+        "attempt_id": attempt_id, "role": ROLE, "role_slug": slug, "model": model, "task": task, "language": language,
+        "rung": rung, "repeat": repeat, "seed": seed, "trusted": TR.flag(trusted_table, task, rung, language),
+        "endpoint": cfg.base_url.rstrip("/") + "/chat/completions", "pin": cfg.pins.get(model),
+        "limits": limits, "tools": list(TOOLS[ROLE]), "extensions": list(EXTENSIONS), "pi_version": pi_version(),
+        "agent_version": versions["agent_version"],
+        "settings": {"models": models, "settings": settings, "max_tokens": cfg.max_tokens,
+                     "temperature_sent": cfg.temperature, "thinking_control_sent": False},
+        "command": pi_command("")[:-1],
+        "prompt": pr["prompt"], "prompt_sha256": pr["prompt_sha256"], "template": pr["template"],
+        "template_sha256": pr["template_sha256"], "languages_sha256": pr["languages_sha256"],
+        "spec_sha256": pr["spec_sha256"],
+        "versions": dict(versions, test_version=tcfg.get("tests_version")), "fingerprint": fp,
+        "outcome": outcome, "capped": outcome == "capped", "cap_limit": cap_limit,
+        "finish_reason": events.stop_reason,
+        "error": scrub(events.error_message),
+        "turns": min(events.turns, limits["turns"]), "tool_calls": events.tool_calls,
+        "tool_log": scrub(events.tool_log), "final_text": scrub(events.final_text),
+        "requests": relay.requests, "refusals": scrub(relay.refusals),
+        "upstream_errors": scrub(relay.upstream_errors),
+        "ledger": os.path.basename(ledger) if requests or relay.refusals else None,
+        "tokens": tokens, "billing": cfg.billing, "cost": cost,
+        "provider": {"pinned": cfg.pins.get(model), "served": served},
+        "wall_s": round(wall_s, 3), "lookup_wait_s": round(lookup_s, 3),
+        "agent_exit": status, "stderr_tail": stderr,
+        "extraction": {"rule_version": X.EXTRACT_VERSION, "status": "ok" if code is not None else "no-code",
+                       "branch": branch, "code": code},
+        "code": code, "started_utc": started, "finished_utc": finished,
+    }
+    return redact(well_formed(record))         # in this order: the key is taken out of what is written
+
+
+def ledger_path(rec_path):
+    return rec_path[:-len(".json")] + ".ledger.jsonl"
+
+
+def set_aside(rec_path):
+    """Renames the record, grade and ledger of an attempt to .void-<n>. The ledger still counts in the budget.
+    The record goes last, so that an interrupted rename is finished by the next --rerun-void."""
+    stem = rec_path[:-len(".json")]
+    suffixes = (".ledger.jsonl", ".grade.json", ".json")
+    n = 1
+    while any(os.path.lexists("%s.void-%d%s" % (stem, n, s)) for s in suffixes):
+        n += 1
+    for suffix in suffixes:
+        if os.path.lexists(stem + suffix):
+            os.rename(stem + suffix, "%s.void-%d%s" % (stem, n, suffix))
+
+
+def grade_one(cfg, tcfg, rec, rec_path):
+    """Grade the copied program in a fresh no-network container (run.py's grade_attempt)."""
+    if rec["outcome"] == R.ENDPOINT_ERROR:
+        return R.write_grade(rec_path, rec, R.not_graded(R.ENDPOINT_ERROR))
+    if rec["extraction"]["status"] != "ok" or rec.get("code") is None:
+        return R.write_grade(rec_path, rec, R.not_graded("extraction-" + rec["extraction"]["status"]))
+    work = os.path.join(cfg.archive, ".work", rec["attempt_id"], "grade")     # not the folder the agent wrote in
+    remove_tree(work)
+    grade = R.grade_attempt(cfg, rec["task"], tcfg, rec["language"], rec["rung"], rec["code"], work)
+    remove_tree(os.path.join(work, "build"))
+    return R.write_grade(rec_path, rec, well_formed(grade))
+
+
+# -- the invocation ---------------------------------------------------------------------------------------------------------
+
+def preflight(cfg, tasks, versions):
+    """False, after saying why, if a record of these models is corrupt or was made with other settings; as run.py's."""
+    different, names, factors = 0, set(), set()
+    for model in cfg.models:
+        for path in R.stored_records(os.path.join(cfg.archive, role_slug(model))):
+            try:
+                rec = A.load_verified(path)
+                old, task = rec["fingerprint"], rec["task"]
+                where = (rec["language"], rec["rung"], rec["repeat"], versions)
+            except (ValueError, KeyError, TypeError):
+                print("ABORT: corrupt record %s (it is never overwritten; move it aside)" % path, file=sys.stderr)
+                return False
+            tcfg = tasks.get(task)
+            try:
+                new = fingerprint(cfg, model, tcfg, *where)
+            except (OSError, ValueError, KeyError):         # the prompt can no longer be built, so it is not the same
+                new = fingerprint(cfg, model, None, *where)
+                new["test_version"] = tcfg.get("tests_version")
+            if tcfg is None:
+                del new["prompt_sha256"], new["test_version"]
+            differing = {k for k in new if k not in old or old[k] != new[k]}
+            if differing:
+                different += 1
+                names |= differing
+                if "machine_factor" in differing:
+                    factors.add(str(old.get("machine_factor")))
+    if different:
+        note = ("; machine_factor recorded %s, now %s" % (", ".join(sorted(factors)), versions["machine_factor"])
+                if factors else "")
+        print("resume: %d records were made with other settings (differing: %s%s); use another --archive or move them aside"
+              % (different, ", ".join(sorted(names)), note), file=sys.stderr)
+    return not different
+
+
+def run_model(cfg, model, tasks, versions, trusted_table, money):
+    """All attempts of one model. Returns the exit code."""
+    slug = role_slug(model)
+    done, skipped, regraded, errors, consecutive = [], [], [], 0, 0
+    capped_out = False
+
+    def finish(code):
+        summ = A.seal({"kind": "run-summary", "harness_version": A.HARNESS_VERSION, "model": model, "role": ROLE,
+                       "finished_utc": R.utc_now(), "attempted": done, "skipped": skipped, "grade_only": regraded,
+                       "errors": errors, "exit": code,
+                       "versions": dict(versions, test_versions={t: tasks[t].get("tests_version") for t in cfg.tasks})})
+        A.write_json_atomic(os.path.join(cfg.archive, slug, "run-%s.json" % R.file_stamp()), summ)
+        print("done: %d attempted, %d skipped, %d grade-only, %d errors" % (len(done), len(skipped), len(regraded), errors))
+        return code
+
+    for task, language, rung, repeat in R.matrix(cfg, tasks):
+        tcfg = tasks[task]
+        rec_path = A.record_path(cfg.archive, slug, task, language, rung, repeat)
+        aid = A.attempt_id(slug, task, language, rung, repeat)
+        rerun = False
+        if os.path.exists(rec_path):
+            try:
+                rec = A.load_verified(rec_path)
+            except ValueError as exc:
+                print("ABORT: %s (corrupt record is never overwritten; move it aside)" % exc, file=sys.stderr)
+                return 2
+            rerun = cfg.rerun_void and rec["outcome"] == R.ENDPOINT_ERROR
+            if not rerun:
+                if not os.path.exists(A.grade_path(rec_path)) and (rec["outcome"] == R.ENDPOINT_ERROR
+                                                                   or not cfg.no_grade):
+                    if not R.run_gate(cfg.gate_cmd):
+                        print("ABORT: gate failed before grading %s" % aid, file=sys.stderr)
+                        return 3
+                    grade = grade_one(cfg, tcfg, rec, rec_path)
+                    regraded.append(aid)
+                    print("%s grade-only %s" % (aid, grade.get("status")))
+                else:
+                    skipped.append(aid)
+                    print("%s skip (record exists)" % aid)
+                continue
+        if not money.may_send():
+            capped_out = True
+            print("%s not sent (cost cap reached)" % aid)
+            continue
+        if not R.run_gate(cfg.gate_cmd):
+            print("ABORT: gate command failed before %s; nothing written for it" % aid, file=sys.stderr)
+            return 3
+        left = running_agents()             # one may still be writing in a folder that is about to be removed
+        if left is None or left:
+            print("ABORT: %s before %s; nothing written for it" % (
+                "podman cannot list the containers" if left is None else
+                "an agent container is still running (%s; stop it, or wait for the other run)" % ", ".join(left), aid),
+                file=sys.stderr)
+            return 3
+        if rerun or os.path.lexists(ledger_path(rec_path)):     # a ledger with no record: a run that was cut off
+            set_aside(rec_path)
+        try:
+            rec = run_attempt(cfg, tcfg, model, task, language, rung, repeat, versions, trusted_table, money, rec_path)
+        except NotStarted as exc:
+            print("ABORT: the agent did not start for %s (no record written): %s" % (aid, exc), file=sys.stderr)
+            return finish(3)
+        A.write_record(rec_path, rec)
+        rec = A.load_verified(rec_path)
+        print("%s %s%s turns=%d wall=%ss program=%s" % (aid, rec["outcome"],
+                                                        "/" + rec["cap_limit"] if rec["capped"] else "",
+                                                        rec["turns"], rec["wall_s"], rec["extraction"]["branch"]))
+        done.append(aid)
+        if rec["outcome"] == R.ENDPOINT_ERROR:
+            errors += 1
+            consecutive += 1
+            grade_one(cfg, tcfg, rec, rec_path)
+        else:
+            consecutive = 0
+            if not cfg.no_grade:
+                g = grade_one(cfg, tcfg, rec, rec_path)
+                print("%s grade %s%s" % (aid, g.get("status"),
+                                         "" if g.get("status") != "graded" else (" pass" if g["all_pass"] else " fail")))
+        if money.unknown:
+            print("cost unknown for a request in %s: check it on the provider's account; the next run stops until the "
+                  "ledger holds the cost or has been moved out of the archive" % money.unknown, file=sys.stderr)
+            return finish(6)
+        if consecutive >= cfg.max_consecutive_errors:
+            print("ABORT: %d consecutive endpoint errors" % consecutive, file=sys.stderr)
+            return finish(5)
+    return finish(6 if capped_out else 0)
+
+
+def parse_args(argv):
+    """The options as typed; names and meanings are run.py's. One that a run file may hold is None until resolved."""
+    if any(a == "--api-key" or a.startswith("--api-key=") for a in argv):
+        raise R.UsageError("--api-key was removed; put the key in a key file (see harness/README.md)")
+    ap = R.Parser(prog="agent_run.py", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter,
+                  allow_abbrev=False)
+    for name in ("--run-file", "--base-url", "--model", "--tasks", "--languages", "--rungs", "--gate-cmd"):
+        ap.add_argument(name, default=None)
+    ap.add_argument("--billing", default=None, choices=CF.BILLING)
+    for name, kind in (("--repeats", int), ("--seed-base", int), ("--max-tokens", int), ("--temperature", float),
+                       ("--budget-usd", float), ("--sandbox-mem-mb", int), ("--sandbox-cpus", float)):
+        ap.add_argument(name, type=kind, default=None)
+    ap.add_argument("--archive", default=DEFAULT_ARCHIVE, help="archive root (default results-agent/)")
+    ap.add_argument("--tasks-file", default=P.TASKS_PATH)
+    ap.add_argument("--no-grade", action="store_true")
+    ap.add_argument("--limits-json", default=R.DEFAULT_LIMITS)
+    ap.add_argument("--machine-factor", type=float, default=1.0)
+    ap.add_argument("--tests-list", default=None)
+    ap.add_argument("--trusted-json", default=R.DEFAULT_TRUSTED)
+    ap.add_argument("--compile-timeout-s", type=float, default=120.0)
+    ap.add_argument("--max-consecutive-errors", type=int, default=3)
+    ap.add_argument("--rerun-void", action="store_true", help="run again the attempts that ended in an endpoint error")
+    ap.add_argument("--dry-run", action="store_true", help="print the matrix and recorded spend; no network, no gate")
+    cfg = ap.parse_args(argv)
+    cfg.cap_s = None            # config.resolve fills it; an agent run's wall limit is the role's wall_s
+    try:
+        for name, item in (("tasks", str), ("languages", str), ("rungs", int)):
+            value = getattr(cfg, name)
+            if value is not None:
+                setattr(cfg, name, [item(t) for t in value.split(",") if t])
+    except ValueError:
+        raise R.UsageError("bad value for --rungs") from None
+    if cfg.tests_list is None and os.path.abspath(cfg.tasks_file) == P.TASKS_PATH:
+        cfg.tests_list = R.DEFAULT_TESTS_LIST
+    return cfg
+
+
+def dry_run(cfg, tasks):
+    attempts = recorded = 0
+    for model in cfg.models:
+        for task, language, rung, repeat in R.matrix(cfg, tasks):
+            pr = build_prompt(tasks[task], rung, language, cfg.agent["command_s"])
+            exists = os.path.exists(A.record_path(cfg.archive, role_slug(model), task, language, rung, repeat))
+            print("%s prompt=%s exists=%s" % (A.attempt_id(role_slug(model), task, language, rung, repeat),
+                                              pr["prompt_sha256"][:12], exists))
+            attempts += 1
+            recorded += exists
+    if cfg.billing == "per-request":
+        known, unknown = recorded_costs(cfg.archive)
+        budget = "%s, recorded spend: %.6g USD" % (
+            "cap not set" if cfg.budget_usd is None else "cap %.6g USD" % cfg.budget_usd, math.fsum(known))
+        if unknown:
+            budget += " known, plus %d of unknown cost" % len(unknown)
+    else:
+        budget = "none (billing %s)" % cfg.billing
+    limits = agent_limits(cfg)
+    print("models: %d, attempts: %d (%d recorded, %d to run), limits: %d turns, %g s, budget: %s"
+          % (len(cfg.models), attempts, recorded, attempts - recorded, limits["turns"], limits["wall_s"], budget))
+
+
+def main(argv=None):
+    try:
+        cfg = parse_args(argv if argv is not None else sys.argv[1:])
+        R.configure(cfg)
+        cfg.agent = CF.agent_settings(CF.load_run_file(cfg.run_file) if cfg.run_file is not None else None)
+    except R.UsageError as exc:
+        print("usage: %s" % exc, file=sys.stderr)
+        return 2
+    except CF.ConfigError as exc:
+        print("config: %s" % exc, file=sys.stderr)
+        return 2
+    try:
+        C.check_endpoint(cfg.base_url, cfg.api_key)
+    except ValueError as exc:
+        print("endpoint: %s" % exc, file=sys.stderr)
+        return 2
+    if cfg.billing != "per-request" and cfg.budget_usd is not None:
+        print("budget given but not used: billing is %s" % cfg.billing)
+    tasks = P.load_tasks(cfg.tasks_file)
+    langs = P.load_languages()
+    for t in cfg.tasks:
+        if t not in tasks:
+            print("unknown task %s" % t, file=sys.stderr)
+            return 2
+    for l in cfg.languages:
+        if l not in langs:
+            print("unknown language %s" % l, file=sys.stderr)
+            return 2
+    try:
+        trusted_table = TR.load(cfg.trusted_json)
+    except (OSError, ValueError) as exc:
+        print("trusted table: %s" % exc, file=sys.stderr)
+        return 2
+    if cfg.tests_list and not cfg.dry_run and not cfg.no_grade:
+        try:
+            folders = {os.path.basename(tasks[t]["tests_dir"]) for t in cfg.tasks}
+            roots = {os.path.dirname(tasks[t]["tests_dir"]) for t in cfg.tasks}
+            listing = testfiles.load_list(cfg.tests_list)
+            testfiles.check_versions(listing, {os.path.basename(t["tests_dir"]): t.get("tests_version") for t in tasks.values()})
+            for root in roots:
+                testfiles.verify(listing, root, folders)
+        except (OSError, ValueError) as exc:
+            print("test files: %s (download them with harness/tools/fetch_tests)" % exc, file=sys.stderr)
+            return 2
+    cfg.archive = os.path.abspath(cfg.archive)
+    if cfg.dry_run:
+        dry_run(cfg, tasks)
+        return 0
+    try:
+        versions = dict(R.run_versions(cfg), agent_version=agent_version())
+    except (OSError, subprocess.CalledProcessError):
+        print("cannot work out the container versions", file=sys.stderr)
+        return 2
+    if not preflight(cfg, tasks, versions):
+        return 2
+    money = R.Money(cfg)
+    if money.counts:
+        code = add_recorded_costs(cfg, money)
+        if code:
+            return code
+    failure = 0
+    for model in cfg.models:
+        code = run_model(cfg, model, tasks, versions, trusted_table, money)
+        if code in (2, 3) or money.unknown:
+            return code
+        if code != 6:
+            failure = failure or code
+    if money.refused:
+        print("cost cap reached: %.6g USD spent of %.6g; nothing more was sent" % (money.spent(), money.cap), file=sys.stderr)
+        return 6
+    return failure
+
+
+def _terminated(signum, frame):
+    raise KeyboardInterrupt      # so that the container is stopped and the relay closed on the way out
+
+
+if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, _terminated)
+    signal.signal(signal.SIGHUP, _terminated)
+    sys.exit(main())

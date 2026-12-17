@@ -4,7 +4,8 @@
     harness/tools/report [RESULTS_DIR]
 
 RESULTS_DIR is the --archive of run.py (default results/ in the repository). The report is Markdown on stdout; see
-harness/README.md for what counts. Exit status: 0 report printed, 2 bad folder, no records or a corrupt record.
+harness/README.md for what counts. The archive of agent_run.py (results-agent/) is read the same way, one row for each
+role and model. Exit status: 0 report printed, 2 bad folder, no records or a corrupt record.
 """
 
 import argparse
@@ -26,6 +27,10 @@ import run as R         # noqa: E402
 NOT_COUNTED_BILLING = {"free": "free", "time": "time-billed"}
 FINGERPRINT_FIELDS = ("url", "max_tokens", "temperature", "extra_body", "cap_s", "limits_sha256",
                       "container_version", "machine_factor")     # model and provider may differ
+# Further settings in the fingerprint of an agent record (agent_run.py).
+AGENT_FINGERPRINT_FIELDS = ("turns", "command_s", "disk_mb", "context_window", "tools", "pi_settings_sha256",
+                            "agent_version")
+AGENT_KIND = "agent-attempt"
 FIGURES = ["passed", "tests", "median s", "total s", "cost"]
 
 
@@ -41,8 +46,8 @@ def load(path):
 
 
 def row_name(record):
-    """What identifies a row of the tables."""
-    return record["model"]
+    """What identifies a row of the tables: the model, or for an agent run its role and model."""
+    return record["role_slug"] if record.get("kind") == AGENT_KIND else record["model"]
 
 
 def read_attempt(path):
@@ -136,11 +141,20 @@ def figures(attempts, expected):
     if not n:
         return ["0/%s" % fraction(0, expected), "-", "-", "-", "-"]
     passed = sum(a["passed"] for a in counted)
-    times = [a["rec"]["wall_s"] for a in counted]
     return ["%d/%s %.1f%%" % (passed, fraction(n, expected), 100 * passed / n),
             "%.1f%%" % (100 * math.fsum(a["share"] for a in counted) / n),
-            "%.0f" % statistics.median(times), "%.0f" % math.fsum(times),
+            *time_texts([a["rec"]["wall_s"] for a in counted]),
             cost_text([a["rec"] for a in counted])]
+
+
+def time_texts(times):
+    """The median and total cells. A time that is null is left out of both and the total says so."""
+    known = [t for t in times if t is not None]
+    if not known:
+        return ["-", "-"]
+    unknown = len(times) - len(known)
+    total = "%.0f" % math.fsum(known)
+    return ["%.0f" % statistics.median(known), ">=%s (%d unknown)" % (total, unknown) if unknown else total]
 
 
 def table(title, header, rows):
@@ -171,7 +185,7 @@ def settings_of(a):
     fp = rec.get("fingerprint")
     if fp is None:
         return
-    for field in FINGERPRINT_FIELDS:
+    for field in FINGERPRINT_FIELDS + (AGENT_FINGERPRINT_FIELDS if rec.get("kind") == AGENT_KIND else ()):
         yield field, "", fp.get(field)
     seed = fp.get("seed")
     yield "seed_base", "", seed - repeat if isinstance(seed, int) else None
@@ -193,7 +207,7 @@ def settings_lines(models):
                 shown = value if isinstance(value, str) else full
                 if field == "url":          # it may name a private host, so only its hash is ever shown
                     shown = hashlib.sha256(full.encode()).hexdigest()
-                if field in ("url", "container_version") or field.endswith("sha256"):
+                if field in ("url", "container_version", "agent_version") or field.endswith("sha256"):
                     shown = shown[:12]
                 seen.setdefault((field, scope), {}).setdefault(name, {})[full] = shown
     lines = []

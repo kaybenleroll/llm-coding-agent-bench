@@ -6,6 +6,7 @@ import re
 
 HARNESS_VERSION = "2"
 RECORD_SCHEMA = 3
+AGENT_RECORD_SCHEMA = 1     # the records of agent_run.py
 CHECKSUM_FIELD = "record_sha256"
 
 
