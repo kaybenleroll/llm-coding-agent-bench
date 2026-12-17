@@ -34,7 +34,7 @@ class Base(unittest.TestCase):
         return A.record_path(self.dir, model, task, language, level, repeat)
 
     def attempt(self, model="alder", task="graph", level=0, language="go", repeat=1, passed=4, grade="graded",
-                wall_s=10, billing="per-request", usd=0.01, fingerprint=(), grader="3", **more):
+                wall_s=10, billing="per-request", usd=0.01, fingerprint=(), grader="3", folder=None, **more):
         """A record and its grade. passed is out of 4 tests; grade is a status, a not-graded reason or None."""
         cost = {"usd": usd, "source": "usage" if usd is not None else "unknown"}
         if billing != "per-request":
@@ -47,7 +47,7 @@ class Base(unittest.TestCase):
         rec = A.seal(dict({"kind": "attempt", "harness_version": "2", "model": model, "task": task, "rung": level,
                            "language": language, "repeat": repeat, "trusted": "yes", "outcome": "ok", "capped": False,
                            "wall_s": wall_s, "billing": billing, "cost": cost, "fingerprint": None if fingerprint is None else fp}, **more))
-        path = self.path(model, task, level, language, repeat)
+        path = self.path(folder or model, task, level, language, repeat)
         A.write_json_atomic(path, rec)
         if grade is None:
             return path
@@ -61,6 +61,14 @@ class Base(unittest.TestCase):
             made.update(status="not-graded", reason=grade)
         A.write_record(A.grade_path(path), made)
         return path
+
+    def agent(self, model="alder", role="worker", task="graph", level=0, language="go", repeat=1, folder=None, **kw):
+        """A record of agent_run.py and its grade, in the folder of its role and model."""
+        slug = "%s__%s" % (role, model)
+        fp = dict({"turns": 100, "command_s": 120, "disk_mb": 512, "context_window": 128000, "tools": ["read"],
+                   "pi_settings_sha256": "d" * 64, "agent_version": "e" * 64}, **kw.pop("fingerprint", {}))
+        return self.attempt(model, task, level, language, repeat, fingerprint=fp, folder=folder or slug,
+                            kind="agent-attempt", role=role, role_slug=slug, **kw)
 
     def warmup(self, model, billing="per-request", usd=0.5, name="warmup-1.json"):
         A.write_record(os.path.join(self.dir, A.slug(model), name),
@@ -123,6 +131,46 @@ class Tables(Base):
         out = self.report()
         self.assertIn("2 of 4 grid attempts are on combinations marked untrusted.", out)
         self.assertIn("| alder | 4/4 100.0% |", out)
+
+
+class Agents(Base):
+    def test_a_row_for_each_role_and_model_apart_from_single_shot(self):
+        self.attempt("alder")
+        self.agent("alder", wall_s=30)
+        self.agent("alder", repeat=2, wall_s=50, passed=1, capped=True, outcome="capped", cap_limit="turns")
+        self.agent("alder", repeat=3, grade="extraction-no-code", outcome="agent-crash")
+        self.agent("alder", repeat=4, outcome="endpoint-error", grade="endpoint-error", usd=0.04)
+        self.agent("alder", "planner")
+        out = self.report()
+        self.assertEqual(self.section("Coverage", out)[1:], [
+            "| alder | 1* | 3 | 0 | 0 | 0 | 0 | $0.0000 |",
+            "| planner__alder | 1* | 3 | 0 | 0 | 0 | 0 | $0.0000 |",
+            "| worker__alder | 3* | 0 | 1 | 0 | 1 | 1 | $0.0400 |"])
+        self.assertIn("| worker__alder | 1/3* 33.3% | 41.7% | 30 | 90 | $0.0300 |", out)
+
+    def test_a_second_record_of_one_role_model_and_attempt_is_refused(self):
+        self.agent("alder")
+        self.agent("alder", folder="copy")
+        done = self.tool()
+        self.assertEqual(done.returncode, 2, done.stdout)
+        self.assertIn("a second record", done.stderr)
+
+    def test_a_null_wall_time(self):
+        self.agent("alder", wall_s=None)
+        self.agent("birch", wall_s=None)
+        self.agent("birch", repeat=2, wall_s=7)
+        out = self.report()
+        self.assertIn("| worker__alder | 1/1* 100.0% | 100.0% | - | - | $0.0100 |", out)
+        self.assertIn("| worker__birch | 2/2 100.0% | 100.0% | 7 | >=7 (1 unknown) | $0.0200 |", out)
+
+    def test_the_agent_settings_that_differ_are_named(self):
+        self.agent("alder")
+        self.agent("birch")
+        self.assertNotIn("Settings differ", self.report())
+        self.agent("birch", fingerprint={"turns": 5, "agent_version": "f" * 64})
+        out = self.report()
+        self.assertIn("Settings differ: agent_version (worker__alder: %s; worker__birch: %s)" % ("e" * 12, "f" * 12), out)
+        self.assertIn("Settings differ: turns (worker__alder: 100; worker__birch: 5)", out)
 
 
 class Cost(Base):

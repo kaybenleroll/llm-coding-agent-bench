@@ -29,17 +29,18 @@ Run from the repo root:
     python3 -m unittest discover -s harness/tests -p 'test_pre_merge_check.py'
     python3 -m unittest discover -s harness/tests -p 'test_report.py'
     python3 -m unittest discover -s harness/tests -p 'test_relay.py'
+    python3 -m unittest discover -s harness/tests -p 'test_agent_run.py'
 
-Every commit leaves these seven fast tests green. CI uses public gitleaks rules only.
+Every commit leaves these eight fast tests green. CI uses public gitleaks rules only.
 
 Other tests in `harness/tests/`:
 
 - `test_timing.py` takes about 7 minutes. It is opt-in: `pre_merge_check --full` runs it. Run it when a change touches timing or limits.
 - `test_containers.py` needs podman and the built images for some tests (they skip without them). Run it when a change touches `containers/`.
-- `test_agent_containers.py` needs podman and the built agent images for its image classes (they skip without them; `FileTests` still run). Run it when a change touches `containers/agent/` or `harness/relay.py`.
+- `test_agent_containers.py` needs podman and the built agent images for its image classes (they skip without them; `FileTests` still run); its end-to-end class also needs the T1 test files. Run it when a change touches `containers/agent/`, `harness/relay.py` or `harness/agent_run.py`.
 - `test_secret_check.py` needs real git and gitleaks. Run it when a change touches the pre-push hook or `check_text`.
 
-`test_containers.py`, `test_agent_containers.py` and `test_secret_check.py` are not part of `pre_merge_check` and do not count toward the merge gate. `pre_merge_check` itself runs `test_trusted`, `test_testfiles`, `test_grade`, `test_harness`, `test_report` and `test_relay`; `test_pre_merge_check` is for changes to that tool.
+`test_containers.py`, `test_agent_containers.py` and `test_secret_check.py` are not part of `pre_merge_check` and do not count toward the merge gate. `pre_merge_check` itself runs `test_trusted`, `test_testfiles`, `test_grade`, `test_harness`, `test_report`, `test_relay` and `test_agent_run`; `test_pre_merge_check` is for changes to that tool.
 
 ## Pull requests
 

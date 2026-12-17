@@ -41,13 +41,24 @@ NUMBERS = {
     "compile_timeout_s": ((int, float), lambda v: 0 < v < math.inf, "a number above 0"),
 }
 
+# The agent runs (agent_run.py) read the run file's "agent" object; run.py ignores it. The role limits are the plan's.
+AGENT_DEFAULTS = {"context_window": 128000, "command_s": 120, "disk_mb": 512,
+                  "roles": {"worker": {"turns": 100, "wall_s": 3600}}}
+AGENT_NUMBERS = {
+    "context_window": ((int,), lambda v: v >= 1, "a whole number, at least 1"),
+    "command_s": ((int,), lambda v: 1 <= v <= 86400, "a whole number from 1 to 86400"),
+    "disk_mb": ((int,), lambda v: 1 <= v <= 1000000, "a whole number from 1 to 1000000"),
+    "turns": ((int,), lambda v: 1 <= v <= 10000, "a whole number from 1 to 10000"),
+    "wall_s": ((int, float), lambda v: 0 < v <= 86400, "a number above 0 and at most 86400"),
+}
+
 
 class ConfigError(ValueError):
     pass
 
 
-def check_number(name, value):
-    types, good, must = NUMBERS[name]
+def check_number(name, value, table=NUMBERS):
+    types, good, must = table[name]
     # the range test comes first: it is False for nan, and it keeps a huge int away from isfinite
     if type(value) not in types or not good(value) or (type(value) is float and not math.isfinite(value)):
         raise ConfigError("%s must be %s" % (name, must))
@@ -120,9 +131,11 @@ def load_run_file(path):
     data = _load(path, "run file")
     lists = ("models", "tasks", "languages", "rungs")
     _fields(data, ("endpoint", "models", "tasks", "languages", "rungs", "repeats", "max_tokens", "temperature",
-                   "seed_base", "cap_s", "provider", "budget_usd"), "run file")
+                   "seed_base", "cap_s", "provider", "budget_usd", "agent"), "run file")
     for name, value in data.items():
-        if name == "endpoint":
+        if name == "agent":
+            _agent(value)
+        elif name == "endpoint":
             if isinstance(value, str) and value:
                 continue
             _endpoint(value, ("base_url", "billing", "key"), "run file endpoint")
@@ -144,6 +157,28 @@ def load_run_file(path):
         else:
             check_number(name, value)
     return data
+
+
+def _agent(obj):
+    _fields(obj, ("context_window", "command_s", "disk_mb", "roles"), "run file agent")
+    for name, value in obj.items():
+        if name != "roles":
+            check_number(name, value, AGENT_NUMBERS)
+    roles = obj.get("roles", {})
+    _fields(roles, tuple(AGENT_DEFAULTS["roles"]), "run file agent roles")
+    for role in roles.values():
+        _fields(role, ("turns", "wall_s"), "run file agent role")
+        for name, value in role.items():
+            check_number(name, value, AGENT_NUMBERS)
+
+
+def agent_settings(run_file):
+    """The "agent" object of a checked run file (or None), filled in with AGENT_DEFAULTS."""
+    given = (run_file or {}).get("agent", {})
+    out = {name: given.get(name, default) for name, default in AGENT_DEFAULTS.items() if name != "roles"}
+    out["roles"] = {name: dict(default, **given.get("roles", {}).get(name, {}))
+                    for name, default in AGENT_DEFAULTS["roles"].items()}
+    return out
 
 
 def read_key(name):

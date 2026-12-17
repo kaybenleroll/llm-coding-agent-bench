@@ -189,7 +189,7 @@ class MockServer:
                         timings = dict(timings, **{auth: 1})
                     if echo == "usage":
                         usage = dict(usage, echo=[auth])
-                    finish = "tool_calls" if "tool_calls" in step else "stop"
+                    finish = step.get("finish", "tool_calls" if "tool_calls" in step else "stop")
                     send(chunk({}, auth if echo == "finish_reason" else finish, timings=timings))
                     if "cost" in step:
                         usage = dict(usage, cost=step["cost"])

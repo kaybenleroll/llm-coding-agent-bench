@@ -27,4 +27,5 @@ node_modules/
 
 # Run outputs
 results/
+results-agent/
 archive/

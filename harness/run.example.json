@@ -1,3 +1,4 @@
 {"endpoint": "openrouter", "models": ["AUTHOR/MODEL"], "provider": "PROVIDER-SLUG", "budget_usd": 1.0,
  "tasks": ["recurrence"], "languages": ["python"], "rungs": [0], "repeats": 1,
- "max_tokens": 32768, "temperature": 0.0, "seed_base": 1000, "cap_s": 1200}
+ "max_tokens": 32768, "temperature": 0.0, "seed_base": 1000, "cap_s": 1200,
+ "agent": {"context_window": 128000, "command_s": 120, "disk_mb": 512, "roles": {"worker": {"turns": 100, "wall_s": 3600}}}}

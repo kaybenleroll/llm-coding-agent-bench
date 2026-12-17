@@ -1,0 +1,23 @@
+Language: {language_name}.
+
+{task_text}
+
+## Environment
+
+You work in the current folder. There is no network and nothing can be installed.
+Toolchain: {toolchain}.
+{build_run}
+Installed packages: {packages}.
+{also_installed}
+To build and run in this folder as the marker does:
+
+    {build_command}
+
+Each command is stopped after {command_s} seconds.
+
+## Files
+
+{files}
+## What is marked
+
+Write your solution as one source file named `{entry_file}` in the current folder. Only that file is marked: it is copied on its own into a clean container and built and run as described above, and its output is compared byte for byte with the expected output. Every other file is ignored.

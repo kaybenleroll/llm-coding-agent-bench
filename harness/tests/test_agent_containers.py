@@ -4,6 +4,7 @@ Run: python3 -m unittest discover -s harness/tests -p 'test_agent_containers.py'
 FileTests need only the files in the repository. The others need podman and the images of the current
 agent version (containers/agent/build); without them they are skipped. The model is a fake one on this
 machine: Pi in the container -> forwarder -> unix socket -> harness/relay.py -> mock server.
+EndToEndTests run harness/agent_run.py itself on task T1, and also need its test files (harness/tools/fetch_tests).
 Work goes to .scratch/ac/ (short names: a unix socket path holds at most 107 bytes)."""
 import argparse
 import hashlib
@@ -13,6 +14,7 @@ import pwd
 import re
 import shlex
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -24,6 +26,8 @@ HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[1]
 sys.path.insert(0, str(HERE.parent))
 sys.path.insert(0, str(HERE))
+import agent_run as AR   # noqa: E402
+import archive as A      # noqa: E402
 import relay as RL       # noqa: E402
 import run as R          # noqa: E402
 from mock_server import MockServer   # noqa: E402
@@ -393,6 +397,116 @@ class LimitTests(Images):
         result = self.shell("sleep 60", options=("--backstop-s", 3))
         self.assertEqual(result.returncode, 255)
         self.assertLess(time.monotonic() - began, 30)
+
+
+class EndToEndTests(Images):
+    """harness/agent_run.py against the fake model: relay, container, grading, records, resume and the report. The
+    programs are the smoke programs, so the marking of task T1 runs and fails them."""
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        if not any((REPO / "tests" / "T1").glob("r0_*.in")):
+            raise unittest.SkipTest("run harness/tools/fetch_tests first: no test files for T1")
+
+    @staticmethod
+    def command(mock, base, language, *extra):
+        return [sys.executable, "-I", str(REPO / "harness" / "agent_run.py"), "--base-url", mock.base_url,
+                "--billing", "free", "--model", "m/1", "--tasks", "recurrence", "--languages", language, "--rungs", "0",
+                "--repeats", "1", "--archive", str(base / "a"), *extra]
+
+    def agent_run(self, mock, base, language, *extra):
+        done = subprocess.run(self.command(mock, base, language, *extra), capture_output=True, text=True, timeout=1800,
+                              stdin=subprocess.DEVNULL)
+        self.assertEqual(done.returncode, 0, done.stdout[-4000:] + done.stderr[-4000:])
+        return done.stdout
+
+    @staticmethod
+    def record(base, language, suffix=".json"):
+        return A.load_verified(str(base / "a" / "worker__m_1" / "recurrence" / language / ("r0_rep1" + suffix)))
+
+    def assert_no_container(self, pid=r"\d+"):
+        names = subprocess.run(["podman", "ps", "-a", "--external", "--format", "{{.Names}}"], capture_output=True,
+                               text=True, check=True).stdout.split()
+        self.assertEqual([n for n in names if re.match(rf"coding-agent-run-{pid}-", n)], [])
+
+    def test_t1_in_every_language_gives_records_ledgers_grades_and_a_report_row(self):
+        base = folder(self)
+        entries = json.loads((REPO / "harness" / "languages.json").read_text())
+        with MockServer() as mock:
+            for language in LANGUAGES:
+                with self.subTest(language):
+                    entry = entries[language]["entry_file"]
+                    program = (SMOKE / language / entry).read_text()
+                    build = AR.BUILD_COMMANDS[language].format(entry_file=entry)    # the one the prompt states
+                    mock.turns = [call("write", path=entry, content=program),
+                                  call("bash", command=f"printf '1 2 3\\n10 -5\\n' | ( {build} )"),
+                                  {"content": "done"}]
+                    self.agent_run(mock, base, language)
+                    output = self.results(mock.requests[-1:])[-1]             # of the bash call
+                    self.assertRegex(output, r"(\A|\n)11\n\Z")
+                    rec = self.record(base, language)
+                    self.assertEqual((rec["outcome"], rec["capped"], rec["turns"], rec["code"]),
+                                     ("ok", False, 3, program))
+                    self.assertEqual([(t["name"], t["is_error"]) for t in rec["tool_log"]],
+                                     [("write", False), ("bash", False)])
+                    ledger = base / "a" / "worker__m_1" / "recurrence" / language / "r0_rep1.ledger.jsonl"
+                    lines = [json.loads(line) for line in ledger.read_text().splitlines()]
+                    self.assertEqual(sum(line["event"] == "end" for line in lines), 3)
+                    grade = self.record(base, language, ".grade.json")
+                    self.assertEqual((grade["status"], grade["attempt_record_sha256"]),
+                                     ("graded", rec["record_sha256"]))
+                    self.assertNotIn("compile-error", [t["status"] for t in grade["tests"]])
+            sent = len(mock.requests)
+            out = self.agent_run(mock, base, ",".join(LANGUAGES))
+            self.assertEqual(out.count("skip (record exists)"), len(LANGUAGES), out)
+            self.assertEqual(len(mock.requests), sent)
+        report = subprocess.run([str(REPO / "harness" / "tools" / "report"), str(base / "a")], capture_output=True,
+                                text=True)
+        self.assertEqual(report.returncode, 0, report.stderr)
+        self.assertIn("| worker__m_1 | 6 | 0 | 0 | 0 | 0 | 0 |", report.stdout)
+        self.assert_no_container()
+
+    def test_the_disk_limit_ends_the_container(self):
+        base = folder(self)
+        run_file = base / "r.local.json"
+        run_file.write_text(json.dumps({"agent": {"disk_mb": 1}}))
+        with MockServer() as mock:
+            mock.turns = [call("bash", command="head -c 4000000 /dev/zero > big; sleep 100"), {"content": "done"}]
+            self.agent_run(mock, base, "python", "--run-file", str(run_file))
+        rec = self.record(base, "python")
+        self.assertEqual((rec["outcome"], rec["cap_limit"], rec["agent_exit"]), ("capped", "disk", 137))
+        self.assertLess(rec["wall_s"], 60)
+        self.assert_no_container()
+
+    def test_sigterm_leaves_no_container_and_the_attempt_runs_again(self):
+        for when, turn in (("in-a-command", call("bash", command="touch up; sleep 100")), ("in-a-request", {"stall": True})):
+            with self.subTest(when), MockServer() as mock:
+                base = folder(self, when)
+                sockets = set(Path(AR.SOCKET_ROOT).glob("*"))
+                mock.turns = [turn, {"content": "done"}]
+                running = subprocess.Popen(self.command(mock, base, "python"), stdin=subprocess.DEVNULL,
+                                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                self.addCleanup(running.kill)
+                for _ in range(600):
+                    up = any(base.glob("a/.work/*/work/up")) if when == "in-a-command" else bool(mock.requests)
+                    if up or running.poll() is not None:
+                        break
+                    time.sleep(0.1)
+                self.assertTrue(up and running.poll() is None)
+                running.send_signal(signal.SIGTERM)
+                running.communicate(timeout=90)
+                self.assertNotEqual(running.returncode, 0)
+                self.assert_no_container(running.pid)
+                self.assertEqual(set(Path(AR.SOCKET_ROOT).glob("*")), sockets)
+                cell = base / "a" / "worker__m_1" / "recurrence" / "python"
+                self.assertEqual(sorted(p.name for p in cell.iterdir()), ["r0_rep1.ledger.jsonl"])
+                events = [json.loads(line)["event"] for line in (cell / "r0_rep1.ledger.jsonl").read_text().splitlines()]
+                self.assertEqual(events.count("start"), events.count("end"))
+                mock.turns = [{"content": "done"}]
+                self.agent_run(mock, base, "python", "--no-grade")
+                self.assertEqual(self.record(base, "python")["outcome"], "ok")
+                self.assertTrue((cell / "r0_rep1.void-1.ledger.jsonl").exists())
 
 
 if __name__ == "__main__":

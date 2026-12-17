@@ -7,6 +7,7 @@ Runs one model through the tasks, one attempt at a time, and marks each program.
 | File | What it does |
 |---|---|
 | `run.py` | The run loop: prompt, request, extract the program, mark it, save the records |
+| `agent_run.py`, `relay.py`, `templates/agent_v1.txt` | [Agent runs](#agent-runs): the Pi coding agent writes the program in a container with no network, and reaches the model through the relay |
 | `config.py`, `endpoints.json`, `run.example.json` | The endpoint catalogue, the run file, key files and how they combine with the command line |
 | `prompt.py`, `templates/single_shot_v2.txt`, `languages.json` | Build the prompt from a task text and a language |
 | `tasks.json` | The task registry: text file, test folder, test version, levels, which test files each level is marked on |
@@ -31,7 +32,7 @@ A run file says what to run. Pass it with `--run-file`; its name must end `.loca
 
     {"endpoint": "local", "models": ["NAME"], "tasks": ["recurrence"], "languages": ["python"], "rungs": [0], "repeats": 1}
 
-Its fields, all optional except as said below: `endpoint`, `models` (a list), `tasks`, `languages`, `rungs` (lists), `repeats`, `max_tokens`, `temperature`, `seed_base`, `cap_s`, `provider`, `budget_usd`. A model is a name, or `{"model": "a/b", "provider": "slug"}` to override the top-level `provider`. Both files are strict JSON: unknown, repeated or wrongly typed fields, `NaN` and `Infinity` are refused. `max_tokens` and `repeats` are at least 1, rungs and `seed_base` at least 0, `cap_s` above 0 and at most 86400, `temperature` from 0 to 2, `budget_usd` above 0. The command line options get the same checks.
+Its fields, all optional except as said below: `endpoint`, `models` (a list), `tasks`, `languages`, `rungs` (lists), `repeats`, `max_tokens`, `temperature`, `seed_base`, `cap_s`, `provider`, `budget_usd`, `agent` (an object, read by [agent runs](#agent-runs) only). A model is a name, or `{"model": "a/b", "provider": "slug"}` to override the top-level `provider`. Both files are strict JSON: unknown, repeated or wrongly typed fields, `NaN` and `Infinity` are refused. `max_tokens` and `repeats` are at least 1, rungs and `seed_base` at least 0, `cap_s` above 0 and at most 86400, `temperature` from 0 to 2, `budget_usd` above 0. The command line options get the same checks.
 
 `endpoint` is a catalogue name, or an object for a server of your own that needs a key:
 
@@ -85,6 +86,44 @@ An `openrouter` endpoint needs a provider pin for every model. Only that provide
 
 A per-token service that reports no cost is not supported. A rented server (billed by time) has no money cap: use a prepaid balance, switch auto-recharge off, set a stop time, and delete the instance afterwards.
 
+## Agent runs
+
+`agent_run.py` has the [Pi](https://github.com/earendil-works/pi) coding agent write each program, in a locked-down container where it can read, edit, compile and run. Build the images first (`containers/build`, then `containers/agent/build`; see [../containers/agent/README.md](../containers/agent/README.md)).
+
+    python3 -I harness/agent_run.py --run-file run.local.json --dry-run
+    python3 -I harness/agent_run.py --run-file run.local.json
+
+Endpoint, models, keys and run size are those of `run.py`, with the same options, apart from `--cap-s` (a `cap_s` in the run file is not used), `--no-warmup` (there is no warm-up) and `--published`. `--archive` defaults to `results-agent/`. The limits are in the `agent` object of the run file; these are the defaults:
+
+    "agent": {"context_window": 128000, "command_s": 120, "disk_mb": 512, "roles": {"worker": {"turns": 100, "wall_s": 3600}}}
+
+`context_window` is what Pi is told about the model, `command_s` the limit of one shell command, `disk_mb` the most the work folder may hold, `turns` and `wall_s` the limits of one run. The requests of one run are capped at twice `turns`. `max_tokens` applies to each request.
+
+The agent starts with the task text (`TASK.md`), the worked example of the level and the build files that marking uses; it never sees the tests. Only the file named in the prompt is marked: it is copied out (a regular file of at most 1 MiB of UTF-8, links not followed) and marked as any other program.
+
+### Outcomes
+
+The first that applies:
+
+| `outcome` | `cap_limit` | When |
+|---|---|---|
+| `capped` | `budget`, `requests` | The relay refused a request |
+| `capped` | `turns`, `wall`, `disk` | The harness stopped the agent |
+| `capped` | `context` | The conversation no longer fitted the model |
+| `endpoint-error` | | Any other failure of the endpoint or the connection, or a request whose cost was not reported. The run is void and is not marked |
+| `agent-crash` | | Pi ended without saying it had finished. A failed run |
+| `ok` | | None of the above |
+
+Every run but a void one is marked; without a usable file it is marked as `no code`. If Pi did not start at all, nothing is recorded and the run stops.
+
+### Records, resume and cost
+
+Each run has a record, `results-agent/worker__<model>/<task>/<language>/r<rung>_rep<repeat>.json`, its marking, and a ledger (`.ledger.jsonl`) with one line before each request and one after. As for `run.py`, an existing record is skipped, a missing marking is made, and records made with other settings are refused. `--rerun-void` runs the void runs again; the old record, marking and ledger are renamed to `.void-<n>`.
+
+The cost already spent is the sum over **every** ledger under the archive, of any model, void and cut-off runs included. A request with an unknown cost stops the run (exit 6) until the cost has been added to the ledger or the ledger moved out of the archive. A request with no closing line is one of these.
+
+Exit codes: 0 done, 2 usage, configuration, corrupt record or other settings, 3 the gate command failed or Pi did not start, 5 too many endpoint errors in a row, 6 a request held back at the cost cap or a cost unknown.
+
 ## Prompt
 
 A prompt is a line naming the language, the task text (the common block and the block for the level), a short description of the environment (toolchain, how a program is built and run, the libraries on offer) and the form of the answer, filled into the template. The text of each task is in `../tasks/T<n>/SPEC.md`; only the marked blocks are read. The request asks for one source file in a single code block.
@@ -122,6 +161,8 @@ Exit codes of `run.py`: 0 done, 2 usage or configuration error, a refusal, a cor
 
 Compares the models in a results folder (default `results/`), in Markdown on stdout. It writes no file and uses no network. To compare models, run them into one `--archive`. The tables are coverage, totals, by task and level, and by language; rows are in model name order, and there is no ranking or combined score. Each gives the attempts that passed every test out of those counted, the mean share of tests passed, the median and total request time (`wall_s`) and the cost.
 
+The archive of [agent runs](#agent-runs) (`results-agent`) is read the same way, with one row for each role and model (`worker__<model>`); there `wall_s` is the time of the whole run without cost lookups, the agent's own limits are among the settings compared, and a run set aside by `--rerun-void` is not shown (its spend is in its ledger).
+
 - The grid is every combination of the tasks, levels, languages and repeat numbers seen in any model's records, so something that no model ran does not show. `*` marks a row with fewer counted attempts than the grid has.
 - Counted: every graded attempt, whatever the result, and an answer with no usable program (`no code`, a fail with 0% of tests). Attempts on untrusted combinations count too; their number is in the header.
 - Not counted, shown in the coverage table: no record (`missing`), an endpoint error, and no grade, a `grade-error` or the grade of another record (`not graded`).
@@ -140,6 +181,7 @@ Exit codes: 0 report printed, 2 a bad folder, no attempt records or a corrupt re
     python3 -m unittest discover -s harness/tests -p 'test_setup_pat.py'
     python3 -m unittest discover -s harness/tests -p 'test_report.py'
     python3 -m unittest discover -s harness/tests -p 'test_relay.py'
+    python3 -m unittest discover -s harness/tests -p 'test_agent_run.py'
 
 The container and timing tests are described in [../containers/README.md](../containers/README.md). Tests that need an image are skipped when the image is missing. `tests/tiny_task/` is a small task with good, wrong, slow and crashing programs, used by the tests.
 
