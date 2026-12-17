@@ -208,7 +208,7 @@ def clean_body(body, cfg, role):
 
 
 class _Split:
-    """Redacts a key that arrives in pieces. Every string in a delta, but for FIXED_FIELDS, holds back an end that could
+    """Redacts a key that arrives in pieces. Every string in a delta, but for FIXED_FIELDS and the whole-value fields of reasoning_details, holds back an end that could
     be the start of the key until a later piece settles it; the chunk that finishes a choice releases what is held.
 
     A field is named by its path: the choice, then object keys, and for a list item its "index" (else its position).
@@ -218,7 +218,15 @@ class _Split:
     def __init__(self, redact):
         self.redact, self.held = redact, {}         # path: (text, the fixed fields of the list items on the path)
 
+    @staticmethod
+    def whole(path):
+        """Whether the field is one Pi keeps whole: in a reasoning_details entry, all but the text and summary it joins."""
+        return (len(path) > 3 and path[-3] == "reasoning_details" and type(path[-2]) is int
+                and path[-1] not in ("text", "summary"))
+
     def take(self, path, items, piece, last):
+        if self.whole(path):
+            return self.redact(piece)               # only a whole key is found: a held end would become a junk entry
         held = self.held.pop(path, ("",))[0]
         if path[-1] == "name" and held and self.redact(piece) == held:
             piece = ""                              # the whole name again, not its next part

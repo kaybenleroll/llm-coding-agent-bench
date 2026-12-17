@@ -441,6 +441,27 @@ class RedactionTests(RelayBase):
         self.assertEqual("".join(t["function"].get("name", "") for t in calls), "[api-key]")
         self.assertNotIn(b"not.real", data)
 
+    def test_whole_value_detail_fields_are_not_held_back(self):
+        key = "s" + "k-" + "not-a-real-key"
+        enc = lambda d, **kw: {"reasoning_details": [dict({"index": 0, "type": "reasoning.encrypted", "data": d}, **kw)]}
+        self.mock.script = [{"deltas": [enc("QUJDREVGs"), enc("QUJDsk", id="x"), enc("A" + key + "B", signature="Zs")]}]
+        self.relay(key=key)
+        data = self.post()[1]
+        details = [d for ch in events(data) for c in ch["choices"] for d in c["delta"].get("reasoning_details", [])]
+        self.assertEqual([d["data"] for d in details], ["QUJDREVGs", "QUJDsk", "A[api-key]B"])
+        self.assertEqual(details[2]["signature"], "Zs")
+        self.assertNotIn(b"not-a-real", data)
+
+    def test_a_key_split_across_summary_chunks_is_held_back(self):
+        key = "s" + "k-" + "not-a-real-key"
+        part = lambda t: {"reasoning_details": [{"index": 0, "type": "reasoning.summary", "summary": t}]}
+        self.mock.script = [{"deltas": [part("a s"), part("k-not-a-re"), part("al-key z")]}]
+        self.relay(key=key)
+        data = self.post()[1]
+        details = [d for ch in events(data) for c in ch["choices"] for d in c["delta"].get("reasoning_details", [])]
+        self.assertEqual("".join(d.get("summary", "") for d in details), "a [api-key] z")
+        self.assertNotIn(b"not-a-real", data)
+
     def test_a_name_that_could_start_the_key_is_sent_whole(self):
         self.mock.script = [{"tool_calls": [{"id": "c1", "name": "ls", "arguments": ["{", "}"]}]}]
         self.relay(key="sk-not-a-real-key")
