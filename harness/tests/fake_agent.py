@@ -23,7 +23,11 @@ class UnixConnection(http.client.HTTPConnection):
 
 
 def emit(kind, **fields):
-    print(json.dumps(dict({"type": kind}, **fields), ensure_ascii=False), flush=True)
+    event = dict({"type": kind}, **fields)
+    line = json.dumps(event, ensure_ascii=False)
+    if any("\ud800" <= c <= "\udfff" for c in line):
+        line = json.dumps(event)        # as Pi's JSON.stringify does: a lone surrogate goes out as an escape
+    print(line, flush=True)
 
 
 def ask(path, messages):
@@ -92,6 +96,13 @@ def main(argv):
     emit("agent_start")
     if mode == "dies":                      # Pi ran, and ended before it asked the model anything
         return 1
+    if mode == "replay":                    # events as given, past the relay; then the program file
+        with open(os.path.join(os.environ["FAKE_DIR"], "events.jsonl"), "rb") as fh:
+            sys.stdout.buffer.write(fh.read())
+        sys.stdout.buffer.flush()
+        tool("write", {"path": "solution.py", "content": "print('right')\n"}, work, sock, messages)
+        emit("agent_settled", aborted=False)
+        return 0
     turn = 0
     while True:
         turn += 1

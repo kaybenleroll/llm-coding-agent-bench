@@ -97,7 +97,7 @@ Endpoint, models, keys and run size are those of `run.py`, with the same options
 
     "agent": {"context_window": 128000, "command_s": 120, "disk_mb": 512, "roles": {"worker": {"turns": 100, "wall_s": 3600}}}
 
-`context_window` is what Pi is told about the model, `command_s` the limit of one shell command, `disk_mb` the most the work folder may hold, `turns` and `wall_s` the limits of one run. The requests of one run are capped at twice `turns`. `max_tokens` applies to each request.
+`context_window` is what Pi is told about the model, `command_s` the limit of one shell command, `disk_mb` the most the work folder may hold (a folder that cannot be read, more than 100000 entries or more than 64 levels count as over it), `turns` and `wall_s` the limits of one run. The requests of one run are capped at twice `turns`. Run one `agent_run.py` at a time on a machine: it refuses to start an attempt while an agent container is running. `max_tokens` applies to each request.
 
 The agent starts with the task text (`TASK.md`), the worked example of the level and the build files that marking uses; it never sees the tests. Only the file named in the prompt is marked: it is copied out (a regular file of at most 1 MiB of UTF-8, links not followed) and marked as any other program.
 
@@ -122,7 +122,7 @@ Each run has a record, `results-agent/worker__<model>/<task>/<language>/r<rung>_
 
 The cost already spent is the sum over **every** ledger under the archive, of any model, void and cut-off runs included. A request with an unknown cost stops the run (exit 6) until the cost has been added to the ledger or the ledger moved out of the archive. A request with no closing line is one of these.
 
-Exit codes: 0 done, 2 usage, configuration, corrupt record or other settings, 3 the gate command failed or Pi did not start, 5 too many endpoint errors in a row, 6 a request held back at the cost cap or a cost unknown.
+Exit codes: 0 done, 2 usage, configuration, corrupt record or other settings, 3 the gate command failed, an agent container is still running or Pi did not start, 5 too many endpoint errors in a row, 6 a request held back at the cost cap or a cost unknown.
 
 ## Prompt
 

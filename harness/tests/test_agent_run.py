@@ -5,8 +5,10 @@ import contextlib
 import hashlib
 import io
 import json
+import math
 import os
 import queue
+import stat
 import subprocess
 import sys
 import unittest
@@ -47,6 +49,31 @@ def folder(test):
     return path
 
 
+@contextlib.contextmanager
+def swapped_after_listing(folder_path, make_link):
+    """Calls make_link() as soon as the first folder listed is done with: the swap the agent races for, made certain."""
+    real, done = os.scandir, []
+
+    class Listing:
+        def __init__(self, entries):
+            self.entries = entries
+
+        def __enter__(self):
+            return self
+
+        def __iter__(self):
+            return iter(self.entries)
+
+        def __exit__(self, *a):
+            self.entries.close()
+            if not done:
+                done.append(True)
+                make_link()
+
+    with mock.patch.object(os, "scandir", lambda where=".": Listing(real(where))):
+        yield
+
+
 def read(path):
     with open(path, encoding="utf-8") as fh:
         return fh.read()
@@ -63,7 +90,8 @@ class Base(unittest.TestCase):
         self.mock.turns = [write(), DONE]
         podman = os.path.join(self.dir, "podman")
         with open(podman, "w") as fh:
-            fh.write('#!/bin/sh\n[ "$1" = kill ] && kill -9 "$(cat "$FAKE_DIR/$2.pid")"\n')
+            fh.write('#!/bin/sh\nif [ "$1" = ps ]; then cat "$FAKE_DIR/running" 2>/dev/null; exit 0; fi\n'
+                     '[ "$1" = kill ] && kill -9 "$(cat "$FAKE_DIR/$2.pid")"\n')
         os.chmod(podman, 0o755)
         for patch in (mock.patch.object(AR, "RUN_AGENT", [sys.executable, "-I", os.path.join(HERE, "fake_agent.py")]),
                       mock.patch.object(AR, "PODMAN", podman),
@@ -223,6 +251,89 @@ class OutcomeTests(Base):
         rec = self.record()
         self.assertEqual((rec["outcome"], rec["agent_exit"], rec["capped"]), ("agent-crash", 1, False))
         self.assertEqual(len(self.graded), 1)
+
+    def test_a_lone_surrogate_in_the_events_reaches_a_sealed_record_and_the_key_does_not(self):
+        key = "-".join(("sk", "test", "0" * 12))
+        lone, said = "\ud800", "\udfff " + key
+        events = [{"type": "turn_start"},
+                  {"type": "tool_execution_start", "toolCallId": "c1", "toolName": "bash" + lone,
+                   "args": {"command": "echo " + said, "k" + lone: said}},
+                  {"type": "tool_execution_end", "toolCallId": "c1", "isError": False, "durationMs": lone},
+                  {"type": "message_end", "message": {
+                      "role": "assistant", "stopReason": "stop" + lone, "errorMessage": "e" + said,
+                      "content": [{"type": "text", "text": "done " + said}]}}]
+        with open(os.path.join(self.dir, "events.jsonl"), "w") as fh:
+            fh.write("".join(json.dumps(e) + "\n" for e in events))
+        real = R.configure
+
+        def with_key(cfg):
+            real(cfg)
+            cfg.api_key = key
+
+        def grade(*a):
+            return dict(self.grade(*a), detail="bad " + lone)
+
+        with mock.patch.dict(os.environ, {"FAKE_MODE": "replay"}), mock.patch.object(R, "configure", with_key), \
+                mock.patch.object(R, "grade_attempt", grade):
+            out = self.ran()
+        rec = self.record()
+        gone, clean = "\ufffd", "\ufffd [api-key]"
+        self.assertEqual((rec["final_text"], rec["error"], rec["finish_reason"]),
+                         ("done " + clean, "e" + clean, "stop" + gone))
+        self.assertEqual(rec["tool_log"], [{"turn": 1, "name": "bash" + gone, "duration_ms": gone, "is_error": False,
+                                            "args": {"command": "echo " + clean, "k" + gone: clean}}])
+        self.assertEqual(self.record(suffix=".grade.json")["detail"], "bad " + gone)
+        for suffix in (".json", ".grade.json"):
+            self.assertNotIn(key, read(self.path(suffix=suffix)))
+        self.assertNotIn(key, out)
+
+    def test_events_too_deep_or_with_unwritable_numbers_still_give_a_sealed_record(self):
+        def nest(levels):
+            return "[" * levels + "]" * levels
+
+        start = '{"type": "tool_execution_start", "toolCallId": "%s", "toolName": %s, "args": %s}'
+        end = '{"type": "tool_execution_end", "toolCallId": "%s", "durationMs": %s, "isError": %s}'
+        lines = ['{"type": "turn_start"}',
+                 start % ("c1", nest(5000), '{"a": %s, "n": NaN, "i": %s}' % (nest(5000), "9" * 5000)),
+                 end % ("c1", nest(5000), "1e999"),
+                 start % ("c2", '"x"', nest(5000)),
+                 end % ("c2", "9" * 5000, "-Infinity"),
+                 start % ("c3", '"parse"', nest(500000)),       # cannot be parsed: left
+                 '{"type": "message_end", "message": {"role": "assistant", "content": [], "stopReason": %s, '
+                 '"errorMessage": {"a": %s}}}' % (nest(5000), nest(5000))]
+        with open(os.path.join(self.dir, "events.jsonl"), "w") as fh:
+            fh.write("\n".join(lines) + "\n")
+        with mock.patch.dict(os.environ, {"FAKE_MODE": "replay"}):
+            self.ran()
+        rec = self.record()
+        json.loads(read(self.path()), parse_constant=self.fail)         # no NaN or Infinity in the file
+        first, second = rec["tool_log"]
+        self.assertEqual(first["is_error"], AR.NOT_FINITE)
+        self.assertIn(AR.TOO_DEEP, json.dumps(first["duration_ms"]))
+        self.assertIn(AR.TOO_DEEP, first["name"])
+        self.assertEqual((first["args"]["n"], first["args"]["i"]), (AR.NOT_FINITE, AR.TOO_LONG))
+        self.assertEqual((second["duration_ms"], second["is_error"]), (AR.TOO_LONG, AR.NOT_FINITE))
+        self.assertIn(AR.TOO_DEEP, second["args"])
+        for field in ("finish_reason", "error"):
+            self.assertIn(AR.TOO_DEEP, json.dumps(rec[field]))
+        self.assertEqual((rec["tool_calls"], self.record(suffix=".grade.json")["status"]), (2, "graded"))
+
+    def test_a_running_agent_container_stops_the_run_before_anything_is_touched(self):
+        planted = os.path.join(self.archive, ".work", "worker__m_1__tiny__python__r0__rep1", "work", "kept")
+        os.makedirs(os.path.dirname(planted))
+        open(planted, "w").close()
+        running = os.path.join(self.dir, "running")
+        with open(running, "w") as fh:
+            fh.write("coding-agent-run-1-abcd\n")
+        out = self.ran(status=3)
+        self.assertIn("still running (coding-agent-run-1-abcd", out)
+        self.assertTrue(os.path.exists(planted))
+        self.assertFalse(os.path.exists(self.path()))
+        self.assertEqual(self.mock.requests, [])
+        with mock.patch.object(AR, "PODMAN", os.path.join(self.dir, "no-podman")):
+            self.assertIn("cannot list", self.ran(status=3))
+        os.unlink(running)
+        self.ran()
 
     def test_an_agent_that_never_starts_leaves_no_record(self):
         os.environ["FAKE_MODE"] = "nostart"
@@ -410,12 +521,58 @@ class FileTests(unittest.TestCase):
         os.symlink(outside, os.path.join(tree, "link"))
         with open(os.path.join(tree, "shut", "in", "f"), "wb") as fh:
             fh.write(b"y" * 8192)
-        os.chmod(os.path.join(tree, "shut"), 0)
         self.assertTrue(8192 <= AR.tree_size(tree) < 1 << 20)
+        for mode in (0, 0o400):             # not readable, not searchable: cannot be told, and nothing is changed
+            os.chmod(os.path.join(tree, "shut"), mode)
+            self.assertEqual(AR.tree_size(tree), math.inf)
+            self.assertEqual(stat.S_IMODE(os.stat(os.path.join(tree, "shut")).st_mode), mode)
         os.chmod(os.path.join(tree, "shut"), 0)
         AR.remove_tree(tree)
         self.assertFalse(os.path.lexists(tree))
         self.assertTrue(os.path.exists(os.path.join(outside, "keep")))
+
+    def test_a_folder_swapped_for_a_link_after_it_was_listed_is_not_followed(self):
+        outside, tree = os.path.join(self.dir, "outside"), os.path.join(self.dir, "tree")
+        sub = os.path.join(tree, "sub")
+        os.makedirs(outside)
+        with open(os.path.join(outside, "keep"), "wb") as fh:
+            fh.write(b"x" * (1 << 20))
+        os.chmod(outside, 0o750)
+
+        def link():
+            os.rename(sub, os.path.join(self.dir, "was%d" % len(os.listdir(self.dir))))
+            os.symlink(outside, sub)
+
+        for use in (AR.tree_size, AR.remove_tree):
+            with self.subTest(use.__name__):
+                os.makedirs(sub)
+                with swapped_after_listing(tree, link):
+                    got = use(tree)
+                if use is AR.tree_size:
+                    os.unlink(sub)
+                    self.assertLess(got, 1 << 20)
+                self.assertEqual((os.listdir(outside), stat.S_IMODE(os.stat(outside).st_mode)), (["keep"], 0o750))
+        self.assertFalse(os.path.lexists(tree))
+
+    def test_too_many_entries_or_levels_count_as_over_the_limit_and_any_depth_is_removed(self):
+        tree = os.path.join(self.dir, "tree")
+        os.mkdir(tree)
+        fd = os.open(tree, os.O_RDONLY)
+        for _ in range(3000):               # past PATH_MAX and the recursion limit
+            os.mkdir("d", dir_fd=fd)
+            below = os.open("d", os.O_RDONLY, dir_fd=fd)
+            os.close(fd)
+            fd = below
+        os.close(os.open("f", os.O_WRONLY | os.O_CREAT, dir_fd=fd))
+        os.close(fd)
+        self.assertEqual(AR.tree_size(tree), math.inf)
+        with mock.patch.object(AR, "MAX_TREE_DEPTH", 4000):
+            with mock.patch.object(AR, "MAX_TREE_ENTRIES", 3001):
+                self.assertLess(AR.tree_size(tree), math.inf)
+            with mock.patch.object(AR, "MAX_TREE_ENTRIES", 3000):
+                self.assertEqual(AR.tree_size(tree), math.inf)
+        AR.remove_tree(tree)
+        self.assertFalse(os.path.lexists(tree))
 
 
 class SetupTests(unittest.TestCase):

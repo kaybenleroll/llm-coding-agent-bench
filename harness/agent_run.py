@@ -13,11 +13,12 @@ Records go to results-agent/<role>__<model>/<task>/<language>/r<rung>_rep<repeat
 skipped. A run whose outcome is endpoint-error is void: --rerun-void renames its record and ledger to .void-<n> and
 runs it again. The cost already spent is the sum over every ledger under the archive, void ones included.
 
-Exit codes: 0 done, 2 usage, configuration, corrupt record or settings mismatch, 3 gate command failed or Pi did not
-start (no event and no request; nothing written for that attempt), 5 too many consecutive endpoint errors, 6 a request
-held back at the cost cap or a cost unknown.
+Exit codes: 0 done, 2 usage, configuration, corrupt record or settings mismatch, 3 gate command failed, an agent
+container is still running (or podman cannot say) or Pi did not start (no event and no request; nothing written for that
+attempt), 5 too many consecutive endpoint errors, 6 a request held back at the cost cap or a cost unknown.
 """
 import argparse
+import errno
 import json
 import math
 import os
@@ -68,9 +69,15 @@ MAX_TEXT = 100000               # of the final text kept
 STDERR_TAIL = 4000
 POLL_S = 0.1
 DISK_POLL_S = 1.0
+MAX_TREE_ENTRIES = 100000       # in the work folder; more, or deeper, counts as over the disk limit
+MAX_TREE_DEPTH = 64             # folder levels; each holds one open file while the size is counted
 SETTLED_GRACE_S = 30.0          # for the container to end after Pi says it has finished
 KILL_WAIT_S = 10.0              # after "podman kill", before the runner script is signalled
 CRASH = "agent-crash"
+MAX_EVENT_DEPTH = 16            # levels of lists and objects kept of an event
+MAX_INT_CHARS = 20              # longest whole number kept of an event
+TOO_DEEP, TOO_LONG, NOT_FINITE = "[too deep]", "[number too long]", "[not a finite number]"
+SURROGATES = re.compile("[\ud800-\udfff]")
 LEDGER_NAME = re.compile(r"r\d+_rep\d+(\.void-\d+)?\.ledger\.jsonl")
 
 # The grader's compile and run commands (containers/run_sandboxed.sh) as typed in the agent's folder.
@@ -163,48 +170,109 @@ def build_prompt(tcfg, rung, language, command_s):
 
 # -- files ----------------------------------------------------------------------------------------------------------------
 
+# The agent writes its folder while the harness reads it, and can swap a folder for a link at any moment. So below the
+# top nothing is opened, changed or removed by a path: only by one name in a folder already held open, links refused.
+
+def _open_dir(name, dir_fd=None):
+    """A descriptor of the folder `name`, which is given its permissions back; NotADirectoryError if it is a link."""
+    held = os.open(name, os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dir_fd)      # needs no permission on it
+    try:
+        os.chmod("/proc/self/fd/%d" % held, 0o700)      # the folder held, whatever is at `name` by now
+        return os.open(".", os.O_RDONLY | os.O_DIRECTORY, dir_fd=held)
+    finally:
+        os.close(held)
+
+
+def _empty(fd, top):
+    """Removes what is in folder `fd` but its subfolders, which it moves into folder `top`; returns their names there.
+    So the depth the agent chose costs no recursion, no open files and no long path."""
+    with os.scandir(fd) as entries:
+        found = [(entry.name, entry.is_dir(follow_symlinks=False)) for entry in entries]
+    folders = []
+    for name, is_dir in found:
+        if is_dir and fd != top:
+            try:
+                os.close(_open_dir(name, fd))           # a folder without write permission cannot be moved
+            except NotADirectoryError:                  # swapped since it was listed
+                is_dir = False
+            else:
+                moved = ".rm-" + secrets.token_hex(16)
+                os.rename(name, moved, src_dir_fd=fd, dst_dir_fd=top)
+                name = moved
+        if is_dir:
+            folders.append(name)
+        else:
+            os.unlink(name, dir_fd=fd)
+    return folders
+
+
 def remove_tree(path):
     """Removes a file or folder that the agent may have written: no link is followed, and a folder without
-    permissions is given them back. No recursion: the agent chooses the depth."""
+    permissions is given them back."""
     if os.path.islink(path) or not os.path.isdir(path):
         if os.path.lexists(path):
             os.unlink(path)
         return
-    folders, todo = [], [path]
-    while todo:
-        folder = todo.pop()
-        os.chmod(folder, 0o700)
-        folders.append(folder)
-        with os.scandir(folder) as entries:
-            for entry in entries:
-                if entry.is_dir(follow_symlinks=False):
-                    todo.append(entry.path)
-                else:
-                    os.unlink(entry.path)
-    for folder in reversed(folders):
-        os.rmdir(folder)
+    top = _open_dir(path)
+    try:
+        folders = _empty(top, top)
+        while folders:
+            name = folders.pop()
+            try:
+                fd = _open_dir(name, top)
+            except NotADirectoryError:                  # swapped since it was listed
+                os.unlink(name, dir_fd=top)
+                continue
+            try:
+                folders += _empty(fd, top)
+            finally:
+                os.close(fd)
+            os.rmdir(name, dir_fd=top)
+    finally:
+        os.close(top)
+    os.rmdir(path)
 
 
 def tree_size(path):
-    """Bytes on disk under `path`, links not followed. A file that goes away while it is counted is left out."""
-    total, todo = 0, [path]
-    while todo:
-        folder = todo.pop()
-        try:
+    """Bytes on disk under `path`, for the disk limit while the agent runs: nothing is changed and no link is followed.
+
+    math.inf where it cannot be told, so that nothing can be hidden or stall the run: a folder that cannot be read, or
+    more than MAX_TREE_ENTRIES entries or MAX_TREE_DEPTH levels. What goes away or is swapped meanwhile is left out.
+    """
+    total, count, held = 0, 0, []       # held: (descriptor, names of its subfolders still to count), one per level
+    name, parent = path, None
+    try:
+        while True:
             try:
-                entries = os.scandir(folder)
-            except PermissionError:             # the agent's own user: give the permission back and count
-                os.chmod(folder, 0o700)
-                entries = os.scandir(folder)
-            with entries:
-                for entry in entries:
-                    info = entry.stat(follow_symlinks=False)
-                    total += info.st_blocks * 512
-                    if stat.S_ISDIR(info.st_mode):
-                        todo.append(entry.path)
-        except OSError:
-            pass
-    return total
+                fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+                below = []
+                held.append((fd, below))
+                with os.scandir(fd) as entries:
+                    for entry in entries:
+                        count += 1
+                        if count > MAX_TREE_ENTRIES:
+                            return math.inf
+                        try:
+                            info = entry.stat(follow_symlinks=False)
+                        except FileNotFoundError:
+                            continue
+                        total += info.st_blocks * 512
+                        if stat.S_ISDIR(info.st_mode):
+                            below.append(entry.name)
+            except OSError as exc:
+                if exc.errno not in (errno.ENOENT, errno.ENOTDIR, errno.ELOOP):
+                    return math.inf
+            while held and not held[-1][1]:
+                os.close(held.pop()[0])
+            if not held:
+                return total
+            if len(held) > MAX_TREE_DEPTH:
+                return math.inf
+            parent, below = held[-1]
+            name = below.pop()
+    finally:
+        for fd, _ in held:
+            os.close(fd)
 
 
 def safe_copy(path):
@@ -286,6 +354,24 @@ def summary(args):
     return out
 
 
+def bounded(value, levels=MAX_EVENT_DEPTH):
+    """`value`, as parsed from an event, fit for a record: a list or object deeper than `levels` and a number that
+    JSON cannot hold are each replaced by a marker. The agent chooses both, and a record that fails to seal is lost."""
+    if isinstance(value, (list, dict)):
+        if not levels:
+            return TOO_DEEP
+        if isinstance(value, list):
+            return [bounded(v, levels - 1) for v in value]
+        return {k: bounded(v, levels - 1) for k, v in value.items()}
+    if isinstance(value, float) and not math.isfinite(value):
+        return NOT_FINITE
+    return value
+
+
+def parse_int(text):
+    return int(text) if len(text) <= MAX_INT_CHARS else TOO_LONG
+
+
 class Events:
     """What the record needs from Pi's JSON event stream (docs/json.md of Pi). A line that is not an event is left."""
 
@@ -297,7 +383,8 @@ class Events:
 
     def feed(self, line):
         try:
-            event = json.loads(line)
+            # nothing of an event is used before this; a line too deep even to parse is left (RecursionError)
+            event = bounded(json.loads(line, parse_int=parse_int))
             kind = event.get("type")
             self.started = self.started or isinstance(kind, str)
             if kind == "turn_start":
@@ -421,6 +508,28 @@ def drive(command, name, err_path, relay, work, limits):
     if not open_stream:
         proc.stdout.close()
     return events, killed, proc.returncode, max(seconds, 0.0)
+
+
+def well_formed(value):
+    """`value` with each surrogate in its strings and keys made U+FFFD. What Pi or a server says can hold a lone one
+    (the JSON escape \\ud800), and nothing holding one can be written as UTF-8."""
+    if isinstance(value, str):
+        return SURROGATES.sub("\ufffd", value)
+    if isinstance(value, list):
+        return [well_formed(v) for v in value]
+    if isinstance(value, dict):
+        return {well_formed(k): well_formed(v) for k, v in value.items()}
+    return value
+
+
+def running_agents():
+    """Names of the agent containers still running (run_agent.sh labels them), or None if podman cannot say."""
+    try:
+        done = subprocess.run([PODMAN, "ps", "--filter", "label=coding-agent=1", "--format", "{{.Names}}"],
+                              stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return done.stdout.split() if done.returncode == 0 else None
 
 
 # -- ledgers and outcome -----------------------------------------------------------------------------------------------
@@ -673,7 +782,7 @@ def run_attempt(cfg, tcfg, model, task, language, rung, repeat, versions, truste
                        "branch": branch, "code": code},
         "code": code, "started_utc": started, "finished_utc": finished,
     }
-    return redact(record)
+    return redact(well_formed(record))         # in this order: the key is taken out of what is written
 
 
 def ledger_path(rec_path):
@@ -703,7 +812,7 @@ def grade_one(cfg, tcfg, rec, rec_path):
     remove_tree(work)
     grade = R.grade_attempt(cfg, rec["task"], tcfg, rec["language"], rec["rung"], rec["code"], work)
     remove_tree(os.path.join(work, "build"))
-    return R.write_grade(rec_path, rec, grade)
+    return R.write_grade(rec_path, rec, well_formed(grade))
 
 
 # -- the invocation ---------------------------------------------------------------------------------------------------------
@@ -788,6 +897,13 @@ def run_model(cfg, model, tasks, versions, trusted_table, money):
             continue
         if not R.run_gate(cfg.gate_cmd):
             print("ABORT: gate command failed before %s; nothing written for it" % aid, file=sys.stderr)
+            return 3
+        left = running_agents()             # one may still be writing in a folder that is about to be removed
+        if left is None or left:
+            print("ABORT: %s before %s; nothing written for it" % (
+                "podman cannot list the containers" if left is None else
+                "an agent container is still running (%s; stop it, or wait for the other run)" % ", ".join(left), aid),
+                file=sys.stderr)
             return 3
         if rerun or os.path.lexists(ledger_path(rec_path)):     # a ledger with no record: a run that was cut off
             set_aside(rec_path)
