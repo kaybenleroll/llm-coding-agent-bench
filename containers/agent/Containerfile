@@ -1,0 +1,26 @@
+# The agent image of one language: its sandbox image (containers/image/) with Pi,
+# rg, fd and the forwarder. containers/agent/build gives BASE and the build context
+# "dl", which holds the files named in "pins".
+ARG BASE
+
+# The forwarder is built static with the fixed gcc image, as the timer is. The
+# downloaded archives are checked and unpacked here, so that they are in no layer
+# of the finished image. Nothing downloaded is run while the image is built.
+FROM docker.io/library/gcc@sha256:60a0af4b79226d7cb062cc18dcb56f91b4385aace8f6d514f114c3f1af363ef1 AS tools
+COPY forwarder.c pins /src/
+COPY extensions/ /out/agent/
+COPY --from=dl . /dl/
+RUN gcc -std=c17 -O2 -static -s -Wall -Wextra -Werror -o /out/agent-forwarder /src/forwarder.c \
+ && cd /dl \
+ && grep -v '^#' /src/pins | awk '{ n = split($2, part, "/"); print $1 "  " part[n] }' | sha256sum -c --strict - \
+ && mkdir /out/bin \
+ && tar -xzf pi-linux-x64.tar.gz -C /out --no-same-owner \
+ && tar -xzf ripgrep-*.tar.gz -C /out/bin --no-same-owner --strip-components=1 --wildcards '*/rg' \
+ && tar -xzf fd-*.tar.gz -C /out/bin --no-same-owner --strip-components=1 --wildcards '*/fd' \
+ && chmod -R u=rwX,go=rX /out
+
+FROM ${BASE}
+COPY --from=tools /out/pi /opt/pi
+COPY --from=tools /out/agent /opt/agent
+COPY --from=tools /out/bin/rg /out/bin/fd /out/agent-forwarder /usr/local/bin/
+ENV PI_OFFLINE=1

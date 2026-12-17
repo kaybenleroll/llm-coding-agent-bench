@@ -1,0 +1,73 @@
+#!/usr/bin/env -S python3 -I
+"""Print the agent container version: a fingerprint of what the agent runs in.
+
+It counts the files under containers/agent/ that make the agent images or run
+them (see FILES and EXTENSIONS) and the container version of the sandbox images
+they are built on (containers/fingerprint). It does not change that version.
+
+    containers/agent/fingerprint            the full version (64 hex digits)
+    containers/agent/fingerprint --short    the first 12, used as the image tag
+    containers/agent/fingerprint --files    one line per thing that counts
+"""
+
+import argparse
+import hashlib
+import subprocess
+import sys
+from pathlib import Path
+
+AGENT = Path(__file__).resolve().parent
+FILES = ("Containerfile", "forwarder.c", "pins", "run_agent.sh")
+EXTENSIONS = "extensions"       # a folder: every file in it counts
+SHORT = 12
+
+
+def sandbox_version(root):
+    """The full version of the sandbox images, from the containers folder above root."""
+    result = subprocess.run([sys.executable, "-I", str(Path(root).parent / "fingerprint")],
+                            capture_output=True, text=True)
+    if result.returncode != 0:
+        raise ValueError(result.stderr.strip() or "containers/fingerprint failed")
+    return result.stdout.strip()
+
+
+def file_lines(root=AGENT, base=None):
+    """One "<sha256>  <path>" line per file that counts in root, sorted by path, then the sandbox version."""
+    root = Path(root)
+    names = list(FILES)
+    for path in [root / EXTENSIONS, *(root / EXTENSIONS).rglob("*")]:
+        if path.is_symlink():
+            raise ValueError(f"a symbolic link cannot be fingerprinted: {path}")
+        if path.is_file():
+            names.append(path.relative_to(root).as_posix())
+    for name in names:
+        if (root / name).is_symlink():
+            raise ValueError(f"a symbolic link cannot be fingerprinted: {root / name}")
+    lines = [f"{hashlib.sha256((root / name).read_bytes()).hexdigest()}  {name}\n" for name in sorted(names)]
+    return lines + [f"{base or sandbox_version(root)}  sandbox version\n"]
+
+
+def fingerprint(root=AGENT, base=None):
+    return hashlib.sha256("".join(file_lines(root, base)).encode("utf-8")).hexdigest()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__.split("\n", 1)[0])
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--short", action="store_true")
+    group.add_argument("--files", action="store_true")
+    args = parser.parse_args()
+    try:
+        if args.files:
+            sys.stdout.write("".join(file_lines()))
+        else:
+            value = fingerprint()
+            print(value[:SHORT] if args.short else value)
+    except (OSError, ValueError) as exc:
+        print(f"fingerprint: {exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

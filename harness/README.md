@@ -139,6 +139,7 @@ Exit codes: 0 report printed, 2 a bad folder, no attempt records or a corrupt re
     python3 -m unittest discover -s harness/tests -p 'test_pre_merge_check.py'
     python3 -m unittest discover -s harness/tests -p 'test_setup_pat.py'
     python3 -m unittest discover -s harness/tests -p 'test_report.py'
+    python3 -m unittest discover -s harness/tests -p 'test_relay.py'
 
 The container and timing tests are described in [../containers/README.md](../containers/README.md). Tests that need an image are skipped when the image is missing. `tests/tiny_task/` is a small task with good, wrong, slow and crashing programs, used by the tests.
 

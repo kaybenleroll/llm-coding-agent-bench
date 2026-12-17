@@ -1,0 +1,50 @@
+#!/usr/bin/env bash
+# Build the agent images with podman, one at a time, on top of the sandbox images.
+# Usage: containers/agent/build [LANG...]     LANG: python go rust typescript cpp java (default: all)
+# Run containers/build first. Images are tagged localhost/coding-agent-<lang>:<short agent version>.
+# The files named in "pins" are downloaded once, into .scratch/agent-dl/, and are only used if
+# their sha256 is the pinned one. The build steps themselves have no network.
+set -eu
+HERE=$(cd "$(dirname "$0")" && pwd)
+ALL="python go rust typescript cpp java"
+[ $# -gt 0 ] || set -- $ALL
+for lang in "$@"; do
+  case " $ALL " in *" $lang "*) ;; *) echo "build: unknown language $lang (one of: $ALL)" >&2; exit 2;; esac
+done
+command -v podman >/dev/null || { echo "build: podman is not installed" >&2; exit 2; }
+version=$("$HERE/fingerprint")
+tag=$("$HERE/fingerprint" --short)
+base=$("$HERE/../fingerprint" --short)
+for lang in "$@"; do
+  podman image exists "localhost/coding-sandbox-$lang:$base" \
+    || { echo "build: localhost/coding-sandbox-$lang:$base is missing; run containers/build $lang" >&2; exit 2; }
+done
+
+cache="$HERE/../../.scratch/agent-dl"
+files="$cache/$(sha256sum "$HERE/pins" | cut -c1-12)"
+mkdir -p "$files"
+files=$(cd "$files" && pwd)
+while read -r sum url; do
+  case "$sum" in ''|'#'*) continue;; esac
+  name=${url##*/}
+  echo "$sum  $files/$name" | sha256sum -c --status - >/dev/null 2>&1 && continue
+  new=$(mktemp -d "$cache/get.XXXXXX")     # an empty folder for each download
+  echo "== downloading $name"
+  curl -fsSL --proto '=https' --proto-redir '=https' --max-time 600 -o "$new/$name" "$url"
+  echo "$sum  $new/$name" | sha256sum -c --status - \
+    || { echo "build: $name does not have the pinned sha256 (left in $new)" >&2; exit 1; }
+  mv -f "$new/$name" "$files/$name"
+  rmdir "$new"
+done < "$HERE/pins"
+
+echo "agent version: $version"
+# As in containers/build: without a systemd user session "podman build" needs to be told the manager.
+manager=$(podman info --format '{{.Host.CgroupManager}}' 2>/dev/null) || manager=
+global=()
+[ "$manager" = cgroupfs ] && global=(--cgroup-manager=cgroupfs)
+for lang in "$@"; do
+  echo "== building $lang"
+  podman ${global[@]+"${global[@]}"} build --jobs 1 --network=none --label "coding-agent.version=$version" \
+    --build-arg "BASE=localhost/coding-sandbox-$lang:$base" --build-context "dl=$files" \
+    -t "localhost/coding-agent-$lang:$tag" -f "$HERE/Containerfile" "$HERE"
+done
