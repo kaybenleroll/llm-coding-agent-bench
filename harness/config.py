@@ -43,7 +43,8 @@ NUMBERS = {
 
 # The agent runs (agent_run.py) read the run file's "agent" object; run.py ignores it. The role limits are the plan's.
 AGENT_DEFAULTS = {"context_window": 128000, "command_s": 120, "disk_mb": 512,
-                  "roles": {"worker": {"turns": 100, "wall_s": 3600}}}
+                  "roles": {"worker": {"turns": 100, "wall_s": 3600}, "planner": {"turns": 20, "wall_s": 600},
+                            "scout": {"turns": 20, "wall_s": 900}}}
 AGENT_NUMBERS = {
     "context_window": ((int,), lambda v: v >= 1, "a whole number, at least 1"),
     "command_s": ((int,), lambda v: 1 <= v <= 86400, "a whole number from 1 to 86400"),

@@ -4,12 +4,19 @@
     python3 -I harness/agent_run.py --run-file run.local.json [--model NAME] [--rerun-void] [--dry-run]
     python3 -I harness/agent_run.py --base-url http://HOST:PORT/v1 --billing free --model NAME \
         --tasks recurrence --languages python --rungs 0 --repeats 1
+    python3 -I harness/agent_run.py --run-file run.local.json --role planner|scout
+    python3 -I harness/agent_run.py --run-file run.local.json --planner NAME
+
+A run is one role: the worker (the default) writes the program, which is marked; the planner writes a plan and the
+scout a report, both as text, and neither is marked. With --planner a worker is given the plan of that model: the
+planner's record of the same task, language, level and repeat, which is made first if it is missing.
 
 Endpoint, models, keys and run size are those of run.py; the "agent" object of the run file holds the limits. One
 attempt at a time. The agent has no network: its requests go through harness/relay.py, which holds the key, the
 request cap and the budget, and writes a ledger beside each record (<record>.ledger.jsonl).
 
-Records go to results-agent/<role>__<model>/<task>/<language>/r<rung>_rep<repeat>.json. An existing record is
+Records go to results-agent/<role>__<model>/<task>/<language>/r<rung>_rep<repeat>.json, and those of a worker with
+a plan to worker__<model>__plan__<planner model>/. An existing record is
 skipped. A run whose outcome is endpoint-error is void: --rerun-void renames its record and ledger to .void-<n> and
 runs it again. The cost already spent is the sum over every ledger under the archive, void ones included.
 
@@ -53,11 +60,16 @@ RUN_AGENT = [os.path.join(AGENT_FILES, "run_agent.sh")]
 PODMAN = "podman"
 DEFAULT_ARCHIVE = os.path.join(REPO, "results-agent")
 SOCKET_ROOT = os.path.join(REPO, ".scratch", "ar")     # short: a unix socket path holds at most 107 bytes
-TEMPLATE_NAME = "agent_v1"
-TEMPLATE_PATH = os.path.join(HERE, "templates", TEMPLATE_NAME + ".txt")
+TEMPLATES = os.path.join(HERE, "templates")
+PLAN_TEMPLATE_PATH = os.path.join(TEMPLATES, "worker_plan_v1.txt")    # what stands around a plan in a worker's prompt
 
+# A role is its name, its instructions (templates/<template>.txt), its allowed tools and whether its work is marked;
+# its model is given by the invocation and its limits by the run file.
+READ_ONLY = ("read", "grep", "find", "ls")
+ROLES = {"worker": {"template": "agent_v1", "tools": ("read", "bash", "edit", "write"), "graded": True},
+         "planner": {"template": "planner_v1", "tools": READ_ONLY, "graded": False},
+         "scout": {"template": "scout_v1", "tools": READ_ONLY, "graded": False}}
 ROLE = "worker"
-TOOLS = {"worker": ("read", "bash", "edit", "write")}
 PI = "/opt/pi/pi"
 EXTENSIONS = ("/opt/agent/command_timeout.ts",)
 PI_PROVIDER, PI_MODEL = "relay", "agent"       # names inside the container only; the relay sets the real model
@@ -66,6 +78,7 @@ MAX_PROGRAM = 1 << 20           # longest program file taken from the agent's fo
 EVENT_LINE = 32 << 20           # longest event line read from Pi; a longer one is skipped
 MAX_TOOL_LOG = 2000
 MAX_TEXT = 100000               # of the final text kept
+MAX_PLAN_BYTES = 64 << 10       # of a plan put in a prompt, which is one argument: Linux takes at most 128 KiB in one
 STDERR_TAIL = 4000
 POLL_S = 0.1
 DISK_POLL_S = 1.0
@@ -129,10 +142,14 @@ def pi_config(cfg):
     return models, settings
 
 
+def template_path(role):
+    return os.path.join(TEMPLATES, ROLES[role]["template"] + ".txt")
+
+
 def pi_command(prompt, role=ROLE):
     command = [PI, "--mode", "json", "-p", "--no-session", "--thinking", "off", "-nc", "-ne", "-ns", "-np", "-na",
-               "--no-mcp", "--no-themes", "--offline", "--tools", ",".join(TOOLS[role]), "--provider", PI_PROVIDER,
-               "--model", PI_MODEL]
+               "--no-mcp", "--no-themes", "--offline", "--tools", ",".join(ROLES[role]["tools"]),
+               "--provider", PI_PROVIDER, "--model", PI_MODEL]
     for extension in EXTENSIONS:
         command += ["-e", extension]
     return command + [prompt]
@@ -145,11 +162,16 @@ def example_files(tcfg, rung):
     return [(n, os.path.join(folder, n)) for n in names if os.path.isfile(os.path.join(folder, n))]
 
 
-def build_prompt(tcfg, rung, language, command_s):
-    """The prompt and its provenance, as prompt.build_prompt gives it."""
+def build_prompt(tcfg, rung, language, command_s, role=ROLE, plan=None):
+    """The prompt and its provenance, as prompt.build_prompt gives it. A plan (worker only) goes where the template
+    marks it; an empty one adds nothing. The plan is only ever a value that is formatted in, never a format."""
     L = P.load_languages()[language]
-    with open(TEMPLATE_PATH, encoding="utf-8") as fh:
+    with open(template_path(role), encoding="utf-8") as fh:
         template = fh.read()
+    plan_block = ""
+    if plan:
+        with open(PLAN_TEMPLATE_PATH, encoding="utf-8") as fh:
+            plan_block = fh.read().format(plan=plan) + "\n"
     task_text = P.spec_part_a(tcfg["spec"], rung)
     also = ""
     if L.get("also_installed"):
@@ -162,9 +184,10 @@ def build_prompt(tcfg, rung, language, command_s):
     prompt = template.format(
         language_name=L["name"], task_text=task_text, toolchain=L["toolchain"], build_run=L["build_run"],
         packages=", ".join(L["packages"]), also_installed=also, entry_file=L["entry_file"], command_s=command_s,
-        build_command=BUILD_COMMANDS[language].format(entry_file=L["entry_file"]), files="\n".join(files) + "\n")
-    return {"prompt": prompt, "prompt_sha256": P.sha256_text(prompt), "template": TEMPLATE_NAME,
-            "template_sha256": P.sha256_file(TEMPLATE_PATH), "languages_sha256": P.sha256_file(P.LANGUAGES_PATH),
+        build_command=BUILD_COMMANDS[language].format(entry_file=L["entry_file"]), files="\n".join(files) + "\n",
+        plan_block=plan_block)
+    return {"prompt": prompt, "prompt_sha256": P.sha256_text(prompt), "template": ROLES[role]["template"],
+            "template_sha256": P.sha256_file(template_path(role)), "languages_sha256": P.sha256_file(P.LANGUAGES_PATH),
             "spec_sha256": P.sha256_file(tcfg["spec"]), "task_text": task_text, "entry_file": L["entry_file"]}
 
 
@@ -379,6 +402,7 @@ class Events:
         self.turns, self.tool_calls, self.settled = 0, 0, False
         self.started = False        # Pi printed at least one event: the container was launched and Pi ran
         self.tool_log, self.stop_reason, self.error_message, self.final_text = [], None, None, ""
+        self.final_calls_tools = False      # the last reply asked for a tool, whatever its stop reason says
         self._open = {}
 
     def feed(self, line):
@@ -408,6 +432,8 @@ class Events:
                 text = "".join(p.get("text", "") for p in content if isinstance(p, dict) and p.get("type") == "text") \
                     if isinstance(content, list) else ""
                 self.final_text = text[:MAX_TEXT]
+                self.final_calls_tools = isinstance(content, list) and any(
+                    isinstance(p, dict) and p.get("type") == "toolCall" for p in content)
             elif kind == "agent_settled":
                 self.settled = True
         except (ValueError, TypeError, KeyError, AttributeError, RecursionError):
@@ -680,8 +706,26 @@ def decide_outcome(refusals, upstream_errors, killed, events, requests):
 
 # -- one attempt -----------------------------------------------------------------------------------------------------------
 
-def role_slug(model, role=ROLE):
-    return "%s__%s" % (role, A.slug(model))
+def role_slug(model, role=ROLE, planner=None):
+    slug = "%s__%s" % (role, A.slug(model))
+    return slug if planner is None else "%s__plan__%s" % (slug, A.slug(planner))
+
+
+def plan_of(rec, redact):
+    """(the plan a worker is given from a planner's record, whether it was cut). The record holds untrusted model text.
+
+    Only a last reply that ended by itself or at the token limit is a plan: not the words beside a tool call, nor what
+    came before an error. A planner that was capped or crashed may so leave none. Returned without NUL or surrogates,
+    which an argument or a file cannot hold, without the key and this machine's home folder, and of at most
+    MAX_PLAN_BYTES of UTF-8.
+    """
+    text = rec.get("final_text")
+    if (rec.get("finish_reason") not in ("stop", "length") or rec.get("final_calls_tools") is not False
+            or not isinstance(text, str)):
+        return "", False
+    text = SURROGATES.sub("\ufffd", text).replace("\x00", "\ufffd")
+    data = RL._host_scrubber()(redact(text)).strip().encode("utf-8")
+    return data[:MAX_PLAN_BYTES].decode("utf-8", "ignore"), len(data) > MAX_PLAN_BYTES
 
 
 def agent_limits(cfg, role=ROLE):
@@ -690,36 +734,51 @@ def agent_limits(cfg, role=ROLE):
             "command_s": cfg.agent["command_s"], "disk_mb": cfg.agent["disk_mb"]}
 
 
-def fingerprint(cfg, model, tcfg, language, rung, repeat, versions):
+def fingerprint(cfg, model, tcfg, language, rung, repeat, versions, role=ROLE, planner=None):
     """What has to be the same for two records to stand side by side. A resume compares it (preflight). Without a
-    task (tcfg None) there is no prompt and no test version."""
-    limits = agent_limits(cfg)
-    pr = build_prompt(tcfg, rung, language, limits["command_s"]) if tcfg else None
+    task (tcfg None) there is no prompt and no test version. What only marking uses is None for a role that is not
+    marked. The prompt of a worker with a plan is hashed without it: each plan is in its own record."""
+    limits, graded = agent_limits(cfg, role), ROLES[role]["graded"]
+    pr = build_prompt(tcfg, rung, language, limits["command_s"], role) if tcfg else None
     models, settings = pi_config(cfg)
-    pi = json.dumps([models, settings, pi_command("")], sort_keys=True)
-    return {"url": cfg.base_url.rstrip("/"), "provider": cfg.pins.get(model), "model": model, "role": ROLE,
-            "max_tokens": cfg.max_tokens, "temperature": cfg.temperature, "seed": cfg.seed_base + repeat,
-            "extra_body": {}, "cap_s": limits["wall_s"], "turns": limits["turns"], "command_s": limits["command_s"],
-            "disk_mb": limits["disk_mb"], "context_window": cfg.agent["context_window"],
-            "tools": list(TOOLS[ROLE]), "pi_settings_sha256": P.sha256_text(pi),
-            "agent_version": versions["agent_version"], "prompt_sha256": pr and pr["prompt_sha256"],
-            "test_version": tcfg and tcfg.get("tests_version"), "limits_sha256": versions["limits_sha256"],
-            "container_version": versions["container_version"], "machine_factor": versions["machine_factor"]}
+    pi = json.dumps([models, settings, pi_command("", role)], sort_keys=True)
+    fp = {"url": cfg.base_url.rstrip("/"), "provider": cfg.pins.get(model), "model": model, "role": role,
+          "max_tokens": cfg.max_tokens, "temperature": cfg.temperature, "seed": cfg.seed_base + repeat,
+          "extra_body": {}, "cap_s": limits["wall_s"], "turns": limits["turns"], "command_s": limits["command_s"],
+          "disk_mb": limits["disk_mb"], "context_window": cfg.agent["context_window"],
+          "tools": list(ROLES[role]["tools"]), "pi_settings_sha256": P.sha256_text(pi),
+          "agent_version": versions["agent_version"], "prompt_sha256": pr and pr["prompt_sha256"],
+          "template_sha256": P.sha256_file(template_path(role)),
+          "test_version": tcfg.get("tests_version") if tcfg and graded else None,
+          "limits_sha256": versions["limits_sha256"] if graded else None,
+          "container_version": versions["container_version"],
+          "machine_factor": versions["machine_factor"] if graded else None}
+    if planner is not None:
+        other = fingerprint(cfg, planner, tcfg, language, rung, repeat, versions, "planner")
+        fp.update(planner_model=planner, planner_turns=other["turns"], planner_cap_s=other["cap_s"],
+                  planner_prompt_sha256=other["prompt_sha256"], planner_template_sha256=other["template_sha256"],
+                  plan_template_sha256=P.sha256_file(PLAN_TEMPLATE_PATH))
+    return fp
 
 
-def run_attempt(cfg, tcfg, model, task, language, rung, repeat, versions, trusted_table, money, rec_path):
-    """Run the agent once and return the (unsealed) record. Raises NotStarted if Pi never started."""
-    slug = role_slug(model)
+def run_attempt(cfg, tcfg, model, task, language, rung, repeat, versions, trusted_table, money, rec_path, role=ROLE,
+                plan_record=None):
+    """Run the agent once and return the (unsealed) record. Raises NotStarted if Pi never started.
+
+    plan_record: the planner's sealed record, for a worker of cfg.planner."""
+    planner = None if plan_record is None else cfg.planner
+    slug = role_slug(model, role, planner)
     attempt_id = A.attempt_id(slug, task, language, rung, repeat)
-    limits, seed = agent_limits(cfg), cfg.seed_base + repeat
-    pr = build_prompt(tcfg, rung, language, limits["command_s"])
-    fp = fingerprint(cfg, model, tcfg, language, rung, repeat, versions)
+    limits, seed = agent_limits(cfg, role), cfg.seed_base + repeat
+    plan, cut = (None, False) if plan_record is None else plan_of(plan_record, C._Redactor(cfg.api_key))
+    pr = build_prompt(tcfg, rung, language, limits["command_s"], role, plan)
+    fp = fingerprint(cfg, model, tcfg, language, rung, repeat, versions, role, planner)
     run_dir = os.path.join(cfg.archive, ".work", attempt_id)
     work, config = prepare_workspace(run_dir, cfg, tcfg, rung, language, pr)
     ledger = ledger_path(rec_path)
     err_path = os.path.join(run_dir, "stderr.log")
-    role = RL.Role(name=ROLE, model=model, turns=limits["turns"], max_tokens=cfg.max_tokens, seed=seed,
-                   temperature=cfg.temperature)
+    relayed = RL.Role(name=role, model=model, turns=limits["turns"], max_tokens=cfg.max_tokens, seed=seed,
+                      temperature=cfg.temperature)
     name = "coding-agent-run-%d-%s" % (os.getpid(), secrets.token_hex(4))
     # the container's own end, for a harness that dies: past the wall limit and every cost lookup
     backstop = int(limits["wall_s"]) + 300 + (90 * limits["requests"] if cfg.billing == "per-request" else 0)
@@ -731,8 +790,8 @@ def run_attempt(cfg, tcfg, model, task, language, rung, repeat, versions, truste
         command = RUN_AGENT + [
             "--work", work, "--agent-config", config, "--socket", socket_path, "--name", name,
             "--tag", versions["agent_version"][:12], "--command-s", str(limits["command_s"]),
-            "--backstop-s", str(backstop), language, "--"] + pi_command(pr["prompt"])
-        with RL.Relay(cfg, money, role, socket_path, ledger) as relay:
+            "--backstop-s", str(backstop), language, "--"] + pi_command(pr["prompt"], role)
+        with RL.Relay(cfg, money, relayed, socket_path, ledger) as relay:
             events, killed, status, wall_s = drive(command, name, err_path, relay, work, limits)
         finished = R.utc_now()
         lookup_s = relay.lookup_wait_s()
@@ -748,26 +807,31 @@ def run_attempt(cfg, tcfg, model, task, language, rung, repeat, versions, truste
     requests = ledger_requests(read_ledger(ledger)[0]) if os.path.exists(ledger) else []
     outcome, cap_limit = decide_outcome(relay.refusals, relay.upstream_errors, killed, events, requests)
     tokens, cost, served = totals(requests, cfg.billing)
-    code, branch = safe_copy(os.path.join(work, pr["entry_file"]))
-    if outcome == R.ENDPOINT_ERROR:
-        code, branch = None, R.ENDPOINT_ERROR
+    code = extraction = None                    # only a marked role has a program file
+    if ROLES[role]["graded"]:
+        code, branch = safe_copy(os.path.join(work, pr["entry_file"]))
+        if outcome == R.ENDPOINT_ERROR:
+            code, branch = None, R.ENDPOINT_ERROR
+        extraction = {"rule_version": X.EXTRACT_VERSION, "status": "ok" if code is not None else "no-code",
+                      "branch": branch, "code": code}
     models, settings = pi_config(cfg)
     record = {
         "kind": "agent-attempt", "record_schema": A.AGENT_RECORD_SCHEMA, "harness_version": A.HARNESS_VERSION,
-        "attempt_id": attempt_id, "role": ROLE, "role_slug": slug, "model": model, "task": task, "language": language,
+        "attempt_id": attempt_id, "role": role, "role_slug": slug, "model": model, "task": task, "language": language,
         "rung": rung, "repeat": repeat, "seed": seed, "trusted": TR.flag(trusted_table, task, rung, language),
         "endpoint": cfg.base_url.rstrip("/") + "/chat/completions", "pin": cfg.pins.get(model),
-        "limits": limits, "tools": list(TOOLS[ROLE]), "extensions": list(EXTENSIONS), "pi_version": pi_version(),
+        "limits": limits, "tools": list(ROLES[role]["tools"]), "extensions": list(EXTENSIONS),
+        "pi_version": pi_version(),
         "agent_version": versions["agent_version"],
         "settings": {"models": models, "settings": settings, "max_tokens": cfg.max_tokens,
                      "temperature_sent": cfg.temperature, "thinking_control_sent": False},
-        "command": pi_command("")[:-1],
+        "command": pi_command("", role)[:-1],
         "prompt": pr["prompt"], "prompt_sha256": pr["prompt_sha256"], "template": pr["template"],
         "template_sha256": pr["template_sha256"], "languages_sha256": pr["languages_sha256"],
         "spec_sha256": pr["spec_sha256"],
         "versions": dict(versions, test_version=tcfg.get("tests_version")), "fingerprint": fp,
         "outcome": outcome, "capped": outcome == "capped", "cap_limit": cap_limit,
-        "finish_reason": events.stop_reason,
+        "finish_reason": events.stop_reason, "final_calls_tools": events.final_calls_tools,
         "error": scrub(events.error_message),
         "turns": min(events.turns, limits["turns"]), "tool_calls": events.tool_calls,
         "tool_log": scrub(events.tool_log), "final_text": scrub(events.final_text),
@@ -778,10 +842,13 @@ def run_attempt(cfg, tcfg, model, task, language, rung, repeat, versions, truste
         "provider": {"pinned": cfg.pins.get(model), "served": served},
         "wall_s": round(wall_s, 3), "lookup_wait_s": round(lookup_s, 3),
         "agent_exit": status, "stderr_tail": stderr,
-        "extraction": {"rule_version": X.EXTRACT_VERSION, "status": "ok" if code is not None else "no-code",
-                       "branch": branch, "code": code},
+        "extraction": extraction,
         "code": code, "started_utc": started, "finished_utc": finished,
     }
+    if plan_record is not None:
+        record.update(planner=planner, plan=plan, plan_chars=len(plan), plan_truncated=cut,
+                      planner_record_id=plan_record["attempt_id"],
+                      planner_record_sha256=plan_record[A.CHECKSUM_FIELD])
     return redact(well_formed(record))         # in this order: the key is taken out of what is written
 
 
@@ -817,27 +884,44 @@ def grade_one(cfg, tcfg, rec, rec_path):
 
 # -- the invocation ---------------------------------------------------------------------------------------------------------
 
+def differences(cfg, tcfg, old, model, language, rung, repeat, versions, role, planner=None):
+    """The names of the settings in which the fingerprint `old` is not that of this invocation."""
+    where = (language, rung, repeat, versions, role, planner)
+    try:
+        new = fingerprint(cfg, model, tcfg, *where)
+    except (OSError, ValueError, KeyError):         # the prompt can no longer be built, so it is not the same
+        new = fingerprint(cfg, model, None, *where)
+        if tcfg is not None and ROLES[role]["graded"]:
+            new["test_version"] = tcfg.get("tests_version")
+    if tcfg is None:                                # the task has left the tasks file: nothing to compare these with
+        for name in ("prompt_sha256", "test_version", "planner_prompt_sha256"):
+            new.pop(name, None)
+    if role == ROLE and planner is None and "template_sha256" not in old:
+        del new["template_sha256"]                  # a worker record made before the roles: its prompt hash stands
+    return {k for k in new if k not in old or old[k] != new[k]}
+
+
+# A planner's record may have been made by another invocation, on another endpoint: a worker takes its plan all the same.
+ENDPOINT_FIELDS = {"url", "provider"}
+
+
 def preflight(cfg, tasks, versions):
-    """False, after saying why, if a record of these models is corrupt or was made with other settings; as run.py's."""
+    """False, after saying why, if a record of these models is corrupt or was made with other settings; as run.py's.
+    With --planner the planner's records count too."""
+    folders = [(model, cfg.role, cfg.planner, set()) for model in cfg.models]
+    if cfg.planner is not None:
+        folders.append((cfg.planner, "planner", None, ENDPOINT_FIELDS))
     different, names, factors = 0, set(), set()
-    for model in cfg.models:
-        for path in R.stored_records(os.path.join(cfg.archive, role_slug(model))):
+    for model, role, planner, ignored in folders:
+        for path in R.stored_records(os.path.join(cfg.archive, role_slug(model, role, planner))):
             try:
                 rec = A.load_verified(path)
                 old, task = rec["fingerprint"], rec["task"]
                 where = (rec["language"], rec["rung"], rec["repeat"], versions)
-            except (ValueError, KeyError, TypeError):
+                differing = differences(cfg, tasks.get(task), old, model, *where, role, planner) - ignored
+            except (ValueError, KeyError, TypeError, AttributeError, RecursionError):
                 print("ABORT: corrupt record %s (it is never overwritten; move it aside)" % path, file=sys.stderr)
                 return False
-            tcfg = tasks.get(task)
-            try:
-                new = fingerprint(cfg, model, tcfg, *where)
-            except (OSError, ValueError, KeyError):         # the prompt can no longer be built, so it is not the same
-                new = fingerprint(cfg, model, None, *where)
-                new["test_version"] = tcfg.get("tests_version")
-            if tcfg is None:
-                del new["prompt_sha256"], new["test_version"]
-            differing = {k for k in new if k not in old or old[k] != new[k]}
             if differing:
                 different += 1
                 names |= differing
@@ -851,22 +935,102 @@ def preflight(cfg, tasks, versions):
     return not different
 
 
-def run_model(cfg, model, tasks, versions, trusted_table, money):
-    """All attempts of one model. Returns the exit code."""
-    slug = role_slug(model)
-    done, skipped, regraded, errors, consecutive = [], [], [], 0, 0
+def load_plan_record(cfg, path, tcfg, task, language, rung, repeat, versions):
+    """The planner's record at `path`, or None, after saying why, if it cannot be taken: corrupt, not the planner's
+    record of this attempt, or made with other settings."""
+    aid = A.attempt_id(role_slug(cfg.planner, "planner"), task, language, rung, repeat)
+    try:
+        rec = A.load_verified(path)
+        same = (rec["kind"], rec["role"], rec["attempt_id"]) == ("agent-attempt", "planner", aid)
+        same = same and isinstance(rec["outcome"], str)
+        differing = differences(cfg, tcfg, rec["fingerprint"], cfg.planner, language, rung, repeat, versions,
+                                "planner") - ENDPOINT_FIELDS
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
+        print("ABORT: corrupt record %s (it is never overwritten; move it aside)" % path, file=sys.stderr)
+        return None
+    if not same or differing:
+        print("ABORT: %s is not a planner record for %s with these settings%s; use another --archive or move it aside"
+              % (path, aid, " (differing: %s)" % ", ".join(sorted(differing)) if differing else ""), file=sys.stderr)
+        return None
+    return rec
+
+
+def run_model(cfg, model, tasks, versions, trusted_table, money, tried):
+    """All attempts of one model. Returns the exit code. `tried` holds the planner records made by this invocation,
+    which --rerun-void does not run a second time."""
+    slug = role_slug(model, cfg.role, cfg.planner)
+    graded = ROLES[cfg.role]["graded"]
+    done, skipped, regraded, unplanned, errors = [], [], [], [], 0
+    consecutive = dict.fromkeys(ROLES, 0)       # per role: a planner that answers must not hide a worker that does not
     capped_out = False
 
     def finish(code):
-        summ = A.seal({"kind": "run-summary", "harness_version": A.HARNESS_VERSION, "model": model, "role": ROLE,
-                       "finished_utc": R.utc_now(), "attempted": done, "skipped": skipped, "grade_only": regraded,
-                       "errors": errors, "exit": code,
+        summ = A.seal({"kind": "run-summary", "harness_version": A.HARNESS_VERSION, "model": model, "role": cfg.role,
+                       "planner": cfg.planner, "finished_utc": R.utc_now(), "attempted": done, "skipped": skipped,
+                       "grade_only": regraded, "no_plan": unplanned, "errors": errors, "exit": code,
                        "versions": dict(versions, test_versions={t: tasks[t].get("tests_version") for t in cfg.tasks})})
         A.write_json_atomic(os.path.join(cfg.archive, slug, "run-%s.json" % R.file_stamp()), summ)
-        print("done: %d attempted, %d skipped, %d grade-only, %d errors" % (len(done), len(skipped), len(regraded), errors))
+        print("done: %d attempted, %d skipped, %d grade-only, %d errors" % (len(done), len(skipped), len(regraded), errors)
+              + (", %d not run for want of a plan" % len(unplanned) if unplanned else ""))
         return code
 
-    for task, language, rung, repeat in R.matrix(cfg, tasks):
+    def attempt(cell, role, model, rec_path, aid, rerun, plan_record=None):
+        """Makes, records and marks one run. Returns (record, None), (None, None) if the cost cap holds it back, or
+        (None, the exit code that ends this model)."""
+        nonlocal errors, capped_out
+        task, language, rung, repeat = cell
+        tcfg = tasks[task]
+        if not money.may_send():
+            capped_out = True
+            print("%s not sent (cost cap reached)" % aid)
+            return None, None
+        if not R.run_gate(cfg.gate_cmd):
+            print("ABORT: gate command failed before %s; nothing written for it" % aid, file=sys.stderr)
+            return None, 3
+        left = running_agents()             # one may still be writing in a folder that is about to be removed
+        if left is None or left:
+            print("ABORT: %s before %s; nothing written for it" % (
+                "podman cannot list the containers" if left is None else
+                "an agent container is still running (%s; stop it, or wait for the other run)" % ", ".join(left), aid),
+                file=sys.stderr)
+            return None, 3
+        if rerun or os.path.lexists(ledger_path(rec_path)):     # a ledger with no record: a run that was cut off
+            set_aside(rec_path)
+        try:
+            rec = run_attempt(cfg, tcfg, model, task, language, rung, repeat, versions, trusted_table, money, rec_path,
+                              role, plan_record)
+        except NotStarted as exc:
+            print("ABORT: the agent did not start for %s (no record written): %s" % (aid, exc), file=sys.stderr)
+            return None, finish(3)
+        A.write_record(rec_path, rec)
+        rec = A.load_verified(rec_path)
+        said = (" program=%s" % rec["extraction"]["branch"] if ROLES[role]["graded"]
+                else " chars=%d" % len(rec["final_text"]))
+        print("%s %s%s turns=%d wall=%ss%s" % (aid, rec["outcome"], "/" + rec["cap_limit"] if rec["capped"] else "",
+                                               rec["turns"], rec["wall_s"], said))
+        done.append(aid)
+        if rec["outcome"] == R.ENDPOINT_ERROR:
+            errors += 1
+            consecutive[role] += 1
+            if ROLES[role]["graded"]:
+                grade_one(cfg, tcfg, rec, rec_path)
+        else:
+            consecutive[role] = 0
+            if ROLES[role]["graded"] and not cfg.no_grade:
+                g = grade_one(cfg, tcfg, rec, rec_path)
+                print("%s grade %s%s" % (aid, g.get("status"),
+                                         "" if g.get("status") != "graded" else (" pass" if g["all_pass"] else " fail")))
+        if money.unknown:
+            print("cost unknown for a request in %s: check it on the provider's account; the next run stops until the "
+                  "ledger holds the cost or has been moved out of the archive" % money.unknown, file=sys.stderr)
+            return None, finish(6)
+        if consecutive[role] >= cfg.max_consecutive_errors:
+            print("ABORT: %d consecutive endpoint errors" % consecutive[role], file=sys.stderr)
+            return None, finish(5)
+        return rec, None
+
+    for cell in R.matrix(cfg, tasks):
+        task, language, rung, repeat = cell
         tcfg = tasks[task]
         rec_path = A.record_path(cfg.archive, slug, task, language, rung, repeat)
         aid = A.attempt_id(slug, task, language, rung, repeat)
@@ -879,8 +1043,8 @@ def run_model(cfg, model, tasks, versions, trusted_table, money):
                 return 2
             rerun = cfg.rerun_void and rec["outcome"] == R.ENDPOINT_ERROR
             if not rerun:
-                if not os.path.exists(A.grade_path(rec_path)) and (rec["outcome"] == R.ENDPOINT_ERROR
-                                                                   or not cfg.no_grade):
+                if graded and not os.path.exists(A.grade_path(rec_path)) and (rec["outcome"] == R.ENDPOINT_ERROR
+                                                                              or not cfg.no_grade):
                     if not R.run_gate(cfg.gate_cmd):
                         print("ABORT: gate failed before grading %s" % aid, file=sys.stderr)
                         return 3
@@ -891,50 +1055,37 @@ def run_model(cfg, model, tasks, versions, trusted_table, money):
                     skipped.append(aid)
                     print("%s skip (record exists)" % aid)
                 continue
-        if not money.may_send():
-            capped_out = True
-            print("%s not sent (cost cap reached)" % aid)
-            continue
-        if not R.run_gate(cfg.gate_cmd):
-            print("ABORT: gate command failed before %s; nothing written for it" % aid, file=sys.stderr)
-            return 3
-        left = running_agents()             # one may still be writing in a folder that is about to be removed
-        if left is None or left:
-            print("ABORT: %s before %s; nothing written for it" % (
-                "podman cannot list the containers" if left is None else
-                "an agent container is still running (%s; stop it, or wait for the other run)" % ", ".join(left), aid),
-                file=sys.stderr)
-            return 3
-        if rerun or os.path.lexists(ledger_path(rec_path)):     # a ledger with no record: a run that was cut off
-            set_aside(rec_path)
-        try:
-            rec = run_attempt(cfg, tcfg, model, task, language, rung, repeat, versions, trusted_table, money, rec_path)
-        except NotStarted as exc:
-            print("ABORT: the agent did not start for %s (no record written): %s" % (aid, exc), file=sys.stderr)
-            return finish(3)
-        A.write_record(rec_path, rec)
-        rec = A.load_verified(rec_path)
-        print("%s %s%s turns=%d wall=%ss program=%s" % (aid, rec["outcome"],
-                                                        "/" + rec["cap_limit"] if rec["capped"] else "",
-                                                        rec["turns"], rec["wall_s"], rec["extraction"]["branch"]))
-        done.append(aid)
-        if rec["outcome"] == R.ENDPOINT_ERROR:
-            errors += 1
-            consecutive += 1
-            grade_one(cfg, tcfg, rec, rec_path)
-        else:
-            consecutive = 0
-            if not cfg.no_grade:
-                g = grade_one(cfg, tcfg, rec, rec_path)
-                print("%s grade %s%s" % (aid, g.get("status"),
-                                         "" if g.get("status") != "graded" else (" pass" if g["all_pass"] else " fail")))
-        if money.unknown:
-            print("cost unknown for a request in %s: check it on the provider's account; the next run stops until the "
-                  "ledger holds the cost or has been moved out of the archive" % money.unknown, file=sys.stderr)
-            return finish(6)
-        if consecutive >= cfg.max_consecutive_errors:
-            print("ABORT: %d consecutive endpoint errors" % consecutive, file=sys.stderr)
-            return finish(5)
+        plan_record = None
+        if cfg.planner is not None:
+            planner_slug = role_slug(cfg.planner, "planner")
+            plan_path = A.record_path(cfg.archive, planner_slug, task, language, rung, repeat)
+            plan_aid = A.attempt_id(planner_slug, task, language, rung, repeat)
+            void = False
+            if os.path.exists(plan_path):
+                plan_record = load_plan_record(cfg, plan_path, tcfg, task, language, rung, repeat, versions)
+                if plan_record is None:
+                    return 2
+                if cfg.rerun_void and plan_record["outcome"] == R.ENDPOINT_ERROR and plan_path not in tried:
+                    plan_record, void = None, True
+            if plan_record is None:
+                if cfg.kind == "openrouter" and not cfg.pins.get(cfg.planner):
+                    print("ABORT: no provider pin for the planner: give provider in the run file, or make its records "
+                          "first with --role planner", file=sys.stderr)
+                    return 2
+                plan_record, code = attempt(cell, "planner", cfg.planner, plan_path, plan_aid, void)
+                if code is not None:
+                    return code
+                if plan_record is None:         # the cost cap holds the planner back, and so the worker
+                    print("%s not sent (cost cap reached)" % aid)
+                    continue
+                tried.add(plan_path)
+            if plan_record["outcome"] == R.ENDPOINT_ERROR:
+                unplanned.append(aid)
+                print("%s not run (the planner's run is void; --rerun-void runs it again)" % aid)
+                continue
+        code = attempt(cell, cfg.role, model, rec_path, aid, rerun, plan_record)[1]
+        if code is not None:
+            return code
     return finish(6 if capped_out else 0)
 
 
@@ -946,6 +1097,8 @@ def parse_args(argv):
                   allow_abbrev=False)
     for name in ("--run-file", "--base-url", "--model", "--tasks", "--languages", "--rungs", "--gate-cmd"):
         ap.add_argument(name, default=None)
+    ap.add_argument("--role", default=ROLE, choices=tuple(ROLES), help="the role to run (default worker)")
+    ap.add_argument("--planner", default=None, help="a model whose plan each worker is given")
     ap.add_argument("--billing", default=None, choices=CF.BILLING)
     for name, kind in (("--repeats", int), ("--seed-base", int), ("--max-tokens", int), ("--temperature", float),
                        ("--budget-usd", float), ("--sandbox-mem-mb", int), ("--sandbox-cpus", float)):
@@ -962,6 +1115,8 @@ def parse_args(argv):
     ap.add_argument("--rerun-void", action="store_true", help="run again the attempts that ended in an endpoint error")
     ap.add_argument("--dry-run", action="store_true", help="print the matrix and recorded spend; no network, no gate")
     cfg = ap.parse_args(argv)
+    if cfg.planner is not None and (cfg.role != ROLE or not cfg.planner):
+        raise R.UsageError("--planner names the planner's model, for worker runs only")
     cfg.cap_s = None            # config.resolve fills it; an agent run's wall limit is the role's wall_s
     try:
         for name, item in (("tasks", str), ("languages", str), ("rungs", int)):
@@ -977,14 +1132,21 @@ def parse_args(argv):
 
 def dry_run(cfg, tasks):
     attempts = recorded = 0
+    plans = {}          # planner record path: whether it is there
     for model in cfg.models:
+        slug = role_slug(model, cfg.role, cfg.planner)
         for task, language, rung, repeat in R.matrix(cfg, tasks):
-            pr = build_prompt(tasks[task], rung, language, cfg.agent["command_s"])
-            exists = os.path.exists(A.record_path(cfg.archive, role_slug(model), task, language, rung, repeat))
-            print("%s prompt=%s exists=%s" % (A.attempt_id(role_slug(model), task, language, rung, repeat),
+            pr = build_prompt(tasks[task], rung, language, cfg.agent["command_s"], cfg.role)
+            exists = os.path.exists(A.record_path(cfg.archive, slug, task, language, rung, repeat))
+            print("%s prompt=%s exists=%s" % (A.attempt_id(slug, task, language, rung, repeat),
                                               pr["prompt_sha256"][:12], exists))
             attempts += 1
             recorded += exists
+            if cfg.planner is not None and not exists:
+                path = A.record_path(cfg.archive, role_slug(cfg.planner, "planner"), task, language, rung, repeat)
+                plans[path] = os.path.exists(path)
+    if cfg.planner is not None:
+        print("planner runs: %d recorded, %d to run" % (sum(plans.values()), len(plans) - sum(plans.values())))
     if cfg.billing == "per-request":
         known, unknown = recorded_costs(cfg.archive)
         budget = "%s, recorded spend: %.6g USD" % (
@@ -993,7 +1155,7 @@ def dry_run(cfg, tasks):
             budget += " known, plus %d of unknown cost" % len(unknown)
     else:
         budget = "none (billing %s)" % cfg.billing
-    limits = agent_limits(cfg)
+    limits = agent_limits(cfg, cfg.role)
     print("models: %d, attempts: %d (%d recorded, %d to run), limits: %d turns, %g s, budget: %s"
           % (len(cfg.models), attempts, recorded, attempts - recorded, limits["turns"], limits["wall_s"], budget))
 
@@ -1001,8 +1163,12 @@ def dry_run(cfg, tasks):
 def main(argv=None):
     try:
         cfg = parse_args(argv if argv is not None else sys.argv[1:])
+        typed = cfg.base_url is not None            # read now: configure() fills it in
         R.configure(cfg)
-        cfg.agent = CF.agent_settings(CF.load_run_file(cfg.run_file) if cfg.run_file is not None else None)
+        run_file = CF.load_run_file(cfg.run_file) if cfg.run_file is not None else None
+        cfg.agent = CF.agent_settings(run_file)
+        if cfg.planner is not None:     # a planner that is not among the models has the run file's "provider", if any
+            cfg.pins.setdefault(cfg.planner, None if typed else (run_file or {}).get("provider"))
     except R.UsageError as exc:
         print("usage: %s" % exc, file=sys.stderr)
         return 2
@@ -1031,7 +1197,7 @@ def main(argv=None):
     except (OSError, ValueError) as exc:
         print("trusted table: %s" % exc, file=sys.stderr)
         return 2
-    if cfg.tests_list and not cfg.dry_run and not cfg.no_grade:
+    if cfg.tests_list and not cfg.dry_run and not cfg.no_grade and ROLES[cfg.role]["graded"]:
         try:
             folders = {os.path.basename(tasks[t]["tests_dir"]) for t in cfg.tasks}
             roots = {os.path.dirname(tasks[t]["tests_dir"]) for t in cfg.tasks}
@@ -1058,9 +1224,9 @@ def main(argv=None):
         code = add_recorded_costs(cfg, money)
         if code:
             return code
-    failure = 0
+    failure, tried = 0, set()
     for model in cfg.models:
-        code = run_model(cfg, model, tasks, versions, trusted_table, money)
+        code = run_model(cfg, model, tasks, versions, trusted_table, money, tried)
         if code in (2, 3) or money.unknown:
             return code
         if code != 6:

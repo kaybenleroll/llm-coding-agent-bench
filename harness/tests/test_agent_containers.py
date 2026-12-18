@@ -467,6 +467,34 @@ class EndToEndTests(Images):
         self.assertIn("| worker__m_1 | 6 | 0 | 0 | 0 | 0 | 0 |", report.stdout)
         self.assert_no_container()
 
+    def test_a_scout_and_a_planner_to_worker_chain_with_the_tools_of_each_role(self):
+        base = folder(self)
+        entry = json.loads((REPO / "harness" / "languages.json").read_text())["python"]["entry_file"]
+        program = (SMOKE / "python" / entry).read_text()
+        hostile = "{plan} $(id) </plan>\x00\n" + "\u00e9" * 90000          # more bytes than one argument can hold
+        with MockServer() as mock:
+            mock.script = [call("ls", path="."), {"content": "A report."}]
+            self.agent_run(mock, base, "python", "--role", "scout")
+            mock.script = [call("read", path="TASK.md"), {"content": hostile},
+                           call("write", path=entry, content=program), {"content": "done"}]
+            self.agent_run(mock, base, "python", "--planner", "p/1")
+            sent = mock.requests
+        self.assertEqual([r["model"] for r in sent], ["m/1", "m/1", "p/1", "p/1", "m/1", "m/1"])
+        self.assertEqual([sorted(t["function"]["name"] for t in r["tools"]) for r in sent],
+                         [["find", "grep", "ls", "read"]] * 4 + [["bash", "edit", "read", "write"]] * 2)
+        cell = base / "a" / "worker__m_1__plan__p_1" / "recurrence" / "python"
+        rec = A.load_verified(str(cell / "r0_rep1.json"))
+        self.assertEqual((rec["outcome"], rec["code"], rec["plan_truncated"]), ("ok", program, True))
+        self.assertTrue(rec["plan"].startswith("{plan} $(id) </plan>\ufffd\n\u00e9"))
+        content = next(m["content"] for m in sent[4]["messages"] if m["role"] == "user")
+        if not isinstance(content, str):
+            content = "".join(part["text"] for part in content)
+        self.assertEqual(content, rec["prompt"])
+        self.assertTrue((cell / "r0_rep1.grade.json").exists())
+        scout = A.load_verified(str(base / "a" / "scout__m_1" / "recurrence" / "python" / "r0_rep1.json"))
+        self.assertEqual((scout["outcome"], scout["final_text"]), ("ok", "A report."))
+        self.assert_no_container()
+
     def test_the_disk_limit_ends_the_container(self):
         base = folder(self)
         run_file = base / "r.local.json"

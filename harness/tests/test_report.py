@@ -140,13 +140,16 @@ class Agents(Base):
         self.agent("alder", repeat=2, wall_s=50, passed=1, capped=True, outcome="capped", cap_limit="turns")
         self.agent("alder", repeat=3, grade="extraction-no-code", outcome="agent-crash")
         self.agent("alder", repeat=4, outcome="endpoint-error", grade="endpoint-error", usd=0.04)
-        self.agent("alder", "planner")
+        self.agent("alder", "planner", grade=None, wall_s=12)
+        self.agent("alder", "scout", grade=None, repeat=9, outcome="endpoint-error", usd=0.5)
         out = self.report()
         self.assertEqual(self.section("Coverage", out)[1:], [
             "| alder | 1* | 3 | 0 | 0 | 0 | 0 | $0.0000 |",
-            "| planner__alder | 1* | 3 | 0 | 0 | 0 | 0 | $0.0000 |",
             "| worker__alder | 3* | 0 | 1 | 0 | 1 | 1 | $0.0400 |"])
         self.assertIn("| worker__alder | 1/3* 33.3% | 41.7% | 30 | 90 | $0.0300 |", out)
+        self.assertEqual(self.section("Planner and scout runs (not marked)", out)[1:], [
+            "| planner__alder | 1 | 0 | 0 | 0 | 12 | 12 | $0.0100 |",
+            "| scout__alder | 1 | 0 | 0 | 1 | - | - | $0.5000 |"])     # its repeat adds nothing to the grid above
 
     def test_a_second_record_of_one_role_model_and_attempt_is_refused(self):
         self.agent("alder")

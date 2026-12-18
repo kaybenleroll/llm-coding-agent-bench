@@ -1,0 +1,25 @@
+Language: {language_name}.
+
+{task_text}
+
+## Your job
+
+Do not write the program. Write a plan that another programmer will follow to write it: the method, the data structures, how input is read and output written, and the cases that are easy to get wrong. Your last reply is the plan, as plain text: only that reply is passed on.
+
+## Environment
+
+You can read and search the files in the current folder. You cannot change them or run anything.
+The programmer's toolchain: {toolchain}.
+{build_run}
+Installed packages: {packages}.
+{also_installed}
+The programmer builds and runs as the marker does:
+
+    {build_command}
+
+## Files
+
+{files}
+## What is marked
+
+One source file named `{entry_file}`: it is copied on its own into a clean container and built and run as described above, and its output is compared byte for byte with the expected output.

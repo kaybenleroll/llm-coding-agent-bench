@@ -1,0 +1,7 @@
+## Plan
+
+A planner, which could read this folder but not run anything, wrote the plan below for this task. It may be wrong or incomplete: the task text above is what counts.
+
+<plan>
+{plan}
+</plan>
