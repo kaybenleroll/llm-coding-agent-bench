@@ -2,7 +2,7 @@ Language: {language_name}.
 
 {task_text}
 
-## Environment
+{plan_block}## Environment
 
 You work in the current folder. There is no network and nothing can be installed.
 Toolchain: {toolchain}.

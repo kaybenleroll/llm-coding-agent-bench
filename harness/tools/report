@@ -5,7 +5,8 @@
 
 RESULTS_DIR is the --archive of run.py (default results/ in the repository). The report is Markdown on stdout; see
 harness/README.md for what counts. The archive of agent_run.py (results-agent/) is read the same way, one row for each
-role and model. Exit status: 0 report printed, 2 bad folder, no records or a corrupt record.
+role and model (and planner, for a worker with a plan); planner and scout runs are not marked and have their own table.
+Exit status: 0 report printed, 2 bad folder, no records or a corrupt record.
 """
 
 import argparse
@@ -31,6 +32,7 @@ FINGERPRINT_FIELDS = ("url", "max_tokens", "temperature", "extra_body", "cap_s",
 AGENT_FINGERPRINT_FIELDS = ("turns", "command_s", "disk_mb", "context_window", "tools", "pi_settings_sha256",
                             "agent_version")
 AGENT_KIND = "agent-attempt"
+UNMARKED_ROLES = ("planner", "scout")       # their runs have no marking: time and cost only
 FIGURES = ["passed", "tests", "median s", "total s", "cost"]
 
 
@@ -176,6 +178,27 @@ def coverage_row(name, model, grid):
             cost_text(model["warmups"] + [a["rec"] for a in not_counted], "$0.0000" if per_request else "-")]
 
 
+def unmarked(rows):
+    """The table of the planner and scout runs: nothing is marked, so only how they ended, time and cost."""
+    out = []
+    for name in sorted(rows):
+        records = [a["rec"] for a in rows[name]["attempts"].values()]
+        ran = [r for r in records if r["outcome"] != R.ENDPOINT_ERROR]
+        out.append([name, str(len(records)), str(sum(bool(r.get("capped")) for r in ran)),
+                    str(sum(r["outcome"] == "agent-crash" for r in ran)), str(len(records) - len(ran)),
+                    *time_texts([r["wall_s"] for r in ran]), cost_text(records)])
+    return table("Planner and scout runs (not marked)",
+                 ["model", "runs", "capped", "crashed", "endpoint error", "median s", "total s", "cost"], out)
+
+
+def role_of(model):
+    """The unmarked role this row is of, or None for a row of marked runs."""
+    for a in model["attempts"].values():
+        if a["rec"].get("kind") == AGENT_KIND and a["rec"].get("role") in UNMARKED_ROLES:
+            return a["rec"]["role"]
+    return None
+
+
 def settings_of(a):
     """(field, what it is specific to, value) of the settings behind one attempt."""
     rec, (task, level, language, repeat) = a["rec"], a["cell"]
@@ -187,6 +210,9 @@ def settings_of(a):
         return
     for field in FINGERPRINT_FIELDS + (AGENT_FINGERPRINT_FIELDS if rec.get("kind") == AGENT_KIND else ()):
         yield field, "", fp.get(field)
+    if "planner_model" in fp:           # compared among the workers with a plan only; the planner itself may differ
+        for field in ("planner_turns", "planner_cap_s", "planner_template_sha256", "plan_template_sha256"):
+            yield field, "", fp.get(field)
     seed = fp.get("seed")
     yield "seed_base", "", seed - repeat if isinstance(seed, int) else None
     yield "test_version", task, fp.get("test_version")
@@ -221,7 +247,17 @@ def settings_lines(models):
     return lines
 
 
-def report(label, models):
+def report(label, rows):
+    others = {name: m for name, m in rows.items() if role_of(m)}
+    models = {name: m for name, m in rows.items() if name not in others}
+    tail = []
+    for role in UNMARKED_ROLES:     # settings are compared within a role: the roles differ by design
+        tail += [x for line in settings_lines({n: m for n, m in others.items() if role_of(m) == role})
+                 for x in ("", line)]
+    if others:
+        tail += unmarked(others)
+    if not models:
+        return "\n".join(["Results: %s   No marked runs." % label] + tail)
     attempts = [a for m in models.values() for a in m["attempts"].values()]
     tasks, levels, languages, repeats = (sorted({a["cell"][i] for a in attempts}) for i in range(4))
     grid = set(itertools.product(tasks, levels, languages, repeats))
@@ -250,7 +286,7 @@ def report(label, models):
 
     lines += grouped("By task and level", "task, level", lambda cell: cell[:2], lambda g: "%s %s" % g)
     lines += grouped("By language", "language", lambda cell: cell[2], str)
-    return "\n".join(lines)
+    return "\n".join(lines + tail)
 
 
 def main(argv=None):

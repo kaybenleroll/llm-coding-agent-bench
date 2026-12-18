@@ -2,7 +2,8 @@
 
 It takes run_agent.sh's arguments, posts the conversation to the relay's unix socket (the fake model is behind it),
 prints Pi's JSON events and carries out the tool calls the model asks for, in the work folder. Besides "write" it has
-tools that make a run go wrong on purpose. Its process id goes to $FAKE_DIR/<container name>.pid."""
+tools that make a run go wrong on purpose. Its process id goes to $FAKE_DIR/<container name>.pid and each launch's
+arguments, one line of JSON, to $FAKE_DIR/launches."""
 import http.client
 import json
 import os
@@ -90,6 +91,8 @@ def main(argv):
         return 125
     with open(os.path.join(os.environ["FAKE_DIR"], options["--name"] + ".pid"), "w") as fh:
         fh.write(str(os.getpid()))
+    with open(os.path.join(os.environ["FAKE_DIR"], "launches"), "a") as fh:
+        fh.write(json.dumps(argv) + "\n")
     work, sock, prompt = options["--work"], options["--socket"], argv[-1]
     messages = [{"role": "user", "content": prompt}]
     emit("session", version=3, id="fake", cwd="/work/repo")
@@ -116,8 +119,9 @@ def main(argv):
                                          "errorMessage": str(exc)})
             break
         reason = {"tool_calls": "toolUse", "content_filter": "error"}.get(finish, finish)
-        emit("message_end", message={"role": "assistant", "content": [{"type": "text", "text": text}],
-                                     "stopReason": reason})
+        content = [{"type": "text", "text": text}] + [{"type": "toolCall", "id": c["id"], "name": c["name"]}
+                                                      for c in calls]
+        emit("message_end", message={"role": "assistant", "content": content, "stopReason": reason})
         if not calls or reason == "error":
             break
         messages.append({"role": "assistant", "content": text or None, "tool_calls": [

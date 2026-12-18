@@ -7,7 +7,7 @@ Runs one model through the tasks, one attempt at a time, and marks each program.
 | File | What it does |
 |---|---|
 | `run.py` | The run loop: prompt, request, extract the program, mark it, save the records |
-| `agent_run.py`, `relay.py`, `templates/agent_v1.txt` | [Agent runs](#agent-runs): the Pi coding agent writes the program in a container with no network, and reaches the model through the relay |
+| `agent_run.py`, `relay.py`, `templates/{agent,planner,scout,worker_plan}_v1.txt` | [Agent runs](#agent-runs): the Pi coding agent plans, scouts or writes the program in a container with no network, and reaches the model through the relay |
 | `config.py`, `endpoints.json`, `run.example.json` | The endpoint catalogue, the run file, key files and how they combine with the command line |
 | `prompt.py`, `templates/single_shot_v2.txt`, `languages.json` | Build the prompt from a task text and a language |
 | `tasks.json` | The task registry: text file, test folder, test version, levels, which test files each level is marked on |
@@ -95,11 +95,29 @@ A per-token service that reports no cost is not supported. A rented server (bill
 
 Endpoint, models, keys and run size are those of `run.py`, with the same options, apart from `--cap-s` (a `cap_s` in the run file is not used), `--no-warmup` (there is no warm-up) and `--published`. `--archive` defaults to `results-agent/`. The limits are in the `agent` object of the run file; these are the defaults:
 
-    "agent": {"context_window": 128000, "command_s": 120, "disk_mb": 512, "roles": {"worker": {"turns": 100, "wall_s": 3600}}}
+    "agent": {"context_window": 128000, "command_s": 120, "disk_mb": 512, "roles": {"worker": {"turns": 100, "wall_s": 3600}, "planner": {"turns": 20, "wall_s": 600}, "scout": {"turns": 20, "wall_s": 900}}}
 
-`context_window` is what Pi is told about the model, `command_s` the limit of one shell command, `disk_mb` the most the work folder may hold (a folder that cannot be read, more than 100000 entries or more than 64 levels count as over it), `turns` and `wall_s` the limits of one run. The requests of one run are capped at twice `turns`. Run one `agent_run.py` at a time on a machine: it refuses to start an attempt while an agent container is running. `max_tokens` applies to each request.
+`context_window` is what Pi is told about the model, `command_s` the limit of one shell command, `disk_mb` the most the work folder may hold (a folder that cannot be read, more than 100000 entries or more than 64 levels count as over it), `turns` and `wall_s` the limits of one run of a [role](#roles). The requests of one run are capped at twice `turns`. Run one `agent_run.py` at a time on a machine: it refuses to start an attempt while an agent container is running. `max_tokens` applies to each request.
 
-The agent starts with the task text (`TASK.md`), the worked example of the level and the build files that marking uses; it never sees the tests. Only the file named in the prompt is marked: it is copied out (a regular file of at most 1 MiB of UTF-8, links not followed) and marked as any other program.
+The agent starts with the task text (`TASK.md`), the worked example of the level and the build files that marking uses; it never sees the tests. Only the file a worker is told to write is marked: it is copied out (a regular file of at most 1 MiB of UTF-8, links not followed) and marked as any other program.
+
+### Roles
+
+A run is of one role. The model is the run's model (`--model`, or `models` of the run file); the instructions are the role's template in `templates/`; its limits are in `agent.roles`.
+
+| `--role` | Instructions | Tools | Output |
+|---|---|---|---|
+| `worker` (default) | `agent_v1.txt` | `read`, `bash`, `edit`, `write` | The program file, which is marked |
+| `planner` | `planner_v1.txt` | `read`, `grep`, `find`, `ls` | A plan, as the text of its last reply. Not marked |
+| `scout` | `scout_v1.txt` | `read`, `grep`, `find`, `ls` | A report, as text. Not marked |
+
+A worker runs alone, or with `--planner NAME`, which gives it the plan of that model (it may be the worker's own):
+
+    python3 -I harness/agent_run.py --run-file run.local.json --planner NAME
+
+For each worker run the planner record of the same task, language, level and repeat is used. It is made first if it is missing, and one record serves every worker that asks for it. A planner record is refused (exit 2) if it is corrupt, is not of that attempt, or was made with other settings; its URL and provider pin may differ, so a planner on another endpoint is run first, by its own invocation with `--role planner`. An `openrouter` planner that has to be run needs a pin: its own if it is among the run file's `models`, else the run file's `provider`. If the planner's run is void, the worker is not run; `--rerun-void` runs the planner again.
+
+The plan goes into the worker's prompt, above the description of the environment. It is the planner's last reply only if that reply ended by itself or at the token limit: a planner that was capped or crashed may leave no plan, and the worker then runs with the prompt it would have had alone (`plan_chars` 0). A plan is passed as at most 64 KiB of UTF-8 (`plan_truncated` says it was cut), since the prompt is one argument of a command.
 
 ### Outcomes
 
@@ -114,11 +132,11 @@ The first that applies:
 | `agent-crash` | | Pi ended without saying it had finished. A failed run |
 | `ok` | | None of the above |
 
-Every run but a void one is marked; without a usable file it is marked as `no code`. If Pi did not start at all, nothing is recorded and the run stops.
+Every worker run but a void one is marked; without a usable file it is marked as `no code`. If Pi did not start at all, nothing is recorded and the run stops.
 
 ### Records, resume and cost
 
-Each run has a record, `results-agent/worker__<model>/<task>/<language>/r<rung>_rep<repeat>.json`, its marking, and a ledger (`.ledger.jsonl`) with one line before each request and one after. As for `run.py`, an existing record is skipped, a missing marking is made, and records made with other settings are refused. `--rerun-void` runs the void runs again; the old record, marking and ledger are renamed to `.void-<n>`.
+Each run has a record, `results-agent/<role>__<model>/<task>/<language>/r<rung>_rep<repeat>.json` (`worker__<model>__plan__<planner model>` for a worker with a plan), its marking if it is a worker's, and a ledger (`.ledger.jsonl`) with one line before each request and one after. As for `run.py`, an existing record is skipped, a missing marking is made, and records made with other settings are refused. The record of a worker with a plan also holds the plan, its length and the planner record's id and checksum. `--rerun-void` runs the void runs again; the old record, marking and ledger are renamed to `.void-<n>`.
 
 The cost already spent is the sum over **every** ledger under the archive, of any model, void and cut-off runs included. A request with an unknown cost stops the run (exit 6) until the cost has been added to the ledger or the ledger moved out of the archive. A request with no closing line is one of these.
 
@@ -161,7 +179,7 @@ Exit codes of `run.py`: 0 done, 2 usage or configuration error, a refusal, a cor
 
 Compares the models in a results folder (default `results/`), in Markdown on stdout. It writes no file and uses no network. To compare models, run them into one `--archive`. The tables are coverage, totals, by task and level, and by language; rows are in model name order, and there is no ranking or combined score. Each gives the attempts that passed every test out of those counted, the mean share of tests passed, the median and total request time (`wall_s`) and the cost.
 
-The archive of [agent runs](#agent-runs) (`results-agent`) is read the same way, with one row for each role and model (`worker__<model>`); there `wall_s` is the time of the whole run without cost lookups, the agent's own limits are among the settings compared, and a run set aside by `--rerun-void` is not shown (its spend is in its ledger).
+The archive of [agent runs](#agent-runs) (`results-agent`) is read the same way, with one row for each role and model (`worker__<model>`, and `worker__<model>__plan__<planner model>`). Planner and scout runs are not marked: a last table gives their number, how they ended, time and cost. The time and cost of a worker with a plan are the worker's own, without the planner's. In an agent archive `wall_s` is the time of the whole run without cost lookups, the agent's own limits are among the settings compared, and a run set aside by `--rerun-void` is not shown (its spend is in its ledger).
 
 - The grid is every combination of the tasks, levels, languages and repeat numbers seen in any model's records, so something that no model ran does not show. `*` marks a row with fewer counted attempts than the grid has.
 - Counted: every graded attempt, whatever the result, and an answer with no usable program (`no code`, a fail with 0% of tests). Attempts on untrusted combinations count too; their number is in the header.

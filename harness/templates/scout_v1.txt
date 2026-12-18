@@ -1,0 +1,18 @@
+Language: {language_name}.
+
+{task_text}
+
+## Your job
+
+Do not solve the task. Look through the current folder and report what a programmer starting on this task needs to know: which files are there, what each holds, and any detail in them that the task text leaves out or that is easy to get wrong. Your last reply is the report, as plain text: only that reply is kept.
+
+## Environment
+
+You can read and search the files in the current folder. You cannot change them or run anything.
+The programmer's toolchain: {toolchain}.
+{build_run}
+Installed packages: {packages}.
+{also_installed}
+## Files
+
+{files}

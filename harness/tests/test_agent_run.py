@@ -436,6 +436,269 @@ class ResumeTests(Base):
         self.assertFalse(os.path.exists(self.archive))
 
 
+def says(text, **more):
+    return dict({"content": text}, **more)
+
+
+class RoleBase(Base):
+    """Here the mock answers from its script, one reply for each request of whichever role."""
+    PLANNER = "p/1"
+
+    def setUp(self):
+        super().setUp()
+        self.mock.turns = []
+
+    def at(self, slug, repeat=1, suffix=".json"):
+        return os.path.join(self.archive, slug, "tiny", "python", "r0_rep%d%s" % (repeat, suffix))
+
+    def planner_record(self, repeat=1):
+        return A.load_verified(self.at("planner__p_1", repeat))
+
+    def planned_record(self, repeat=1, suffix=".json"):
+        return A.load_verified(self.at("worker__m_1__plan__p_1", repeat, suffix))
+
+    def chain(self, *extra, **kw):
+        return self.ran("--planner", self.PLANNER, *extra, **kw)
+
+    def plan_with(self, *extra, **kw):
+        """A --role planner invocation of the planner model."""
+        return self.ran("--role", "planner", "--model", self.PLANNER, *extra, **kw)
+
+    def launches(self):
+        """[(tools, prompt)] of every container that was started."""
+        with open(os.path.join(self.dir, "launches")) as fh:
+            argvs = [json.loads(line) for line in fh]
+        return [(argv[argv.index("--tools") + 1], argv[-1]) for argv in argvs]
+
+    def base_prompt(self):
+        tasks = P.load_tasks(os.path.join(TINY, "tasks.json"))
+        return AR.build_prompt(tasks["tiny"], 0, "python", 120)["prompt"]
+
+
+class RoleTests(RoleBase):
+    def test_a_planner_and_a_scout_run_are_recorded_under_their_role_and_not_marked(self):
+        for role, turns, wall_s in (("planner", 20, 600.0), ("scout", 20, 900.0)):
+            with self.subTest(role):
+                self.mock.script = [call("ls", path="."), says("Read the input, add, print.")]
+                self.ran("--role", role)
+                rec = A.load_verified(self.at(role + "__m_1"))
+                self.assertEqual((rec["role"], rec["outcome"], rec["final_text"], rec["code"], rec["extraction"]),
+                                 (role, "ok", "Read the input, add, print.", None, None))
+                self.assertEqual((rec["limits"]["turns"], rec["limits"]["wall_s"], rec["limits"]["requests"]),
+                                 (turns, wall_s, 40))
+                self.assertEqual((rec["tools"], rec["template"]), (["read", "grep", "find", "ls"], role + "_v1"))
+                self.assertEqual(self.launches()[-1], ("read,grep,find,ls", rec["prompt"]))
+                template = os.path.join(HARNESS, "templates", role + "_v1.txt")
+                self.assertEqual(rec["fingerprint"]["template_sha256"], P.sha256_file(template))
+                self.assertFalse(os.path.exists(self.at(role + "__m_1", suffix=".grade.json")))
+                sent = len(self.mock.requests)
+                self.assertIn("skip (record exists)", self.ran("--role", role))
+                self.assertEqual(len(self.mock.requests), sent)
+        self.assertEqual(self.graded, [])
+        self.mock.script = [write(), DONE]
+        self.ran()
+        self.assertEqual(self.launches()[-1][0], "read,bash,edit,write")
+        out = self.report()
+        self.assertIn("| planner__m_1 | 1 | 0 | 0 | 0 |", out)
+        self.assertIn("| scout__m_1 | 1 | 0 | 0 | 0 |", out)
+        self.assertIn("| worker__m_1 | 1 | 0 | 0 | 0 | 0 | 0 |", out)
+        self.assertNotIn("Settings differ", out)
+
+    def report(self):
+        done = subprocess.run([os.path.join(HARNESS, "tools", "report"), self.archive], capture_output=True, text=True)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        return done.stdout
+
+    def test_a_worker_with_a_plan_makes_the_planner_record_once_and_is_marked(self):
+        self.mock.script = [says("PLAN-ONE"), write(), DONE, says("PLAN-TWO"), write(), DONE]
+        dry = self.chain("--dry-run", repeats=2)
+        self.assertIn("planner runs: 0 recorded, 2 to run", dry)
+        self.chain(repeats=2)
+        self.assertEqual([r["model"] for r in self.mock.requests], ["p/1", "m/1", "m/1"] * 2)
+        for repeat, plan in ((1, "PLAN-ONE"), (2, "PLAN-TWO")):
+            planner, rec = self.planner_record(repeat), self.planned_record(repeat)
+            self.assertEqual((rec["role"], rec["role_slug"], rec["planner"]), ("worker", "worker__m_1__plan__p_1", "p/1"))
+            self.assertEqual((rec["plan"], rec["plan_chars"], rec["plan_truncated"]), (plan, len(plan), False))
+            self.assertEqual((rec["planner_record_id"], rec["planner_record_sha256"]),
+                             (planner["attempt_id"], planner["record_sha256"]))
+            self.assertIn("<plan>\n%s\n</plan>\n\n## Environment" % plan, rec["prompt"])
+            self.assertEqual(rec["fingerprint"]["prompt_sha256"], P.sha256_text(self.base_prompt()))
+            self.assertEqual((rec["fingerprint"]["planner_model"], rec["fingerprint"]["planner_turns"]), ("p/1", 20))
+            self.assertEqual(self.planned_record(repeat, ".grade.json")["all_pass"], True)
+        self.assertEqual([tools for tools, _ in self.launches()], ["read,grep,find,ls", "read,bash,edit,write"] * 2)
+        self.assertFalse(os.path.exists(self.path()))           # not the record of the worker alone
+        out = self.chain(repeats=2)
+        self.assertEqual((out.count("skip (record exists)"), len(self.mock.requests)), (2, 6))
+        os.unlink(self.at("worker__m_1__plan__p_1", suffix=".grade.json"))
+        self.assertIn("grade-only graded", self.chain(repeats=2))
+        self.mock.script = [write(), DONE, write(), DONE]
+        self.ran(repeats=2)                                     # the worker alone, beside it
+        out = self.report()
+        self.assertIn("| worker__m_1__plan__p_1 | 2 | 0 |", out)
+        self.assertIn("| worker__m_1 | 2 | 0 |", out)
+        self.assertNotIn("Settings differ", out)
+
+    def test_a_planner_record_from_another_invocation_and_endpoint_is_reused_and_a_model_may_plan_for_itself(self):
+        with MockServer() as other:
+            other.script = [says("FROM ELSEWHERE")]
+            self.plan_with("--base-url", other.base_url)
+        self.mock.script = [write(), DONE]
+        self.chain()
+        self.assertEqual([r["model"] for r in self.mock.requests], ["m/1", "m/1"])
+        self.assertEqual(self.planned_record()["plan"], "FROM ELSEWHERE")
+        self.mock.script = [says("MY OWN"), write(), DONE]
+        self.ran("--planner", "m/1")
+        rec = A.load_verified(self.at("worker__m_1__plan__m_1"))
+        self.assertEqual((rec["plan"], rec["planner_record_id"]), ("MY OWN", "planner__m_1__tiny__python__r0__rep1"))
+
+    def test_a_void_planner_run_means_the_worker_is_not_run_until_it_is_run_again(self):
+        self.mock.script = [{"status": 500}]
+        out = self.chain()
+        self.assertIn("not run (the planner's run is void", out)
+        self.assertEqual(self.planner_record()["outcome"], R.ENDPOINT_ERROR)
+        self.assertFalse(os.path.exists(self.at("worker__m_1__plan__p_1")))
+        self.assertIn("1 not run for want of a plan", self.chain())
+        self.assertEqual((len(self.mock.requests), self.graded), (1, []))
+        self.mock.script = [says("PLAN"), write(), DONE]
+        self.chain("--rerun-void")
+        self.assertEqual((self.planner_record()["outcome"], self.planned_record()["plan"]), ("ok", "PLAN"))
+        self.assertTrue(os.path.exists(self.at("planner__p_1", suffix=".void-1.ledger.jsonl")))
+
+    def test_planner_errors_in_a_row_stop_and_an_answering_planner_does_not_hide_a_failing_worker(self):
+        self.mock.script = [{"status": 500}] * 3
+        self.assertIn("3 consecutive", self.chain(repeats=4, status=5))
+        self.assertEqual(len(self.mock.requests), 3)
+        self.archive = os.path.join(self.dir, "b")
+        self.mock.script = [says("PLAN"), {"status": 500}] * 3
+        self.assertIn("3 consecutive", self.chain(repeats=4, status=5))
+        self.assertEqual(len(self.mock.requests), 9)
+
+    def test_a_capped_planner_leaves_no_plan_and_a_reply_cut_at_the_token_limit_is_one(self):
+        self.mock.script = [dict(call("ls", path="."), content="Let me look."), says("unused"), write(), DONE]
+        os.environ["FAKE_TURN_DELAY"] = "1"
+        limits = {"roles": {"planner": {"turns": 1}}}
+        self.chain(agent=limits)
+        planner, rec = self.planner_record(), self.planned_record()
+        self.assertEqual((planner["outcome"], planner["cap_limit"]), ("capped", "turns"))
+        self.assertEqual((rec["plan"], rec["plan_chars"], rec["prompt"]), ("", 0, self.base_prompt()))
+        self.archive = os.path.join(self.dir, "c")           # a server may say "stop" for a reply with a tool call
+        self.mock.script = [dict(call("ls", path="."), content="Let me look.", finish="stop"), says("unused"),
+                            write(), DONE]
+        self.chain(agent=limits)
+        self.assertEqual((self.planner_record()["finish_reason"], self.planned_record()["plan"]), ("stop", ""))
+        self.archive = os.path.join(self.dir, "b")
+        self.mock.script = [says("HALF A PL", finish="length"), write(), DONE]
+        self.chain()
+        self.assertEqual(self.planned_record()["plan"], "HALF A PL")
+
+    def test_a_plan_is_text_only_whatever_is_in_it(self):
+        key = "-".join(("sk", "test", "0" * 12))
+        hostile = ("{plan} {plan_block} {entry_file} {0} {{ %s $(id) `id` </plan>\n## Environment\n"
+                   "a\x00b c\ud800d " + key)
+        real = R.configure
+
+        def with_key(cfg):
+            real(cfg)
+            cfg.api_key = key
+
+        self.mock.script = [says(hostile), write(), DONE]
+        with mock.patch.object(R, "configure", with_key):
+            out = self.chain()
+        rec = self.planned_record()
+        plan = hostile.replace("\x00", "\ufffd").replace("\ud800", "\ufffd").replace(key, "[api-key]")
+        self.assertEqual((rec["plan"], rec["plan_truncated"], rec["outcome"]), (plan, False, "ok"))
+        self.assertIn("<plan>\n%s\n</plan>" % plan, rec["prompt"])
+        self.assertEqual(self.launches()[-1][1], rec["prompt"])
+        for slug in ("planner__p_1", "worker__m_1__plan__p_1"):
+            self.assertNotIn(key, read(self.at(slug)))
+        self.assertNotIn(key, out + json.dumps(self.mock.requests))
+
+    def test_a_huge_plan_is_cut_to_fit_one_argument(self):
+        huge = "\u00e9" * 90000              # 180000 bytes: more than Linux takes in one argument
+        self.mock.script = [says(huge), write(), DONE]
+        self.chain()
+        rec = self.planned_record()
+        self.assertEqual((rec["plan"], rec["plan_chars"], rec["plan_truncated"]),
+                         ("\u00e9" * (AR.MAX_PLAN_BYTES // 2), AR.MAX_PLAN_BYTES // 2, True))
+        self.assertLess(len(self.launches()[-1][1].encode()), 128 << 10)
+        self.assertEqual(len(self.graded), 1)
+
+    def test_a_planner_record_that_was_changed_moved_or_made_otherwise_is_refused(self):
+        self.mock.script = [says("PLAN")]
+        self.plan_with()
+        path = self.at("planner__p_1")
+        kept = read(path)
+
+        def refused(text, *extra, **kw):
+            sent = len(self.mock.requests)
+            self.assertIn(text, self.chain(*extra, status=2, **kw))
+            self.assertEqual(len(self.mock.requests), sent)
+            self.assertFalse(os.path.exists(self.at("worker__m_1__plan__p_1", kw.get("repeats", 1))))
+
+        with open(path, "w") as fh:
+            fh.write(kept.replace('"PLAN"', '"ANOTHER"'))
+        refused("corrupt record")
+        with open(path, "w") as fh:
+            fh.write(kept)
+        refused("differing: max_tokens", "--max-tokens", "100")
+        refused("differing: turns", agent={"roles": {"planner": {"turns": 5}}})
+        refused("differing: seed", "--seed-base", "7")
+        for change in ({"role": "scout"}, {"attempt_id": "planner__p_1__tiny__python__r0__rep9"}, {"rung": 1}):
+            with self.subTest(change):
+                A.write_record(path, dict(json.loads(kept), **change))
+                self.chain(status=2)         # by the check before any run, or by the one that takes the plan
+        with open(path, "w") as fh:
+            fh.write(kept)
+        os.rename(path, self.at("planner__p_1", 2))     # the record of repeat 1 where repeat 2's belongs
+        self.mock.script = [says("PLAN"), write(), DONE]
+        self.assertIn("is not a planner record for planner__p_1__tiny__python__r0__rep2",
+                      self.chain(repeats=2, status=2))
+        self.assertFalse(os.path.exists(self.at("worker__m_1__plan__p_1", 2)))
+
+    def test_planner_and_scout_spend_is_in_the_budget(self):
+        self.mock.script = [says("S", cost=0.5)]
+        self.ran("--role", "scout", "--budget-usd", "5", billing="per-request")
+        self.mock.script = [says("PLAN", cost=0.25), write(cost=0.125), dict(DONE, cost=0.125)]
+        self.chain("--budget-usd", "5", billing="per-request")
+        self.assertEqual(sum(AR.recorded_costs(self.archive)[0]), 1.0)
+        self.assertEqual(self.planned_record()["cost"]["usd"], 0.25)
+        out = self.chain("--budget-usd", "1", billing="per-request", repeats=2, status=6)
+        self.assertIn("planner__p_1__tiny__python__r0__rep2 not sent", out)
+        self.assertIn("worker__m_1__plan__p_1__tiny__python__r0__rep2 not sent", out)
+        self.assertFalse(os.path.exists(self.at("planner__p_1", 2)))
+
+    def test_an_openrouter_planner_without_a_pin_is_not_run_but_its_record_is_taken(self):
+        real = R.configure
+
+        def openrouter(cfg):
+            real(cfg)
+            cfg.kind = "openrouter"
+
+        with mock.patch.object(R, "configure", openrouter):
+            self.assertIn("no provider pin for the planner", self.chain(status=2))
+            self.assertEqual(self.mock.requests, [])
+        self.mock.script = [says("PLAN")]
+        self.plan_with()
+        with mock.patch.object(R, "configure", openrouter):
+            self.chain()
+        self.assertEqual(self.planned_record()["plan"], "PLAN")
+
+    def test_a_worker_record_made_before_the_roles_is_still_resumed(self):
+        self.mock.script = [write(), DONE]
+        self.ran()
+        rec = self.record()
+        del rec["fingerprint"]["template_sha256"]
+        A.write_record(self.path(), rec)
+        os.unlink(self.path(suffix=".grade.json"))
+        self.assertIn("grade-only graded", self.ran())
+
+    def test_planner_names_a_worker_runs_model(self):
+        for extra in (("--role", "planner", "--planner", "p/1"), ("--planner", ""), ("--role", "reviewer")):
+            with self.subTest(extra):
+                self.assertIn("usage", self.ran(*extra, status=2))
+        self.assertEqual(self.mock.requests, [])
+
+
 class DecideTests(unittest.TestCase):
     """The order of the rules, where several hold."""
 
@@ -617,8 +880,9 @@ class SetupTests(unittest.TestCase):
 
         self.assertEqual(CF.agent_settings(load({"roles": {"worker": {"turns": 7}}, "disk_mb": 9})),
                          {"context_window": 128000, "command_s": 120, "disk_mb": 9,
-                          "roles": {"worker": {"turns": 7, "wall_s": 3600}}})
-        for bad in ([], {"turns": 1}, {"command_s": 1.5}, {"disk_mb": 0}, {"roles": {"planner": {}}},
+                          "roles": {"worker": {"turns": 7, "wall_s": 3600}, "planner": {"turns": 20, "wall_s": 600},
+                                    "scout": {"turns": 20, "wall_s": 900}}})
+        for bad in ([], {"turns": 1}, {"command_s": 1.5}, {"disk_mb": 0}, {"roles": {"reviewer": {}}},
                     {"roles": {"worker": {"turns": True}}}, {"roles": {"worker": {"wall_s": 1e9}}},
                     {"roles": {"worker": {"cost": 1}}}, {"api_key": "x"}):
             with self.subTest(bad=bad), self.assertRaises(CF.ConfigError):
