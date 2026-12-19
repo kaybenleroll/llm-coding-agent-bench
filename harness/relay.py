@@ -211,17 +211,21 @@ class _Split:
     """Redacts a key that arrives in pieces. Every string in a delta, but for FIXED_FIELDS and the whole-value fields of reasoning_details, holds back an end that could
     be the start of the key until a later piece settles it; the chunk that finishes a choice releases what is held.
 
-    A field is named by its path: the choice, then object keys, and for a list item its "index" (else its position).
+    A field is named by its path: the choice, then object keys, and for a list item its "index" (else its position), or in
+    reasoning_details the (index, type) of its entry. As in Pi, an item of that list joins the entry before it unless
+    both give an index, or a type, and they differ. What is held for an entry is released ahead of an item of another
+    one, so a key split across alternating entries (index or type) is not redacted.
     A function name is held back whole, as a client may take the first one it gets, and released with the next part of
     its call. A next part equal to the held name is taken as the server repeating the name."""
 
     def __init__(self, redact):
         self.redact, self.held = redact, {}         # path: (text, the fixed fields of the list items on the path)
+        self.entries = {}                           # path of a reasoning_details list: (index, type) of its last entry
 
     @staticmethod
     def whole(path):
         """Whether the field is one Pi keeps whole: in a reasoning_details entry, all but the text and summary it joins."""
-        return (len(path) > 3 and path[-3] == "reasoning_details" and type(path[-2]) is int
+        return (len(path) > 3 and path[-3] == "reasoning_details" and type(path[-2]) is tuple
                 and path[-1] not in ("text", "summary"))
 
     def take(self, path, items, piece, last):
@@ -248,30 +252,62 @@ class _Split:
             return {k: v if k in FIXED_FIELDS else self.walk(v, path + (k,), items, last, seen) for k, v in value.items()}
         if not isinstance(value, list):
             return value
-        out = []
+        out, details = [], path[-1] == "reasoning_details"
         for n, item in enumerate(value):
             if isinstance(item, dict):
-                n = item["index"] if type(item.get("index")) is int else n
-                seen.add(path + (n,))
                 fixed = {k: item[k] for k in ("index",) + FIXED_FIELDS if k in item}
-                item = self.walk(item, path + (n,), items + (fixed,), last, seen)
+                final = last
+                if details:
+                    step = self.entry(path, items, item, fixed, out)
+                    final = last and n == len(value) - 1     # the items of one finishing delta are still joined
+                else:
+                    step = item["index"] if type(item.get("index")) is int else n
+                seen.add(path + (step,))
+                item = self.walk(item, path + (step,), items + (fixed,), final, seen)
             out.append(item)
         return out
 
+    def entry(self, path, items, item, fixed, out):
+        """The (index, type) of the entry that `item` of the reasoning_details list at `path` belongs to. What is held for
+        the list's last entry moves with it if that is the same one, else it is released into `out`, ahead of the item."""
+        new = (item["index"] if type(item.get("index")) is int else None,
+               item["type"] if isinstance(item.get("type"), str) else None)
+        old = self.entries.get(path)
+        same = old is not None and all(a is None or b is None or a == b for a, b in zip(old, new))
+        key = tuple(b if a is None else a for a, b in zip(old, new)) if same else new
+        self.entries[path] = key
+        depth, size, released = len(items), len(path), None
+        for w in [w for w in self.held if w[:size] == path]:
+            text, held = self.held.pop(w)
+            if same:
+                moved = dict(held[depth], **fixed)
+                moved.update((k, v) for k, v in zip(("index", "type"), key) if v is not None)
+                self.held[path + (key,) + w[size + 1:]] = (text, held[:depth] + (moved,) + held[depth + 1:])
+            else:
+                if released is None:
+                    released = dict(held[depth])
+                    out.append(released)
+                self.put(released, w[size + 1:], held[depth + 1:], text)
+        return key
+
     @staticmethod
     def put(node, path, items, text):
-        """Appends `text` to the field at `path` under `node`, making what is missing on the way."""
+        """Appends `text` to the field at `path` under `node`, making what is missing on the way. In reasoning_details the
+        entry held for is the list's last one."""
         items = iter(items)
         for step, following in zip(path, path[1:]):
-            if type(step) is int:
+            if type(step) in (int, tuple):
                 fixed = next(items)
-                found = [x for n, x in enumerate(node) if isinstance(x, dict) and x.get("index", n) == step]
+                if type(step) is tuple:
+                    found = [x for x in node if isinstance(x, dict)][-1:]
+                else:
+                    found = [x for n, x in enumerate(node) if isinstance(x, dict) and x.get("index", n) == step]
                 if not found:
                     found = [dict(fixed)]
                     node.append(found[0])
                 node = found[0]
             else:
-                kind = list if type(following) is int else dict
+                kind = list if type(following) in (int, tuple) else dict
                 if not isinstance(node.get(step), kind):
                     node[step] = kind()
                 node = node[step]
@@ -285,8 +321,8 @@ class _Split:
                 continue
             i, last, seen = str(c.get("index", 0)), bool(c.get("finish_reason")), set()
             delta = self.walk(C._object(c.get("delta")), (i,), (), last, seen)
-            for path in [w for w in self.held if w[0] == i and w not in seen]:
-                if last or (path[-1] == "name" and path[:-2] in seen):
+            for path in [w for w in self.held if w[0] == i]:
+                if last or (path not in seen and path[-1] == "name" and path[:-2] in seen):
                     text, items = self.held.pop(path)
                     self.put(delta, path[1:], items, text)
             if delta or "delta" in c:
