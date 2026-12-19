@@ -462,6 +462,98 @@ class RedactionTests(RelayBase):
         self.assertEqual("".join(d.get("summary", "") for d in details), "a [api-key] z")
         self.assertNotIn(b"not-a-real", data)
 
+    @staticmethod
+    def pi_merge(details):
+        """What Pi stores for these streamed reasoning_details (appendOpenAIReasoningDetail)."""
+        out = []
+        for d in details:
+            if d["type"] == "reasoning.text" and "text" not in d:
+                d = dict(d, text="")
+            prev = out[-1] if out else None
+            field = {"reasoning.text": "text", "reasoning.summary": "summary"}.get(d["type"])
+            if (field and prev and prev["type"] == d["type"]
+                    and (d.get("index") is None or prev.get("index") is None or d["index"] == prev["index"])):
+                prev[field] += d[field]
+                if d.get("signature") and not prev.get("signature"):
+                    prev["signature"] = d["signature"]
+                for k in ("id", "format", "index"):
+                    if prev.get(k) is None and d.get(k) is not None:
+                        prev[k] = d[k]
+            else:
+                out.append(dict(d))
+        return out
+
+    def details(self, deltas):
+        """The reasoning_details entries the agent gets when `deltas` (lists of entries) arrive, under a made-up key.
+        Asserts that Pi stores for them what it would store for `deltas`, the key redacted."""
+        key = "s" + "k-" + "not-a-real-key"
+        self.mock.script = [{"deltas": [{"reasoning_details": d} for d in deltas]}]
+        self.relay(key=key)
+        data = self.post()[1]
+        self.assertNotIn(b"not-a-real", data)
+        got = [d for ch in events(data) for c in ch["choices"] for d in c["delta"].get("reasoning_details", [])]
+        want = self.pi_merge([d for delta in deltas for d in delta])
+        for d in want:
+            for field in ("text", "summary"):
+                if field in d:
+                    d[field] = d[field].replace(key, "[api-key]")
+        self.assertEqual(self.pi_merge(got), want)
+        return got
+
+    @staticmethod
+    def entry(index=0, kind="text", **fields):
+        out = {} if index is None else {"index": index}
+        return dict(out, type="reasoning." + kind, **fields)
+
+    def test_a_held_end_is_sent_before_another_entry(self):
+        e = self.entry
+        got = self.details([[e(text="thinking thi s")], [e(text="", signature="SIG0")], [e(1, text="second block")]])
+        self.assertEqual([(d["index"], d["text"]) for d in got],
+                         [(0, "thinking thi "), (0, ""), (0, "s"), (1, "second block")])
+
+    def test_a_held_end_and_a_signature_without_text(self):
+        e = self.entry
+        self.details([[e(text="ends s")], [e(signature="SIG0")], [e(1, text="next")]])
+
+    def test_a_held_end_and_another_index_in_the_same_delta(self):
+        e = self.entry
+        self.details([[e(text="ends s"), e(1, text="next s")]])
+
+    def test_a_held_end_and_an_encrypted_entry_on_the_same_index(self):
+        e = self.entry
+        got = self.details([[e(kind="summary", summary="it s")], [e(kind="encrypted", data="QUJD")]])
+        self.assertEqual([d["type"].split(".")[1] for d in got], ["summary", "summary", "encrypted"])
+
+    def test_index_less_items_of_one_type_are_joined(self):
+        e = self.entry
+        self.details([[e(None, text="a s"), e(None, text="k-not-a-real-key s")], [e(1, text="z")]])
+
+    def one_entry(self, first, second):
+        e = self.entry
+        got = self.details([[e(first, text="a sk-no")], [e(second, text="t-a-real-")],
+                            [e(second, text="key z", signature="SIG0")]])
+        self.assertEqual("".join(d["text"] for d in got), "a [api-key] z")
+
+    def test_a_key_split_across_the_chunks_of_one_entry_is_redacted(self):
+        self.one_entry(0, 0)
+
+    def test_a_key_split_where_the_first_chunk_has_no_index(self):
+        self.one_entry(None, 0)
+
+    def test_a_key_split_where_later_chunks_have_no_index(self):
+        self.one_entry(0, None)
+
+    def test_a_key_split_within_a_finishing_delta_is_redacted(self):
+        chunk = {"choices": [{"index": 0, "delta": {"reasoning_details": [self.entry(None, text="sk-no")]}}]}
+        key = "s" + "k-" + "not-a-real-key"
+        split = RL._Split(RL.C._Redactor(key))
+        split.apply(chunk)
+        end = {"choices": [{"index": 0, "finish_reason": "stop", "delta": {"reasoning_details": [
+            self.entry(None, text=""), self.entry(None, text="t-a-real-key"), self.entry(None, signature="S")]}}]}
+        split.apply(end)
+        got = self.pi_merge(end["choices"][0]["delta"]["reasoning_details"])
+        self.assertEqual([d["text"] for d in got], ["[api-key]"])
+
     def test_a_name_that_could_start_the_key_is_sent_whole(self):
         self.mock.script = [{"tool_calls": [{"id": "c1", "name": "ls", "arguments": ["{", "}"]}]}]
         self.relay(key="sk-not-a-real-key")

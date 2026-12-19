@@ -22,10 +22,12 @@ runs it again. The cost already spent is the sum over every ledger under the arc
 
 Exit codes: 0 done, 2 usage, configuration, corrupt record or settings mismatch, 3 gate command failed, an agent
 container is still running (or podman cannot say) or Pi did not start (no event and no request; nothing written for that
-attempt), 5 too many consecutive endpoint errors, 6 a request held back at the cost cap or a cost unknown.
+attempt), 5 too many consecutive endpoint errors, 6 a request held back at the cost cap or a cost unknown, and 129, 130
+or 143 (128 + the signal) when stopped by SIGHUP, SIGINT or SIGTERM: the agent container is stopped on the way out.
 """
 import argparse
 import errno
+import hashlib
 import json
 import math
 import os
@@ -80,6 +82,9 @@ MAX_TOOL_LOG = 2000
 MAX_TEXT = 100000               # of the final text kept
 MAX_PLAN_BYTES = 64 << 10       # of a plan put in a prompt, which is one argument: Linux takes at most 128 KiB in one
 STDERR_TAIL = 4000
+STDERR_CAP = 256 << 20          # most kept of the runner's stderr in stderr.log
+STDERR_MARK = b"\n[cut here: more than the size limit]\n"      # ends a stderr.log that was cut
+KEY_MARGIN = 128                # least read before the record's tail, so that no part of a key is left at its start
 POLL_S = 0.1
 DISK_POLL_S = 1.0
 MAX_TREE_ENTRIES = 100000       # in the work folder; more, or deeper, counts as over the disk limit
@@ -90,6 +95,11 @@ CRASH = "agent-crash"
 MAX_EVENT_DEPTH = 16            # levels of lists and objects kept of an event
 MAX_INT_CHARS = 20              # longest whole number kept of an event
 TOO_DEEP, TOO_LONG, NOT_FINITE = "[too deep]", "[number too long]", "[not a finite number]"
+# What is still told of an event line too deep to parse, from how it starts (and, for a reply, the role in it).
+TOOL_START_LINE = re.compile(rb'\{\s*"type"\s*:\s*"tool_execution_start"')
+MESSAGE_END_LINE = re.compile(rb'\{\s*"type"\s*:\s*"message_end"')
+ASSISTANT_ROLE = re.compile(rb'"role"\s*:\s*"assistant"')
+SIGNALS = (signal.SIGHUP, signal.SIGINT, signal.SIGTERM)     # each stops a run cleanly
 SURROGATES = re.compile("[\ud800-\udfff]")
 LEDGER_NAME = re.compile(r"r\d+_rep\d+(\.void-\d+)?\.ledger\.jsonl")
 
@@ -259,7 +269,8 @@ def remove_tree(path):
 def tree_size(path):
     """Bytes on disk under `path`, for the disk limit while the agent runs: nothing is changed and no link is followed.
 
-    math.inf where it cannot be told, so that nothing can be hidden or stall the run: a folder that cannot be read, or
+    math.inf, never a count of bytes, where it cannot be told, so that nothing can be hidden or stall the run (the
+    "tree" limit): a folder that cannot be read, or
     more than MAX_TREE_ENTRIES entries or MAX_TREE_DEPTH levels. What goes away or is swapped meanwhile is left out.
     """
     total, count, held = 0, 0, []       # held: (descriptor, names of its subfolders still to count), one per level
@@ -329,6 +340,20 @@ def safe_copy(path):
     return (text, "safe-copy") if text.strip() else (None, "empty")
 
 
+def workspace_files(tcfg, rung, language, task_text):
+    """{name in the work folder: bytes} of every file the agent starts with."""
+    def read(path):
+        with open(path, "rb") as fh:
+            return fh.read()
+
+    files = {"TASK.md": (task_text + "\n").encode("utf-8")}
+    files.update(("examples/" + name, read(path)) for name, path in example_files(tcfg, rung))
+    files.update((os.path.basename(f), read(os.path.join(SANDBOX_IMAGES, f))) for f in BUILD_FILES.get(language, ()))
+    if language == "typescript":
+        files["tsconfig.json"] = (json.dumps(TSCONFIG, indent=1) + "\n").encode("utf-8")
+    return files
+
+
 def prepare_workspace(run_dir, cfg, tcfg, rung, language, pr):
     """Fresh work and agent-config folders under run_dir. Returns their paths."""
     remove_tree(run_dir)
@@ -336,22 +361,15 @@ def prepare_workspace(run_dir, cfg, tcfg, rung, language, pr):
     os.makedirs(work)
     os.makedirs(config)
 
-    def write(path, text):
-        with open(path, "w", encoding="utf-8", newline="") as fh:
-            fh.write(text)
+    def write(path, data):
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "wb") as fh:
+            fh.write(data)
 
-    write(os.path.join(work, "TASK.md"), pr["task_text"] + "\n")
-    examples = example_files(tcfg, rung)
-    if examples:
-        os.mkdir(os.path.join(work, "examples"))
-        for name, path in examples:
-            shutil.copyfile(path, os.path.join(work, "examples", name))
-    for name in BUILD_FILES.get(language, ()):
-        shutil.copyfile(os.path.join(SANDBOX_IMAGES, name), os.path.join(work, os.path.basename(name)))
-    if language == "typescript":
-        write(os.path.join(work, "tsconfig.json"), json.dumps(TSCONFIG, indent=1) + "\n")
+    for name, data in workspace_files(tcfg, rung, language, pr["task_text"]).items():
+        write(os.path.join(work, name), data)
     for name, data in zip(("models.json", "settings.json"), pi_config(cfg)):
-        write(os.path.join(config, name), json.dumps(data, indent=1) + "\n")
+        write(os.path.join(config, name), (json.dumps(data, indent=1) + "\n").encode("utf-8"))
     return work, config
 
 
@@ -396,10 +414,13 @@ def parse_int(text):
 
 
 class Events:
-    """What the record needs from Pi's JSON event stream (docs/json.md of Pi). A line that is not an event is left."""
+    """What the record needs from Pi's JSON event stream (docs/json.md of Pi). A line that is not an event is left.
+    A line too deep to parse is counted in events_skipped: a tool call it starts is still counted, and a reply it ends
+    leaves no earlier one standing as the last."""
 
     def __init__(self):
         self.turns, self.tool_calls, self.settled = 0, 0, False
+        self.events_skipped = 0
         self.started = False        # Pi printed at least one event: the container was launched and Pi ran
         self.tool_log, self.stop_reason, self.error_message, self.final_text = [], None, None, ""
         self.final_calls_tools = False      # the last reply asked for a tool, whatever its stop reason says
@@ -407,8 +428,11 @@ class Events:
 
     def feed(self, line):
         try:
-            # nothing of an event is used before this; a line too deep even to parse is left (RecursionError)
-            event = bounded(json.loads(line, parse_int=parse_int))
+            try:        # nothing of an event is used before this
+                event = bounded(json.loads(line, parse_int=parse_int))
+            except RecursionError:          # too deep even to parse
+                self._skip(line)
+                return
             kind = event.get("type")
             self.started = self.started or isinstance(kind, str)
             if kind == "turn_start":
@@ -436,8 +460,15 @@ class Events:
                     isinstance(p, dict) and p.get("type") == "toolCall" for p in content)
             elif kind == "agent_settled":
                 self.settled = True
-        except (ValueError, TypeError, KeyError, AttributeError, RecursionError):
+        except (ValueError, TypeError, KeyError, AttributeError):
             pass
+
+    def _skip(self, line):
+        self.events_skipped += 1
+        if TOOL_START_LINE.match(line):
+            self.tool_calls += 1
+        elif MESSAGE_END_LINE.match(line) and ASSISTANT_ROLE.search(line):
+            self.stop_reason, self.error_message, self.final_text, self.final_calls_tools = None, None, "", False
 
 
 def _read_lines(stream, out):
@@ -455,6 +486,66 @@ def _read_lines(stream, out):
     except (OSError, ValueError):
         pass
     out.put(None)
+
+
+def _write_all(out, data):
+    view = memoryview(data)
+    while view:
+        view = view[out.write(view):]
+
+
+class StderrLog(threading.Thread):
+    """Reads the runner's stderr to its end, into `out` up to STDERR_CAP bytes, and holds the last `keep` bytes. If a
+    write fails it writes no more but still reads, so that the runner never waits on a full pipe."""
+
+    def __init__(self, stream, out, keep):
+        super().__init__(daemon=True)
+        self.stream, self.out, self.keep = stream, out, keep
+        self.last, self.total, self.lock = bytearray(), 0, threading.Lock()
+
+    def run(self):
+        room, writing = STDERR_CAP, True
+        try:
+            while True:
+                data = self.stream.read1(1 << 16)
+                if not data:
+                    break
+                with self.lock:
+                    self.total += len(data)
+                    self.last += data
+                    del self.last[:-self.keep]
+                if not writing:
+                    continue
+                try:
+                    _write_all(self.out, data[:room])
+                    if len(data) > room:            # the mark takes the place of the last bytes within the limit
+                        writing = False
+                        self.out.seek(STDERR_CAP - len(STDERR_MARK))
+                        self.out.truncate()
+                        _write_all(self.out, STDERR_MARK)
+                    room -= len(data)
+                except OSError:
+                    writing = False
+        except (OSError, ValueError):
+            pass
+        finally:
+            try:
+                self.out.close()
+            except OSError:
+                pass
+
+    def tail(self):
+        """(the last bytes read, whether they are all that was read)."""
+        with self.lock:
+            return bytes(self.last), self.total == len(self.last)
+
+
+def stderr_tail(data, whole, margin, redact, scrub):
+    """The end of the stderr for a record. Unless `data` is the whole stream, it may begin part-way through a key,
+    which the redactor does not find: the first `margin` characters are dropped, after redaction. It may also end
+    part-way through one (the runner killed, or still being read): a trailing start of the key is dropped."""
+    text = scrub(redact.drop_partial(redact(data.decode("utf-8", "replace"))))
+    return (text if whole else text[margin:])[-STDERR_TAIL:]
 
 
 def stop_container(proc, name, relay):
@@ -476,16 +567,23 @@ def stop_container(proc, name, relay):
     aborting.join()
 
 
-def drive(command, name, err_path, relay, work, limits):
-    """Runs the agent to its end or to a limit. Returns (events, limit that stopped it or None, exit status, seconds).
+def drive(command, name, err_path, relay, work, limits, keep):
+    """Runs the agent to its end or to a limit. Returns (events, limit that stopped it or None, exit status, seconds,
+    StderrLog.tail() of its last `keep` bytes of stderr).
 
     The seconds are the harness's own, without the time the agent waited for cost lookups.
     """
     events, killed = Events(), None
-    with open(err_path, "wb") as err:
-        began = time.monotonic()
-        proc = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=err,
+    err = open(err_path, "wb", buffering=0)             # closed by the thread that writes it
+    began = time.monotonic()
+    try:
+        proc = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                 start_new_session=True)
+    except BaseException:
+        err.close()
+        raise
+    errors = StderrLog(proc.stderr, err, keep)
+    errors.start()
     lines = queue.Queue(64)                             # bounds memory if the lines are long
     threading.Thread(target=_read_lines, args=(proc.stdout, lines), daemon=True).start()
     stopper, open_stream, ended, settled_at, seconds, next_disk = None, True, None, None, None, began
@@ -515,7 +613,10 @@ def drive(command, name, err_path, relay, work, limits):
                         reason = "wall"
                     elif now >= next_disk:
                         next_disk = now + DISK_POLL_S
-                        if tree_size(work) > limits["disk_mb"] << 20:
+                        size = tree_size(work)
+                        if size == math.inf:
+                            reason = "tree"
+                        elif size > limits["disk_mb"] << 20:
                             reason = "disk"
                 elif running:
                     settled_at = settled_at or now
@@ -533,7 +634,10 @@ def drive(command, name, err_path, relay, work, limits):
             stop_container(proc, name, relay)
     if not open_stream:
         proc.stdout.close()
-    return events, killed, proc.returncode, max(seconds, 0.0)
+    errors.join(max(ended + 10 - time.monotonic(), 0))  # as for the pipe of events
+    if not errors.is_alive():
+        proc.stderr.close()
+    return events, killed, proc.returncode, max(seconds, 0.0), errors.tail()
 
 
 def well_formed(value):
@@ -697,8 +801,8 @@ def decide_outcome(refusals, upstream_errors, killed, events, requests):
     # "unknown-cost": the relay ended the run because the endpoint did not say what a request cost
     if upstream_errors or "unknown-cost" in reasons:
         return R.ENDPOINT_ERROR, None
-    if events.stop_reason in ("error", "aborted") and not delivered(requests):
-        return R.ENDPOINT_ERROR, None       # the connection to the relay failed
+    if events.stop_reason in ("error", "aborted") and (not delivered(requests) or len(requests) < events.turns):
+        return R.ENDPOINT_ERROR, None       # the connection to the relay failed, or a turn's request was never sent on
     if not events.settled:
         return CRASH, None
     return "ok", None
@@ -752,7 +856,11 @@ def fingerprint(cfg, model, tcfg, language, rung, repeat, versions, role=ROLE, p
           "test_version": tcfg.get("tests_version") if tcfg and graded else None,
           "limits_sha256": versions["limits_sha256"] if graded else None,
           "container_version": versions["container_version"],
-          "machine_factor": versions["machine_factor"] if graded else None}
+          "machine_factor": versions["machine_factor"] if graded else None,
+          **{k: versions[k] for k in R.HOST_FIELDS}}
+    files = pr and workspace_files(tcfg, rung, language, pr["task_text"])
+    fp["files_sha256"] = files and P.sha256_text(json.dumps(
+        {n: hashlib.sha256(data).hexdigest() for n, data in files.items()}, sort_keys=True))
     if planner is not None:
         other = fingerprint(cfg, planner, tcfg, language, rung, repeat, versions, "planner")
         fp.update(planner_model=planner, planner_turns=other["turns"], planner_cap_s=other["cap_s"],
@@ -785,6 +893,8 @@ def run_attempt(cfg, tcfg, model, task, language, rung, repeat, versions, truste
     os.makedirs(SOCKET_ROOT, exist_ok=True)
     sock_dir = tempfile.mkdtemp(dir=SOCKET_ROOT, prefix="")
     started = R.utc_now()
+    redact, scrub = C._Redactor(cfg.api_key), RL._host_scrubber()
+    margin = max([KEY_MARGIN] + [len(form) for form in redact.forms])     # a key has no longest length
     try:
         socket_path = os.path.join(sock_dir, "s")
         command = RUN_AGENT + [
@@ -792,16 +902,13 @@ def run_attempt(cfg, tcfg, model, task, language, rung, repeat, versions, truste
             "--tag", versions["agent_version"][:12], "--command-s", str(limits["command_s"]),
             "--backstop-s", str(backstop), language, "--"] + pi_command(pr["prompt"], role)
         with RL.Relay(cfg, money, relayed, socket_path, ledger) as relay:
-            events, killed, status, wall_s = drive(command, name, err_path, relay, work, limits)
+            events, killed, status, wall_s, errors = drive(command, name, err_path, relay, work, limits,
+                                                          STDERR_TAIL + margin)
         finished = R.utc_now()
         lookup_s = relay.lookup_wait_s()
     finally:
         shutil.rmtree(sock_dir, ignore_errors=True)
-    with open(err_path, "rb") as fh:
-        fh.seek(max(os.path.getsize(err_path) - STDERR_TAIL, 0))
-        stderr = fh.read().decode("utf-8", "replace")
-    redact, scrub = C._Redactor(cfg.api_key), RL._host_scrubber()
-    stderr = scrub(redact(stderr))
+    stderr = stderr_tail(*errors, margin, redact, scrub)
     if not events.started and relay.requests == 0 and not relay.refusals:
         raise NotStarted("exit status %s; %s" % (status, stderr.strip()[-1000:] or "no message"))
     requests = ledger_requests(read_ledger(ledger)[0]) if os.path.exists(ledger) else []
@@ -834,6 +941,7 @@ def run_attempt(cfg, tcfg, model, task, language, rung, repeat, versions, truste
         "finish_reason": events.stop_reason, "final_calls_tools": events.final_calls_tools,
         "error": scrub(events.error_message),
         "turns": min(events.turns, limits["turns"]), "tool_calls": events.tool_calls,
+        "events_skipped": events.events_skipped,
         "tool_log": scrub(events.tool_log), "final_text": scrub(events.final_text),
         "requests": relay.requests, "refusals": scrub(relay.refusals),
         "upstream_errors": scrub(relay.upstream_errors),
@@ -856,13 +964,29 @@ def ledger_path(rec_path):
     return rec_path[:-len(".json")] + ".ledger.jsonl"
 
 
+def _cut_short(stem, n):
+    """Whether an earlier set_aside to .void-<n> moved the ledger of the record still here, and stopped there. A record
+    without a ledger never had one to move: the ledger under that number is then another run's."""
+    if (not os.path.lexists("%s.void-%d.ledger.jsonl" % (stem, n)) or os.path.lexists("%s.void-%d.json" % (stem, n))
+            or os.path.lexists(stem + ".ledger.jsonl")):
+        return False
+    try:
+        with open(stem + ".json", encoding="utf-8") as fh:
+            rec = json.load(fh)
+    except (OSError, ValueError, RecursionError):
+        return False
+    return isinstance(rec, dict) and rec.get("ledger") is not None
+
+
 def set_aside(rec_path):
     """Renames the record, grade and ledger of an attempt to .void-<n>. The ledger still counts in the budget.
-    The record goes last, so that an interrupted rename is finished by the next --rerun-void."""
+    The record goes last, so that an interrupted rename is finished by the next --rerun-void, under the same number."""
     stem = rec_path[:-len(".json")]
     suffixes = (".ledger.jsonl", ".grade.json", ".json")
-    n = 1
-    while any(os.path.lexists("%s.void-%d%s" % (stem, n, s)) for s in suffixes):
+    folder, base = os.path.split(stem)
+    void = re.compile(re.escape(base) + r"\.void-(\d+)(%s)" % "|".join(map(re.escape, suffixes)))
+    n = max((int(m[1]) for m in map(void.fullmatch, os.listdir(folder)) if m), default=0)
+    if not _cut_short(stem, n):
         n += 1
     for suffix in suffixes:
         if os.path.lexists(stem + suffix):
@@ -891,18 +1015,21 @@ def differences(cfg, tcfg, old, model, language, rung, repeat, versions, role, p
         new = fingerprint(cfg, model, tcfg, *where)
     except (OSError, ValueError, KeyError):         # the prompt can no longer be built, so it is not the same
         new = fingerprint(cfg, model, None, *where)
+        del new["files_sha256"]                     # prompt_sha256 already says that these are not the same settings
         if tcfg is not None and ROLES[role]["graded"]:
             new["test_version"] = tcfg.get("tests_version")
     if tcfg is None:                                # the task has left the tasks file: nothing to compare these with
-        for name in ("prompt_sha256", "test_version", "planner_prompt_sha256"):
+        for name in ("prompt_sha256", "test_version", "planner_prompt_sha256", "files_sha256"):
             new.pop(name, None)
     if role == ROLE and planner is None and "template_sha256" not in old:
         del new["template_sha256"]                  # a worker record made before the roles: its prompt hash stands
     return {k for k in new if k not in old or old[k] != new[k]}
 
 
-# A planner's record may have been made by another invocation, on another endpoint: a worker takes its plan all the same.
+# A planner's record may have been made by another invocation, on another endpoint, kernel or WSL version: a worker
+# takes its plan all the same.
 ENDPOINT_FIELDS = {"url", "provider"}
+PLAN_IGNORED = ENDPOINT_FIELDS.union(R.HOST_FIELDS)
 
 
 def preflight(cfg, tasks, versions):
@@ -910,8 +1037,8 @@ def preflight(cfg, tasks, versions):
     With --planner the planner's records count too."""
     folders = [(model, cfg.role, cfg.planner, set()) for model in cfg.models]
     if cfg.planner is not None:
-        folders.append((cfg.planner, "planner", None, ENDPOINT_FIELDS))
-    different, names, factors = 0, set(), set()
+        folders.append((cfg.planner, "planner", None, PLAN_IGNORED))
+    different, names, factors, causes = 0, set(), set(), set()
     for model, role, planner, ignored in folders:
         for path in R.stored_records(os.path.join(cfg.archive, role_slug(model, role, planner))):
             try:
@@ -927,11 +1054,12 @@ def preflight(cfg, tasks, versions):
                 names |= differing
                 if "machine_factor" in differing:
                     factors.add(str(old.get("machine_factor")))
+                causes |= {R.host_cause(differing, old, versions)} - {None}
     if different:
         note = ("; machine_factor recorded %s, now %s" % (", ".join(sorted(factors)), versions["machine_factor"])
                 if factors else "")
-        print("resume: %d records were made with other settings (differing: %s%s); use another --archive or move them aside"
-              % (different, ", ".join(sorted(names)), note), file=sys.stderr)
+        print("resume: %d records were made with other settings (differing: %s%s); use another --archive or move them aside%s"
+              % (different, ", ".join(sorted(names)), note, R.machine_note(causes, names)), file=sys.stderr)
     return not different
 
 
@@ -944,7 +1072,7 @@ def load_plan_record(cfg, path, tcfg, task, language, rung, repeat, versions):
         same = (rec["kind"], rec["role"], rec["attempt_id"]) == ("agent-attempt", "planner", aid)
         same = same and isinstance(rec["outcome"], str)
         differing = differences(cfg, tcfg, rec["fingerprint"], cfg.planner, language, rung, repeat, versions,
-                                "planner") - ENDPOINT_FIELDS
+                                "planner") - PLAN_IGNORED
     except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
         print("ABORT: corrupt record %s (it is never overwritten; move it aside)" % path, file=sys.stderr)
         return None
@@ -1167,8 +1295,12 @@ def main(argv=None):
         R.configure(cfg)
         run_file = CF.load_run_file(cfg.run_file) if cfg.run_file is not None else None
         cfg.agent = CF.agent_settings(run_file)
-        if cfg.planner is not None:     # a planner that is not among the models has the run file's "provider", if any
-            cfg.pins.setdefault(cfg.planner, None if typed else (run_file or {}).get("provider"))
+        if cfg.planner is not None:     # --model cut the list down: a planner keeps its own entry's pin all the same
+            own = next((m.get("provider") for m in (run_file or {}).get("models", [])
+                        if isinstance(m, dict) and m["model"] == cfg.planner), None)
+            pin = cfg.pins.setdefault(cfg.planner, None if typed else own or (run_file or {}).get("provider"))
+            if pin and cfg.kind != "openrouter":
+                raise CF.ConfigError("a provider pin is only for an openrouter endpoint")
     except R.UsageError as exc:
         print("usage: %s" % exc, file=sys.stderr)
         return 2
@@ -1238,10 +1370,25 @@ def main(argv=None):
 
 
 def _terminated(signum, frame):
-    raise KeyboardInterrupt      # so that the container is stopped and the relay closed on the way out
+    for other in SIGNALS:       # a second signal must not interrupt the stopping of the container
+        signal.signal(other, signal.SIG_IGN)
+    raise KeyboardInterrupt(signum)     # so that the container is stopped and the relay closed on the way out
+
+
+def entry(argv=None):
+    """main() as a program. SIGHUP, SIGINT and SIGTERM end it with one line and exit status 128 + the signal."""
+    for signum in SIGNALS:
+        signal.signal(signum, _terminated)
+    try:
+        return main(argv)
+    except KeyboardInterrupt as exc:
+        signum = exc.args[0] if exc.args else signal.SIGINT
+        try:
+            print("stopped by %s" % signal.Signals(signum).name, file=sys.stderr)
+        except OSError:         # after a hang-up the terminal may be gone
+            pass
+        return 128 + signum
 
 
 if __name__ == "__main__":
-    signal.signal(signal.SIGTERM, _terminated)
-    signal.signal(signal.SIGHUP, _terminated)
-    sys.exit(main())
+    sys.exit(entry())

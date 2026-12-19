@@ -27,7 +27,7 @@ import run as R         # noqa: E402
 
 NOT_COUNTED_BILLING = {"free": "free", "time": "time-billed"}
 FINGERPRINT_FIELDS = ("url", "max_tokens", "temperature", "extra_body", "cap_s", "limits_sha256",
-                      "container_version", "machine_factor")     # model and provider may differ
+                      "container_version", "machine_factor", "kernel", "wsl_version")     # model and provider may differ
 # Further settings in the fingerprint of an agent record (agent_run.py).
 AGENT_FINGERPRINT_FIELDS = ("turns", "command_s", "disk_mb", "context_window", "tools", "pi_settings_sha256",
                             "agent_version")
@@ -217,10 +217,15 @@ def settings_of(a):
     yield "seed_base", "", seed - repeat if isinstance(seed, int) else None
     yield "test_version", task, fp.get("test_version")
     yield "prompt_sha256", "%s %s %s" % (task, level, language), fp.get("prompt_sha256")
+    if rec.get("kind") == AGENT_KIND:       # the files the agent started with
+        yield "files_sha256", "%s %s %s" % (task, level, language), fp.get("files_sha256")
 
 
-def settings_lines(models):
-    """One line for each setting that differs between or within models, and one for records without a fingerprint."""
+def settings_lines(models, host=False):
+    """One line for each setting that differs between or within models, and one for records without a fingerprint.
+
+    The machine's settings (R.HOST_FIELDS) are compared apart, with `host`, over the records of every role at once.
+    """
     seen = {}       # (field, specific to) -> model -> full value as JSON -> value as shown
     bare = {}
     for name in sorted(models):
@@ -229,6 +234,8 @@ def settings_lines(models):
             if a["rec"].get("fingerprint") is None:
                 bare[name] = bare.get(name, 0) + 1
             for field, scope, value in settings_of(a):
+                if (field in R.HOST_FIELDS) != host:
+                    continue
                 full = json.dumps(value, sort_keys=True)
                 shown = value if isinstance(value, str) else full
                 if field == "url":          # it may name a private host, so only its hash is ever shown
@@ -241,7 +248,7 @@ def settings_lines(models):
         if len(set().union(*by_model.values())) > 1:
             values = "; ".join("%s: %s" % (name, ", ".join(sorted(v.values()))) for name, v in by_model.items())
             lines.append("Settings differ: %s%s (%s)" % (field, " for " + scope if scope else "", values))
-    if bare:
+    if bare and not host:
         lines.append("No fingerprint, so settings not compared (%s)"
                      % "; ".join("%s: %d records" % item for item in bare.items()))
     return lines
@@ -256,8 +263,9 @@ def report(label, rows):
                  for x in ("", line)]
     if others:
         tail += unmarked(others)
+    machine = [x for line in settings_lines(rows, host=True) for x in ("", line)]
     if not models:
-        return "\n".join(["Results: %s   No marked runs." % label] + tail)
+        return "\n".join(["Results: %s   No marked runs." % label] + machine + tail)
     attempts = [a for m in models.values() for a in m["attempts"].values()]
     tasks, levels, languages, repeats = (sorted({a["cell"][i] for a in attempts}) for i in range(4))
     grid = set(itertools.product(tasks, levels, languages, repeats))
@@ -268,6 +276,7 @@ def report(label, rows):
              % (sum(cell[:3] in untrusted for cell in grid), len(grid))]
     for line in settings_lines(models):
         lines += ["", line]
+    lines += machine
     names = sorted(models)
 
     lines += table("Coverage", ["model", "counted", "missing", "endpoint error", "not graded", "no code", "capped",

@@ -249,6 +249,22 @@ class Settings(Base):
         self.attempt("birch", fingerprint={"max_tokens": 200})
         self.assertEqual(self.lines(), ["Settings differ: max_tokens (alder: 100; birch: 200)"])
 
+    def test_a_differing_kernel_or_wsl_version(self):
+        self.attempt("alder", fingerprint={"kernel": "6.6.1", "wsl_version": "2.0.0.0"})
+        self.attempt("birch", fingerprint={"kernel": "6.6.2", "wsl_version": "2.0.1.0"})
+        self.assertEqual(self.lines(), ["Settings differ: kernel (alder: 6.6.1; birch: 6.6.2)",
+                                        "Settings differ: wsl_version (alder: 2.0.0.0; birch: 2.0.1.0)"])
+
+    def test_a_differing_kernel_across_roles_is_named_once(self):
+        old, now = ({"kernel": k, "wsl_version": "2.0.0.0"} for k in ("6.6.1", "6.6.2"))
+        self.agent("alder", role="planner", fingerprint=old)
+        self.agent("birch__plan__alder", fingerprint=now)
+        self.assertEqual(self.lines(), ["Settings differ: kernel (planner__alder: 6.6.1; "
+                                        "worker__birch__plan__alder: 6.6.2)"])
+        self.agent("cedar", role="planner", fingerprint=now)          # they now differ within a role too
+        self.agent("cedar__plan__alder", fingerprint=old)
+        self.assertEqual(len(self.lines()), 1)
+
     def test_every_other_global_field(self):
         self.attempt("alder")
         for field, value, alder, birch in (
@@ -287,6 +303,13 @@ class Settings(Base):
         self.assertEqual(self.lines(), [
             "Settings differ: prompt_sha256 for graph 0 go (alder: aaaaaaaaaaaa; birch: dddddddddddd)",
             "Settings differ: test_version for graph (alder: 1; birch: 3)"])
+
+    def test_differing_starting_files_in_one_cell(self):
+        for model, files in (("alder", "a" * 64), ("birch", "d" * 64)):
+            self.attempt(model, fingerprint={"files_sha256": files}, kind="agent-attempt", role="worker",
+                         role_slug=model)
+        self.assertIn("Settings differ: files_sha256 for graph 0 go (alder: aaaaaaaaaaaa; birch: dddddddddddd)",
+                      self.lines())
 
     def test_within_one_model_and_without_a_fingerprint(self):
         self.attempt(repeat=1)

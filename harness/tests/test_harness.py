@@ -352,7 +352,7 @@ class RunTests(RunBase):
         first, second = self.rec(0)["versions"], self.rec(1)["versions"]
         self.assertEqual(first, second)
         self.assertEqual(first, {"test_version": "tiny-1", "limits_sha256": L.fingerprint(limits_file),
-                                 "container_version": container, "machine_factor": 1.25})
+                                 "container_version": container, "machine_factor": 1.25, **R.host_versions()})
         self.assertEqual(len(first["container_version"]), 64)
         self.assertEqual(self.rec(0)["prompt_sha256"], P.sha256_text(self.rec(0)["prompt"]))
         summaries = [n for n in os.listdir(os.path.join(self.dir, "mock_model_1")) if n.startswith("run-")]
@@ -1021,7 +1021,7 @@ class FingerprintTests(ConfigBase):
     """A record holds a fingerprint; a resume over records made with other settings is refused."""
 
     FIELDS = {"url", "provider", "model", "max_tokens", "temperature", "seed", "extra_body", "cap_s", "prompt_sha256",
-              "test_version", "limits_sha256", "container_version", "machine_factor"}
+              "test_version", "limits_sha256", "container_version", "machine_factor", "kernel", "wsl_version"}
 
     def snapshot(self):
         out = {}
@@ -1079,7 +1079,7 @@ class FingerprintTests(ConfigBase):
             "url": url, "provider": None, "model": "mock/model:1", "max_tokens": 99, "temperature": 0.5, "seed": 51,
             "extra_body": {"stream_options": {"include_usage": True}, "cache_prompt": False}, "cap_s": 30.0,
             "prompt_sha256": rec["prompt_sha256"], "test_version": "tiny-1", "limits_sha256": L.fingerprint(limits_file),
-            "container_version": R.timing.container_version(), "machine_factor": 1.25})
+            "container_version": R.timing.container_version(), "machine_factor": 1.25, **R.host_versions()})
         self.assertEqual(rec["record_schema"], 3)
 
     def test_each_changed_setting_is_refused_and_named(self):
@@ -1188,6 +1188,99 @@ class FingerprintTests(ConfigBase):
             self.assertEqual(fh.read(), before)
         for lang, rep in (("python", 2), ("go", 1), ("go", 2)):
             self.assertEqual(self.rec(rep=rep, lang=lang)["outcome"], "ok")
+
+
+    def host(self, kernel="6.6.1-microsoft-standard-WSL2", wsl_version="2.0.0.0"):
+        return mock.patch.object(R, "host_versions", return_value={"kernel": kernel, "wsl_version": wsl_version})
+
+    def test_a_resume_on_the_same_machine_goes_on(self):
+        with MockServer() as s, self.host():
+            self.first(s)
+            self.first(s, "--repeats", "2")
+            self.assertEqual(len(s.requests), 2)
+
+    def test_a_changed_kernel_or_wsl_version_is_refused(self):
+        with MockServer() as s:
+            with self.host():
+                self.first(s)
+            argv = self.args(s, "--repeats", "2")
+            for field, change in (("kernel", {"kernel": "6.6.2-microsoft-standard-WSL2"}),
+                                  ("wsl_version", {"wsl_version": "2.0.1.0"})):
+                with self.subTest(field), self.host(**change):
+                    err = self.resume_refused([s], argv, field)
+                    self.assertEqual(self.differing(err), [field])
+                    self.assertIn("run harness/tools/time_machine again and use another --archive", err)
+            with self.host(wsl_version="unknown"):
+                err = self.resume_refused([s], argv, "wsl_version")
+                self.assertIn("the WSL version could not be read", err)
+                self.assertNotIn("time_machine", err)
+                err = self.resume_refused([s], argv + ["--max-tokens", "7"], "max_tokens")
+                self.assertEqual(self.differing(err), ["max_tokens", "wsl_version"])
+                self.assertNotIn("could not be read", err)
+                self.assertNotIn("time_machine", err)
+            with self.host(kernel="6.7.0", wsl_version="unknown"):
+                err = self.resume_refused([s], argv, "kernel")
+                self.assertIn("run harness/tools/time_machine again", err)
+                self.assertNotIn("could not be read", err)
+
+    def test_a_stored_unknown_wsl_version_is_a_changed_machine(self):
+        with MockServer() as s:
+            with self.host(wsl_version="unknown"):
+                self.first(s)
+            with self.host():
+                err = self.resume_refused([s], self.args(s, "--repeats", "2"), "wsl_version")
+            self.assertEqual(self.differing(err), ["wsl_version"])
+            self.assertIn("run harness/tools/time_machine again and use another --archive", err)
+            self.assertNotIn("could not be read", err)
+
+    def test_a_record_without_the_host_versions_is_refused(self):
+        with MockServer() as s:
+            self.first(s)
+
+            def strip(rec):
+                for name in R.HOST_FIELDS:
+                    del rec["fingerprint"][name]
+            self.rewrite(strip)
+            err = self.resume_refused([s], self.args(s, "--repeats", "2"), "kernel")
+            self.assertEqual(self.differing(err), ["kernel", "wsl_version"])
+
+    def test_a_grade_only_resume_on_a_changed_machine_is_refused(self):
+        with MockServer() as s:
+            with self.host():
+                self.first(s)
+            argv = [a for a in self.args(s) if a != "--no-grade"]
+            with self.host(kernel="6.7.0"):
+                self.resume_refused([s], argv, "kernel")
+
+
+class HostVersionTests(unittest.TestCase):
+    def versions(self, release="6.6.1-microsoft-standard-WSL2", out=b"2.0.0.0\n", status=0, error=None):
+        uname = os.uname_result(("Linux", "secret-host", release, "v", "x86_64"))
+        done = subprocess.CompletedProcess([], status, out, b"")
+        with mock.patch.object(R.os, "uname", return_value=uname), \
+                mock.patch.object(R.subprocess, "run", return_value=done, side_effect=error) as run:
+            found = R.host_versions()
+        self.assertNotIn("secret-host", json.dumps(found))
+        self.assertEqual(found["kernel"], release)
+        if run.called:
+            self.assertEqual((run.call_args.args[0], run.call_args.kwargs["timeout"]), (["wslinfo", "--version"], 5))
+        return found["wsl_version"]
+
+    def test_outside_wsl_there_is_no_wsl_version(self):
+        self.assertIsNone(self.versions(release="6.8.0-generic"))
+
+    def test_the_wsl_version(self):
+        self.assertEqual(self.versions(), "2.0.0.0")
+        self.assertEqual(self.versions(release="4.4.0-19041-Microsoft", out=b"2.4\n"), "2.4")
+
+    def test_a_wsl_version_that_cannot_be_read_is_unknown(self):
+        cases = {"missing": {"error": FileNotFoundError()},
+                 "timeout": {"error": subprocess.TimeoutExpired("wslinfo", 5)},
+                 "failing": {"status": 1}, "empty": {"out": b""}, "words": {"out": b"WSL version: 2.0.0\n"},
+                 "one number": {"out": b"2\n"}, "bytes": {"out": b"\xff\xfe2\x00.\x000\x00"}}
+        for name, case in cases.items():
+            with self.subTest(name):
+                self.assertEqual(self.versions(**case), "unknown")
 
 
 PIN = "prov/slug"
