@@ -367,6 +367,10 @@ class OutcomeTests(Base):
         self.assertEqual(len(self.mock.requests), sent)
 
 
+def host(kernel="6.6.1-microsoft-standard-WSL2", wsl_version="2.0.0.0"):
+    return mock.patch.object(R, "host_versions", return_value={"kernel": kernel, "wsl_version": wsl_version})
+
+
 class ResumeTests(Base):
     def test_a_record_is_skipped_a_missing_grade_is_made_and_other_settings_are_refused(self):
         self.ran()
@@ -377,6 +381,44 @@ class ResumeTests(Base):
         out = self.ran(agent=self.limited(turns=5), status=2)
         self.assertIn("differing: turns", out)
         self.assertIn("differing: machine_factor", self.ran("--machine-factor", "2", status=2))
+        self.assertEqual(len(self.mock.requests), sent)
+
+    def test_a_changed_kernel_or_wsl_version_is_refused(self):
+        with host():
+            self.ran()
+            self.assertIn("skip (record exists)", self.ran())
+        self.assertEqual((self.record()["versions"]["kernel"], self.record()["fingerprint"]["wsl_version"]),
+                         ("6.6.1-microsoft-standard-WSL2", "2.0.0.0"))
+        sent, before = len(self.mock.requests), read(self.path())
+        os.unlink(self.path(suffix=".grade.json"))          # so that even a grade-only resume is refused
+        for field, change in (("kernel", {"kernel": "6.7.0"}), ("wsl_version", {"wsl_version": "2.0.1.0"})):
+            with self.subTest(field), host(**change):
+                out = self.ran(repeats=2, status=2)
+                self.assertIn("differing: %s)" % field, out)
+                self.assertIn("run harness/tools/time_machine again and use another --archive", out)
+        with host(wsl_version="unknown"):
+            out = self.ran(status=2)
+            self.assertIn("the WSL version could not be read", out)
+            self.assertNotIn("time_machine", out)
+            out = self.ran("--machine-factor", "2", status=2)
+            self.assertIn("differing: machine_factor, wsl_version", out)
+            self.assertNotIn("could not be read", out)
+        with host(kernel="6.7.0", wsl_version="unknown"):
+            out = self.ran(status=2)
+            self.assertIn("run harness/tools/time_machine again", out)
+            self.assertNotIn("could not be read", out)
+        self.assertEqual((len(self.mock.requests), read(self.path())), (sent, before))
+        self.assertFalse(os.path.exists(self.path(suffix=".grade.json")))
+        self.assertFalse(os.path.exists(self.path(2)))
+
+    def test_a_record_without_the_host_versions_is_refused(self):
+        self.ran()
+        rec = self.record()
+        for name in R.HOST_FIELDS:
+            del rec["fingerprint"][name]
+        A.write_record(self.path(), rec)
+        sent = len(self.mock.requests)
+        self.assertIn("differing: kernel, wsl_version)", self.ran(status=2))
         self.assertEqual(len(self.mock.requests), sent)
 
     def test_rerun_void_keeps_the_old_run_and_its_spend(self):
@@ -682,6 +724,20 @@ class RoleTests(RoleBase):
         with mock.patch.object(R, "configure", openrouter):
             self.chain()
         self.assertEqual(self.planned_record()["plan"], "PLAN")
+
+    def test_a_worker_takes_a_plan_made_under_another_kernel(self):
+        self.mock.script = [says("PLAN")]
+        with host():
+            self.plan_with()
+        self.mock.script = [write(), DONE]
+        with host(kernel="6.7.0", wsl_version="2.0.1.0"):
+            self.chain()
+            self.assertIn("differing: kernel, wsl_version", self.plan_with(status=2))
+        self.assertEqual(self.planned_record()["plan"], "PLAN")
+        sent = len(self.mock.requests)
+        with host(kernel="6.8.0", wsl_version="2.0.1.0"):
+            self.assertIn("differing: kernel)", self.chain(status=2))
+        self.assertEqual(len(self.mock.requests), sent)
 
     def test_a_worker_record_made_before_the_roles_is_still_resumed(self):
         self.mock.script = [write(), DONE]

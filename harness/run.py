@@ -144,15 +144,57 @@ def write_grade(rec_path, record, grade):
     return grade
 
 
+HOST_FIELDS = ("kernel", "wsl_version")   # a change in either can change the machine's speed, so the machine factor
+
+
+def host_versions():
+    """The kernel release and the WSL version (None outside WSL, "unknown" if it cannot be read). The host name is
+    never read."""
+    kernel = os.uname().release
+    wsl_version = None
+    if "microsoft" in kernel.lower():
+        wsl_version = "unknown"
+        try:
+            done = subprocess.run(["wslinfo", "--version"], capture_output=True, timeout=5)
+            said = done.stdout.decode("utf-8", "replace").strip()
+            if done.returncode == 0 and re.fullmatch(r"\d+(\.\d+){1,3}", said, re.ASCII):
+                wsl_version = said
+        except (OSError, subprocess.SubprocessError):
+            pass
+    return {"kernel": kernel, "wsl_version": wsl_version}
+
+
+def host_cause(differing, old, versions):
+    """Why one record's host fields differ: "unreadable" if the kernel matches and the WSL version is "unknown" now,
+    else "changed" (a stored "unknown" included: running again cannot change a record); None if they do not differ."""
+    host = differing.intersection(HOST_FIELDS)
+    if not host:
+        return None
+    unreadable = host == {"wsl_version"} and versions["wsl_version"] == "unknown"
+    return "unreadable" if unreadable else "changed"
+
+
+def machine_note(causes, names):
+    """What a refusal adds, given the host_cause of each record that differs in the machine's settings and the names of
+    all the differing fields. Running again can only help if the WSL version is the only one."""
+    if not causes:
+        return ""
+    if causes == {"unreadable"}:
+        if names != {"wsl_version"}:
+            return ""
+        return "; the WSL version could not be read, so running it again may succeed"
+    return "; the machine has changed: run harness/tools/time_machine again and use another --archive"
+
+
 def run_versions(cfg):
     """What every record of this run says about the versions used: the limits fingerprint (None if there is no
-    limits file, which only matters when grading), the container version and the machine factor."""
+    limits file, which only matters when grading), the container version, the machine factor and the host's."""
     try:
         limits_sha256 = LIM.fingerprint(cfg.limits_json)
     except (OSError, ValueError):
         limits_sha256 = None
     return {"limits_sha256": limits_sha256, "container_version": timing.container_version(),
-            "machine_factor": cfg.machine_factor}
+            "machine_factor": cfg.machine_factor, **host_versions()}
 
 
 def fingerprint(cfg, model, seed, prompt_sha256, test_version, versions, body):
@@ -163,7 +205,8 @@ def fingerprint(cfg, model, seed, prompt_sha256, test_version, versions, body):
             "max_tokens": body["max_tokens"], "temperature": body.get("temperature"), "seed": seed,
             "extra_body": {k: v for k, v in body.items() if k not in named}, "cap_s": float(cfg.cap_s),
             "prompt_sha256": prompt_sha256, "test_version": test_version, "limits_sha256": versions["limits_sha256"],
-            "container_version": versions["container_version"], "machine_factor": versions["machine_factor"]}
+            "container_version": versions["container_version"], "machine_factor": versions["machine_factor"],
+            **{k: versions[k] for k in HOST_FIELDS}}
 
 
 def attempt_request(cfg, tcfg, model, language, rung, repeat, versions):
@@ -195,7 +238,7 @@ def preflight(cfg, models, tasks, versions):
     mixes results. Nothing is written or sent. The message names fields, never a URL or a key.
     """
     missing = different = 0
-    names, factors = set(), set()
+    names, factors, causes = set(), set(), set()
     for model in models:
         for path in stored_records(os.path.join(cfg.archive, A.slug(model))):
             try:
@@ -222,13 +265,14 @@ def preflight(cfg, models, tasks, versions):
                 names |= differing
                 if "machine_factor" in differing:
                     factors.add(str(old.get("machine_factor")))
+                causes |= {host_cause(differing, old, versions)} - {None}
     if missing:
         print("resume: %d records without a fingerprint; move them aside" % missing, file=sys.stderr)
     if different:
         note = ("; machine_factor recorded %s, now %s" % (", ".join(sorted(factors)), versions["machine_factor"])
                 if factors else "")
-        print("resume: %d records were made with other settings (differing: %s%s); use another --archive or move them aside"
-              % (different, ", ".join(sorted(names)), note), file=sys.stderr)
+        print("resume: %d records were made with other settings (differing: %s%s); use another --archive or move them aside%s"
+              % (different, ", ".join(sorted(names)), note, machine_note(causes, names)), file=sys.stderr)
     return not (missing or different)
 
 

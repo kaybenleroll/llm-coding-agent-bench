@@ -752,7 +752,8 @@ def fingerprint(cfg, model, tcfg, language, rung, repeat, versions, role=ROLE, p
           "test_version": tcfg.get("tests_version") if tcfg and graded else None,
           "limits_sha256": versions["limits_sha256"] if graded else None,
           "container_version": versions["container_version"],
-          "machine_factor": versions["machine_factor"] if graded else None}
+          "machine_factor": versions["machine_factor"] if graded else None,
+          **{k: versions[k] for k in R.HOST_FIELDS}}
     if planner is not None:
         other = fingerprint(cfg, planner, tcfg, language, rung, repeat, versions, "planner")
         fp.update(planner_model=planner, planner_turns=other["turns"], planner_cap_s=other["cap_s"],
@@ -901,8 +902,10 @@ def differences(cfg, tcfg, old, model, language, rung, repeat, versions, role, p
     return {k for k in new if k not in old or old[k] != new[k]}
 
 
-# A planner's record may have been made by another invocation, on another endpoint: a worker takes its plan all the same.
+# A planner's record may have been made by another invocation, on another endpoint, kernel or WSL version: a worker
+# takes its plan all the same.
 ENDPOINT_FIELDS = {"url", "provider"}
+PLAN_IGNORED = ENDPOINT_FIELDS.union(R.HOST_FIELDS)
 
 
 def preflight(cfg, tasks, versions):
@@ -910,8 +913,8 @@ def preflight(cfg, tasks, versions):
     With --planner the planner's records count too."""
     folders = [(model, cfg.role, cfg.planner, set()) for model in cfg.models]
     if cfg.planner is not None:
-        folders.append((cfg.planner, "planner", None, ENDPOINT_FIELDS))
-    different, names, factors = 0, set(), set()
+        folders.append((cfg.planner, "planner", None, PLAN_IGNORED))
+    different, names, factors, causes = 0, set(), set(), set()
     for model, role, planner, ignored in folders:
         for path in R.stored_records(os.path.join(cfg.archive, role_slug(model, role, planner))):
             try:
@@ -927,11 +930,12 @@ def preflight(cfg, tasks, versions):
                 names |= differing
                 if "machine_factor" in differing:
                     factors.add(str(old.get("machine_factor")))
+                causes |= {R.host_cause(differing, old, versions)} - {None}
     if different:
         note = ("; machine_factor recorded %s, now %s" % (", ".join(sorted(factors)), versions["machine_factor"])
                 if factors else "")
-        print("resume: %d records were made with other settings (differing: %s%s); use another --archive or move them aside"
-              % (different, ", ".join(sorted(names)), note), file=sys.stderr)
+        print("resume: %d records were made with other settings (differing: %s%s); use another --archive or move them aside%s"
+              % (different, ", ".join(sorted(names)), note, R.machine_note(causes, names)), file=sys.stderr)
     return not different
 
 
@@ -944,7 +948,7 @@ def load_plan_record(cfg, path, tcfg, task, language, rung, repeat, versions):
         same = (rec["kind"], rec["role"], rec["attempt_id"]) == ("agent-attempt", "planner", aid)
         same = same and isinstance(rec["outcome"], str)
         differing = differences(cfg, tcfg, rec["fingerprint"], cfg.planner, language, rung, repeat, versions,
-                                "planner") - ENDPOINT_FIELDS
+                                "planner") - PLAN_IGNORED
     except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
         print("ABORT: corrupt record %s (it is never overwritten; move it aside)" % path, file=sys.stderr)
         return None

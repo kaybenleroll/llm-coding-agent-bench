@@ -249,6 +249,22 @@ class Settings(Base):
         self.attempt("birch", fingerprint={"max_tokens": 200})
         self.assertEqual(self.lines(), ["Settings differ: max_tokens (alder: 100; birch: 200)"])
 
+    def test_a_differing_kernel_or_wsl_version(self):
+        self.attempt("alder", fingerprint={"kernel": "6.6.1", "wsl_version": "2.0.0.0"})
+        self.attempt("birch", fingerprint={"kernel": "6.6.2", "wsl_version": "2.0.1.0"})
+        self.assertEqual(self.lines(), ["Settings differ: kernel (alder: 6.6.1; birch: 6.6.2)",
+                                        "Settings differ: wsl_version (alder: 2.0.0.0; birch: 2.0.1.0)"])
+
+    def test_a_differing_kernel_across_roles_is_named_once(self):
+        old, now = ({"kernel": k, "wsl_version": "2.0.0.0"} for k in ("6.6.1", "6.6.2"))
+        self.agent("alder", role="planner", fingerprint=old)
+        self.agent("birch__plan__alder", fingerprint=now)
+        self.assertEqual(self.lines(), ["Settings differ: kernel (planner__alder: 6.6.1; "
+                                        "worker__birch__plan__alder: 6.6.2)"])
+        self.agent("cedar", role="planner", fingerprint=now)          # they now differ within a role too
+        self.agent("cedar__plan__alder", fingerprint=old)
+        self.assertEqual(len(self.lines()), 1)
+
     def test_every_other_global_field(self):
         self.attempt("alder")
         for field, value, alder, birch in (
