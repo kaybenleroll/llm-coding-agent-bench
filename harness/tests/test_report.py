@@ -304,6 +304,13 @@ class Settings(Base):
             "Settings differ: prompt_sha256 for graph 0 go (alder: aaaaaaaaaaaa; birch: dddddddddddd)",
             "Settings differ: test_version for graph (alder: 1; birch: 3)"])
 
+    def test_differing_starting_files_in_one_cell(self):
+        for model, files in (("alder", "a" * 64), ("birch", "d" * 64)):
+            self.attempt(model, fingerprint={"files_sha256": files}, kind="agent-attempt", role="worker",
+                         role_slug=model)
+        self.assertIn("Settings differ: files_sha256 for graph 0 go (alder: aaaaaaaaaaaa; birch: dddddddddddd)",
+                      self.lines())
+
     def test_within_one_model_and_without_a_fingerprint(self):
         self.attempt(repeat=1)
         self.attempt(repeat=2, fingerprint={"seed": 9002}, harness_version="1")

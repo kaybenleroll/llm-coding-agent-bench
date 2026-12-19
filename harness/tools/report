@@ -217,6 +217,8 @@ def settings_of(a):
     yield "seed_base", "", seed - repeat if isinstance(seed, int) else None
     yield "test_version", task, fp.get("test_version")
     yield "prompt_sha256", "%s %s %s" % (task, level, language), fp.get("prompt_sha256")
+    if rec.get("kind") == AGENT_KIND:       # the files the agent started with
+        yield "files_sha256", "%s %s %s" % (task, level, language), fp.get("files_sha256")
 
 
 def settings_lines(models, host=False):

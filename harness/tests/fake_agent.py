@@ -3,7 +3,7 @@
 It takes run_agent.sh's arguments, posts the conversation to the relay's unix socket (the fake model is behind it),
 prints Pi's JSON events and carries out the tool calls the model asks for, in the work folder. Besides "write" it has
 tools that make a run go wrong on purpose. Its process id goes to $FAKE_DIR/<container name>.pid and each launch's
-arguments, one line of JSON, to $FAKE_DIR/launches."""
+arguments, one line of JSON, to $FAKE_DIR/launches. A file $FAKE_DIR/stderr is written to its stderr."""
 import http.client
 import json
 import os
@@ -94,6 +94,11 @@ def main(argv):
     with open(os.path.join(os.environ["FAKE_DIR"], "launches"), "a") as fh:
         fh.write(json.dumps(argv) + "\n")
     work, sock, prompt = options["--work"], options["--socket"], argv[-1]
+    given = os.path.join(os.environ["FAKE_DIR"], "stderr")
+    if os.path.exists(given):               # what a test wants on stderr
+        with open(given, "rb") as fh:
+            sys.stderr.buffer.write(fh.read())
+        sys.stderr.flush()
     messages = [{"role": "user", "content": prompt}]
     emit("session", version=3, id="fake", cwd="/work/repo")
     emit("agent_start")

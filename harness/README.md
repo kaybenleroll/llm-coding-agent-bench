@@ -97,7 +97,7 @@ Endpoint, models, keys and run size are those of `run.py`, with the same options
 
     "agent": {"context_window": 128000, "command_s": 120, "disk_mb": 512, "roles": {"worker": {"turns": 100, "wall_s": 3600}, "planner": {"turns": 20, "wall_s": 600}, "scout": {"turns": 20, "wall_s": 900}}}
 
-`context_window` is what Pi is told about the model, `command_s` the limit of one shell command, `disk_mb` the most the work folder may hold (a folder that cannot be read, more than 100000 entries or more than 64 levels count as over it), `turns` and `wall_s` the limits of one run of a [role](#roles). The requests of one run are capped at twice `turns`. Run one `agent_run.py` at a time on a machine: it refuses to start an attempt while an agent container is running. `max_tokens` applies to each request.
+`context_window` is what Pi is told about the model, `command_s` the limit of one shell command, `disk_mb` the most the work folder may hold (a work folder whose size cannot be counted, because a folder cannot be read or there are more than 100000 entries or more than 64 levels, stops the run as `tree`), `turns` and `wall_s` the limits of one run of a [role](#roles). The requests of one run are capped at twice `turns`. Run one `agent_run.py` at a time on a machine: it refuses to start an attempt while an agent container is running. `max_tokens` applies to each request.
 
 The agent starts with the task text (`TASK.md`), the worked example of the level and the build files that marking uses; it never sees the tests. Only the file a worker is told to write is marked: it is copied out (a regular file of at most 1 MiB of UTF-8, links not followed) and marked as any other program.
 
@@ -127,8 +127,10 @@ The first that applies:
 |---|---|---|
 | `capped` | `budget`, `requests` | The relay refused a request |
 | `capped` | `turns`, `wall`, `disk` | The harness stopped the agent |
+| `capped` | `tree` | The harness stopped the agent: the size of the work folder could not be counted |
 | `capped` | `context` | The conversation no longer fitted the model |
 | `endpoint-error` | | Any other failure of the endpoint or the connection, or a request whose cost was not reported. The run is void and is not marked |
+| `endpoint-error` | | Pi ended with an error and one of its turns has no request that reached the model, for example one the relay refused as too large. The run is void and is not marked |
 | `agent-crash` | | Pi ended without saying it had finished. A failed run |
 | `ok` | | None of the above |
 
@@ -136,11 +138,15 @@ Every worker run but a void one is marked; without a usable file it is marked as
 
 ### Records, resume and cost
 
-Each run has a record, `results-agent/<role>__<model>/<task>/<language>/r<rung>_rep<repeat>.json` (`worker__<model>__plan__<planner model>` for a worker with a plan), its marking if it is a worker's, and a ledger (`.ledger.jsonl`) with one line before each request and one after. As for `run.py`, an existing record is skipped, a missing marking is made, and records made with other settings are refused. The record of a worker with a plan also holds the plan, its length and the planner record's id and checksum. `--rerun-void` runs the void runs again; the old record, marking and ledger are renamed to `.void-<n>`.
+Each run has a record, `results-agent/<role>__<model>/<task>/<language>/r<rung>_rep<repeat>.json` (`worker__<model>__plan__<planner model>` for a worker with a plan), its marking if it is a worker's, and a ledger (`.ledger.jsonl`) with one line before each request and one after. As for `run.py`, an existing record is skipped, a missing marking is made, and records made with other settings are refused. The record of a worker with a plan also holds the plan, its length and the planner record's id and checksum. The fingerprint of an agent record also holds `files_sha256`, a hash of the files the agent starts with: a resume refuses a record whose files differ. `--rerun-void` runs the void runs again; the old record, marking and ledger are renamed to `.void-<n>`.
 
 The cost already spent is the sum over **every** ledger under the archive, of any model, void and cut-off runs included. A request with an unknown cost stops the run (exit 6) until the cost has been added to the ledger or the ledger moved out of the archive. A request with no closing line is one of these.
 
-Exit codes: 0 done, 2 usage, configuration, corrupt record or other settings, 3 the gate command failed, an agent container is still running or Pi did not start, 5 too many endpoint errors in a row, 6 a request held back at the cost cap or a cost unknown.
+Each attempt also has a folder, `.work/<attempt id>/` under the archive (`results-agent/.work/` by default): `work/`, the agent's files as it left them; `cfg/`, Pi's settings; `stderr.log`, what the container runner wrote to stderr; and, once a program has been marked, `grade/`. It is kept after the run (a run of the same attempt replaces it). One can reach `disk_mb` of agent files (a little more, as the size is checked once a second), plus 256 MiB of `stderr.log` (`STDERR_CAP` in `agent_run.py`, after which the rest is dropped), plus the `grade/` folder. They are safe to delete when no run is active.
+
+The record's `events_skipped` counts the lines of Pi's output that were too deeply nested to parse. A tool call that such a line starts is still counted in `tool_calls` but is not in `tool_log`, and after such a last reply the record has no final text and no finish reason.
+
+Exit codes: 0 done, 2 usage, configuration, corrupt record or other settings, 3 the gate command failed, an agent container is still running or Pi did not start, 5 too many endpoint errors in a row, 6 a request held back at the cost cap or a cost unknown, and 129, 130 or 143 (128 + the signal) when stopped by SIGHUP, SIGINT (Ctrl-C) or SIGTERM. It stops the agent container first, and ignores further such signals while it does. An agent run cut off this way has no record: its ledger still counts, and the next run sets it aside and starts the attempt again.
 
 ## Prompt
 

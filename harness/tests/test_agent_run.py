@@ -2,15 +2,19 @@
 and Pi, talks to the real relay, and the mock server answers as the model. No podman, no network; grading is replaced.
 Run: python3 -I harness/tests/test_agent_run.py     Work goes to .scratch/agent-run-tests/."""
 import contextlib
+import errno
 import hashlib
 import io
 import json
 import math
 import os
 import queue
+import shutil
+import signal
 import stat
 import subprocess
 import sys
+import time
 import unittest
 from unittest import mock
 
@@ -20,8 +24,10 @@ sys.path.insert(0, HARNESS)
 sys.path.insert(0, HERE)
 import agent_run as AR   # noqa: E402
 import archive as A      # noqa: E402
+import client as C       # noqa: E402
 import config as CF      # noqa: E402
 import prompt as P       # noqa: E402
+import relay as RL       # noqa: E402
 import run as R          # noqa: E402
 from mock_server import MockServer   # noqa: E402
 
@@ -180,6 +186,16 @@ class OutcomeTests(Base):
         self.ran()
         self.assertEqual((self.record()["outcome"], self.record()["finish_reason"]), ("ok", "error"))
 
+    def test_a_later_request_that_is_never_sent_voids_the_run(self):
+        self.mock.turns = [write(content="#" * 30000 + "\nprint('right')\n"), DONE]
+        with mock.patch.object(RL, "MAX_BODY", 20000):
+            self.ran()
+        rec = self.record()
+        self.assertEqual((rec["outcome"], rec["finish_reason"], rec["turns"], rec["requests"]),
+                         (R.ENDPOINT_ERROR, "error", 2, 1))
+        self.assertEqual([r["reason"] for r in rec["refusals"]], ["bad-request"])
+        self.assertEqual(self.graded, [])
+
     def test_no_file_is_graded_as_no_code(self):
         self.mock.turns = [write(path="other.py"), DONE]
         self.ran()
@@ -210,6 +226,26 @@ class OutcomeTests(Base):
                                            {"name": "sleep", "arguments": {"s": 60}}]}, DONE]
         self.ran(agent=self.limited(disk_mb=1))
         self.assertEqual((self.record()["outcome"], self.record()["cap_limit"]), ("capped", "disk"))
+
+    def test_a_work_folder_that_cannot_be_counted_is_the_tree_limit(self):
+        self.mock.turns = [call("sleep", s=60), DONE]
+        real = AR.prepare_workspace
+
+        def holding(mode):
+            def prepare(*args):
+                work, config = real(*args)
+                os.mkdir(os.path.join(work, "sub"), mode)
+                return work, config
+            return mock.patch.object(AR, "prepare_workspace", prepare)
+
+        for name, mode, limit in (("unreadable", 0, "MAX_TREE_ENTRIES"), ("entries", 0o700, "MAX_TREE_ENTRIES"),
+                                  ("depth", 0o700, "MAX_TREE_DEPTH")):
+            with self.subTest(name):
+                self.archive = os.path.join(self.dir, name)
+                most = getattr(AR, limit) if name == "unreadable" else 0
+                with holding(mode), mock.patch.object(AR, limit, most):
+                    self.ran()
+                self.assertEqual((self.record()["outcome"], self.record()["cap_limit"]), ("capped", "tree"))
 
     def test_the_request_cap(self):
         self.mock.turns = [call("flood", n=10), DONE]
@@ -316,7 +352,8 @@ class OutcomeTests(Base):
         self.assertIn(AR.TOO_DEEP, second["args"])
         for field in ("finish_reason", "error"):
             self.assertIn(AR.TOO_DEEP, json.dumps(rec[field]))
-        self.assertEqual((rec["tool_calls"], self.record(suffix=".grade.json")["status"]), (2, "graded"))
+        self.assertEqual((rec["tool_calls"], rec["events_skipped"], self.record(suffix=".grade.json")["status"]),
+                         (3, 1, "graded"))       # the line that cannot be parsed still counts as a tool call
 
     def test_a_running_agent_container_stops_the_run_before_anything_is_touched(self):
         planted = os.path.join(self.archive, ".work", "worker__m_1__tiny__python__r0__rep1", "work", "kept")
@@ -369,6 +406,134 @@ class OutcomeTests(Base):
 
 def host(kernel="6.6.1-microsoft-standard-WSL2", wsl_version="2.0.0.0"):
     return mock.patch.object(R, "host_versions", return_value={"kernel": kernel, "wsl_version": wsl_version})
+
+
+MADE_UP_KEY = "-".join(("sk", "made", "up")) + "-" + "0123456789abcdef" * 4
+
+
+class StderrTests(Base):
+    def stderr(self, data):
+        with open(os.path.join(self.dir, "stderr"), "wb") as fh:
+            fh.write(data)
+
+    def log(self):
+        with open(os.path.join(self.archive, ".work", self.record()["attempt_id"], "stderr.log"), "rb") as fh:
+            return fh.read()
+
+    def test_the_log_stays_within_the_cap_and_the_record_holds_the_end(self):
+        self.stderr(b"a" * 300000 + b"THE END")
+        with mock.patch.object(AR, "STDERR_CAP", 1000):
+            self.ran()
+        self.assertEqual(self.log(), b"a" * (1000 - len(AR.STDERR_MARK)) + AR.STDERR_MARK)
+        tail = self.record()["stderr_tail"]
+        self.assertEqual((len(tail), tail[-10:]), (AR.STDERR_TAIL, "aaaTHE END"))
+
+    def test_a_stderr_of_just_the_cap_is_not_marked(self):
+        self.stderr(b"a" * 1000)
+        with mock.patch.object(AR, "STDERR_CAP", 1000):
+            self.ran()
+        self.assertEqual((self.log(), self.record()["stderr_tail"]), (b"a" * 1000, "a" * 1000))
+
+    def test_a_failing_write_does_not_block_the_runner(self):
+        self.stderr(b"a" * (4 << 20) + b"THE END")          # far more than a pipe holds
+        with mock.patch.object(AR, "_write_all", side_effect=OSError(errno.ENOSPC, "full")):
+            self.ran(agent=self.limited(wall_s=30))
+        rec = self.record()
+        self.assertEqual((rec["outcome"], self.log()), ("ok", b""))
+        self.assertTrue(rec["stderr_tail"].endswith("THE END"))
+
+    def test_no_part_of_a_key_is_left_in_the_tail(self):
+        longer = "/".join(["k" * 20] * 12)          # longer than KEY_MARGIN, with "/" which JSON may escape
+        for key in (MADE_UP_KEY, longer):
+            for again in (0, 1):
+                with self.subTest(length=len(key), again=again):
+                    # the window of the record's tail begins 40 characters before the end of the first copy
+                    copies = (key.replace("/", "\\/") + "\n") * again
+                    margin = max(AR.KEY_MARGIN, len(key.replace("/", "\\/")))
+                    fill = "." * (AR.STDERR_TAIL + margin - 40 - len(copies))
+                    self.stderr(("x" * 5000 + key + fill + copies).encode())
+                    self.archive = os.path.join(self.dir, "%d-%d" % (len(key), again))
+                    real = R.configure
+
+                    def with_key(cfg, key=key, configure=real):
+                        configure(cfg)
+                        cfg.api_key = key
+
+                    with mock.patch.object(R, "configure", with_key):
+                        self.ran()
+                    tail = self.record()["stderr_tail"]
+                    self.assertNotIn(key[-40:], tail)
+                    self.assertNotIn(key[-8:], tail)
+                    self.assertEqual(tail.count(C.REDACTED), again)
+                    self.assertIn("....", tail)
+
+    def test_no_start_of_a_key_is_left_at_the_end_of_the_tail(self):
+        real = R.configure
+
+        def with_key(cfg):
+            real(cfg)
+            cfg.api_key = MADE_UP_KEY + "/x"
+
+        for n, part in enumerate((MADE_UP_KEY[:40], MADE_UP_KEY + "\\")):    # the second in its escaped form
+            with self.subTest(n):
+                self.stderr(("boom\n" + part).encode())
+                self.archive = os.path.join(self.dir, "end%d" % n)
+                with mock.patch.object(R, "configure", with_key):
+                    self.ran()
+                self.assertEqual(self.record()["stderr_tail"], "boom\n")
+
+
+class SignalTests(Base):
+    # main() is run by entry() in a process of its own, with this test's patches
+    WRAPPER = ("import sys; sys.path.insert(0, sys.argv[1]); import agent_run as AR; "
+               "AR.RUN_AGENT = [sys.executable, '-I', sys.argv[2]]; AR.PODMAN = sys.argv[3]; "
+               "sys.exit(AR.entry(sys.argv[4:]))")
+
+    def wait_for(self, ready, proc):
+        deadline = time.monotonic() + 60
+        while not ready():
+            self.assertIsNone(proc.poll(), "the harness ended early")
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(0.05)
+
+    def test_a_signal_stops_the_agent_and_exits_without_a_traceback(self):
+        podman = os.path.join(self.dir, "slow-podman")      # "kill" takes a while, for a second signal to land in
+        with open(podman, "w") as fh:
+            fh.write('#!/bin/sh\n[ "$1" = kill ] || exit 0\n: > "$FAKE_DIR/killing"\nsleep 1\n'
+                     'kill -9 "$(cat "$FAKE_DIR/$2.pid")"\n')
+        os.chmod(podman, 0o755)
+        self.mock.turns = [call("sleep", s=60), DONE]
+        for n, (signum, times) in enumerate(((signal.SIGTERM, 1), (signal.SIGINT, 2), (signal.SIGHUP, 1))):
+            with self.subTest(signum.name):
+                fake = os.path.join(self.dir, "f%d" % n)
+                os.mkdir(fake)
+                killing = os.path.join(fake, "killing")
+                argv = ["--base-url", self.mock.base_url, "--billing", "free", "--model", "m/1", "--tasks", "tiny",
+                        "--tasks-file", os.path.join(TINY, "tasks.json"), "--languages", "python", "--rungs", "0",
+                        "--repeats", "1", "--archive", os.path.join(fake, "a"),
+                        "--limits-json", os.path.join(TINY, "limits.json")]
+                sent = len(self.mock.requests)
+                proc = subprocess.Popen([sys.executable, "-I", "-c", self.WRAPPER, HARNESS,
+                                         os.path.join(HERE, "fake_agent.py"), podman] + argv,
+                                        env=dict(os.environ, FAKE_DIR=fake), stdout=subprocess.PIPE,
+                                        stderr=subprocess.STDOUT, text=True)
+                self.addCleanup(proc.stdout.close)
+                self.addCleanup(proc.wait)
+                self.addCleanup(proc.kill)
+                self.wait_for(lambda: len(self.mock.requests) > sent, proc)
+                time.sleep(0.5)                             # the agent is now in its long tool call
+                pids = [int(read(os.path.join(fake, f))) for f in os.listdir(fake) if f.endswith(".pid")]
+                self.assertEqual(len(pids), 1)
+                proc.send_signal(signum)
+                if times == 2:
+                    self.wait_for(lambda: os.path.exists(killing), proc)
+                    proc.send_signal(signum)
+                out = proc.communicate(timeout=60)[0]
+                self.assertEqual(proc.returncode, 128 + signum, out)
+                self.assertNotIn("Traceback", out)
+                self.assertIn("stopped by " + signum.name, out)
+                with self.assertRaises(ProcessLookupError):     # reaped by the harness before it ended
+                    os.kill(pids[0], 0)
 
 
 class ResumeTests(Base):
@@ -449,6 +614,40 @@ class ResumeTests(Base):
         self.assertEqual(self.record()["cost"]["usd"], 0.5)         # not the cut-off run's
         self.assertTrue(os.path.exists(self.path(suffix=".void-1.ledger.jsonl")))
         self.assertEqual(sum(AR.recorded_costs(self.archive)[0]), 1.5)
+
+    def test_an_interrupted_set_aside_is_finished_under_the_same_number(self):
+        suffixes = (".ledger.jsonl", ".grade.json", ".json")
+        real = os.rename
+        for renames in (1, 2):
+            with self.subTest(renames=renames):
+                record = os.path.join(folder(self), "r0_rep1.json")
+                stem = record[:-len(".json")]
+                for name in [stem + s for s in suffixes] + [stem + ".void-1" + s for s in suffixes]:
+                    with open(name, "w") as fh:
+                        fh.write('{"ledger": "r0_rep1.ledger.jsonl"}')
+                done = []
+
+                def cut(a, b):
+                    if len(done) == renames:
+                        raise KeyboardInterrupt
+                    done.append(a)
+                    real(a, b)
+
+                with mock.patch.object(os, "rename", cut), self.assertRaises(KeyboardInterrupt):
+                    AR.set_aside(record)
+                AR.set_aside(record)
+                self.assertEqual(sorted(os.listdir(os.path.dirname(record))),
+                                 sorted("r0_rep1.void-%d%s" % (n, s) for n in (1, 2) for s in suffixes))
+
+    def test_a_record_without_a_ledger_does_not_join_a_cut_off_runs_number(self):
+        record = os.path.join(self.dir, "r0_rep1.json")
+        with open(os.path.join(self.dir, "r0_rep1.void-1.ledger.jsonl"), "w"):
+            pass
+        with open(record, "w") as fh:
+            fh.write('{"ledger": null}')
+        AR.set_aside(record)
+        self.assertEqual(sorted(n for n in os.listdir(self.dir) if n.startswith("r0_")),
+                         ["r0_rep1.void-1.ledger.jsonl", "r0_rep1.void-2.json"])
 
     def test_a_request_with_no_end_line_stops_before_anything_is_sent(self):
         ledger = os.path.join(self.archive, "worker__other", "tiny", "go", "r1_rep2.void-3.ledger.jsonl")
@@ -805,12 +1004,66 @@ class PlannerPinTests(RoleBase):
         self.assertFalse(os.path.exists(self.archive))
 
 
+class StartingFilesTests(RoleBase):
+    """The files the agent starts with are in the fingerprint."""
+
+    def setUp(self):
+        super().setUp()
+        self.tiny = os.path.join(self.dir, "tiny")
+        shutil.copytree(TINY, self.tiny)
+        os.mkdir(os.path.join(self.tiny, "examples"))
+        self.example("1\n")
+        self.tasks = os.path.join(self.tiny, "tasks.json")
+
+    def example(self, text):
+        with open(os.path.join(self.tiny, "examples", "r0_example.in"), "w") as fh:
+            fh.write(text)
+
+    def chain(self, *extra, **kw):
+        return super().chain("--tasks-file", self.tasks, *extra, **kw)
+
+    def alone(self, *extra, **kw):
+        return self.ran("--tasks-file", self.tasks, *extra, **kw)
+
+    def test_a_changed_example_or_tsconfig_is_refused(self):
+        for language, change in (("python", lambda: self.example("2\n")),
+                                 ("typescript", lambda: AR.TSCONFIG.update(files=["other.ts"]))):
+            with self.subTest(language), mock.patch.dict(AR.TSCONFIG):
+                self.archive = os.path.join(self.dir, language)
+                self.mock.turns = [DONE]
+                self.alone("--languages", language)
+                self.assertIn("skip (record exists)", self.alone("--languages", language))
+                change()
+                sent = len(self.mock.requests)
+                self.assertIn("differing: files_sha256)", self.alone("--languages", language, status=2))
+                self.assertEqual(len(self.mock.requests), sent)
+
+    def test_a_task_that_left_the_tasks_file_is_still_resumed(self):
+        self.mock.turns = [DONE]
+        self.alone()
+        with open(self.tasks) as fh:
+            tasks = json.load(fh)
+        del tasks["tiny"]
+        with open(self.tasks, "w") as fh:
+            json.dump(tasks, fh)
+        self.example("2\n")
+        self.alone("--tasks", "tiny_own")                      # no refusal: its files are not compared
+
+    def test_a_planner_record_made_with_other_files_is_not_reused(self):
+        self.mock.script = [says("PLAN")]
+        self.alone("--role", "planner", "--model", self.PLANNER)
+        self.example("2\n")
+        sent = len(self.mock.requests)
+        self.assertIn("differing: files_sha256)", self.chain(status=2))
+        self.assertEqual(len(self.mock.requests), sent)
+
+
 class DecideTests(unittest.TestCase):
     """The order of the rules, where several hold."""
 
-    def events(self, stop="stop", settled=True):
+    def events(self, stop="stop", settled=True, turns=0):
         events = AR.Events()
-        events.stop_reason, events.settled = stop, settled
+        events.stop_reason, events.settled, events.turns = stop, settled, turns
         return events
 
     def test_first_match_wins(self):
@@ -827,6 +1080,10 @@ class DecideTests(unittest.TestCase):
             ((refused("unknown-cost"), [], None, self.events("error"), whole), (R.ENDPOINT_ERROR, None)),
             (([], [], None, self.events("error"), []), (R.ENDPOINT_ERROR, None)),
             (([], [], None, self.events("error"), [{"end": None}]), (R.ENDPOINT_ERROR, None)),
+            (([], [], None, self.events("error", turns=2), whole), (R.ENDPOINT_ERROR, None)),
+            (([], [], None, self.events("aborted", turns=2), whole), (R.ENDPOINT_ERROR, None)),
+            (([], [], None, self.events("error", turns=1), whole), ("ok", None)),
+            (([], [], None, self.events("stop", turns=2), whole), ("ok", None)),
             ((refused("bad-request"), [], None, self.events("error"), whole), ("ok", None)),
             (([], [], None, self.events("toolUse", settled=False), whole), ("agent-crash", None)),
             (([], [], None, self.events("length"), whole), ("ok", None)),
@@ -847,6 +1104,33 @@ class EventTests(unittest.TestCase):
         with mock.patch.object(AR, "EVENT_LINE", 8):
             AR._read_lines(io.BytesIO(b"abc\n" + b"x" * 30 + b"\nshort\n1234567\n"), out)
         self.assertEqual([out.get() for _ in range(out.qsize())], [b"abc\n", b"short\n", b"1234567\n", None])
+
+    def test_a_line_too_deep_to_parse_is_counted_and_leaves_no_stale_reply(self):
+        deep = "[" * 500000 + "]" * 500000
+        reply = {"type": "message_end", "message": {"role": "assistant", "stopReason": "error", "errorMessage": "e",
+                                                    "content": [{"type": "text", "text": "old"}, {"type": "toolCall"}]}}
+        for name, between in (("compact", (",", ":")), ("spaced", (" , ", " : "))):
+            def line(kind, rest):
+                return ('{%s"type"%s"%s"%s%s}\n' % (" " if name == "spaced" else "", between[1], kind, between[0],
+                                                    rest)).encode()
+
+            def role(who):
+                return '"message"%s{"role"%s"%s"%s"content"%s%s}' % (between[1], between[1], who, between[0],
+                                                                    between[1], deep)
+
+            def last(events):
+                return events.stop_reason, events.error_message, events.final_text, events.final_calls_tools
+
+            with self.subTest(name):
+                events = AR.Events()
+                events.feed(json.dumps(reply).encode())
+                events.feed(line("tool_execution_start", '"args"%s%s' % (between[1], deep)))
+                events.feed(line("message_end", role("user")))
+                events.feed(line("other", '"x"%s%s' % (between[1], deep)))
+                self.assertEqual((events.tool_calls, events.events_skipped, last(events)),
+                                 (1, 3, ("error", "e", "old", True)))
+                events.feed(line("message_end", role("assistant")))
+                self.assertEqual((events.events_skipped, last(events)), (4, (None, None, "", False)))
 
 
 class FileTests(unittest.TestCase):
@@ -923,7 +1207,7 @@ class FileTests(unittest.TestCase):
                 self.assertEqual((os.listdir(outside), stat.S_IMODE(os.stat(outside).st_mode)), (["keep"], 0o750))
         self.assertFalse(os.path.lexists(tree))
 
-    def test_too_many_entries_or_levels_count_as_over_the_limit_and_any_depth_is_removed(self):
+    def test_too_many_entries_or_levels_cannot_be_counted_and_any_depth_is_removed(self):
         tree = os.path.join(self.dir, "tree")
         os.mkdir(tree)
         fd = os.open(tree, os.O_RDONLY)
