@@ -755,6 +755,56 @@ class RoleTests(RoleBase):
         self.assertEqual(self.mock.requests, [])
 
 
+class PlannerPinTests(RoleBase):
+    def pinned(self, *extra, model="w/1", planner="p/1", kind="openrouter", top="top", status=0):
+        """Everything printed by a chain on a catalogue endpoint of this kind, whose run file pins w/1 and p/1."""
+        models = [{"model": "w/1", "provider": "pw"}, {"model": "p/1", "provider": "pp"}]
+        run_file = {"endpoint": "mock", "models": models, **({"provider": top} if top else {})}
+        path = os.path.join(self.dir, "run.local.json")
+        with open(path, "w") as fh:
+            json.dump(run_file, fh)
+        catalogue = {"mock": {"base_url": self.mock.base_url, "billing": "free", "kind": kind}}
+        argv = ["--run-file", path, "--model", model, "--planner", planner, "--tasks", "tiny", "--tasks-file",
+                os.path.join(TINY, "tasks.json"), "--languages", "python", "--rungs", "0", "--repeats", "1",
+                "--archive", self.archive, "--limits-json", os.path.join(TINY, "limits.json")]
+        self.mock.requests.clear()
+        self.mock.script = [says("PLAN"), write(), DONE]
+        out = io.StringIO()
+        with mock.patch.object(CF, "load_catalogue", lambda: catalogue), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+            code = AR.main(argv + list(extra))
+        self.assertEqual(code, status, out.getvalue())
+        return out.getvalue()
+
+    def sent_pins(self):
+        return [(r["model"], (r.get("provider") or {}).get("only")) for r in self.mock.requests]
+
+    def test_the_planner_keeps_its_own_pin_under_model(self):
+        self.pinned()
+        self.assertEqual(self.sent_pins(), [("p/1", ["pp"]), ("w/1", ["top"]), ("w/1", ["top"])])
+        self.assertEqual((self.planner_record()["pin"], self.planner_record()["fingerprint"]["provider"]),
+                         ("pp", "pp"))
+
+    def test_a_planner_not_among_the_models_has_the_top_level_provider(self):
+        self.pinned(planner="q/1")
+        self.assertEqual(self.sent_pins()[0], ("q/1", ["top"]))
+
+    def test_a_planner_that_is_the_worker_has_the_workers_pin(self):
+        self.pinned(model="p/1")
+        self.assertEqual(self.sent_pins(), [("p/1", ["top"])] * 3)
+
+    def test_a_typed_endpoint_still_drops_every_pin(self):
+        self.pinned("--base-url", self.mock.base_url, "--billing", "free")
+        self.assertEqual(self.sent_pins(), [("p/1", None), ("w/1", None), ("w/1", None)])
+        self.assertIsNone(self.planner_record()["pin"])
+
+    def test_a_planner_pin_on_another_kind_of_endpoint_is_refused(self):
+        out = self.pinned(kind="openai", top=None, status=2)
+        self.assertIn("a provider pin is only for an openrouter endpoint", out)
+        self.assertEqual(self.mock.requests, [])
+        self.assertFalse(os.path.exists(self.archive))
+
+
 class DecideTests(unittest.TestCase):
     """The order of the rules, where several hold."""
 

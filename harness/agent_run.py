@@ -1171,8 +1171,12 @@ def main(argv=None):
         R.configure(cfg)
         run_file = CF.load_run_file(cfg.run_file) if cfg.run_file is not None else None
         cfg.agent = CF.agent_settings(run_file)
-        if cfg.planner is not None:     # a planner that is not among the models has the run file's "provider", if any
-            cfg.pins.setdefault(cfg.planner, None if typed else (run_file or {}).get("provider"))
+        if cfg.planner is not None:     # --model cut the list down: a planner keeps its own entry's pin all the same
+            own = next((m.get("provider") for m in (run_file or {}).get("models", [])
+                        if isinstance(m, dict) and m["model"] == cfg.planner), None)
+            pin = cfg.pins.setdefault(cfg.planner, None if typed else own or (run_file or {}).get("provider"))
+            if pin and cfg.kind != "openrouter":
+                raise CF.ConfigError("a provider pin is only for an openrouter endpoint")
     except R.UsageError as exc:
         print("usage: %s" % exc, file=sys.stderr)
         return 2
