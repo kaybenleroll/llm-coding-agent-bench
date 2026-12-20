@@ -1,14 +1,19 @@
 """Tests of the agent run loop (agent_run.py). Fake model and fake agent only: fake_agent.py stands in for the container
 and Pi, talks to the real relay, and the mock server answers as the model. No podman, no network; grading is replaced.
 Run: python3 -I harness/tests/test_agent_run.py     Work goes to .scratch/agent-run-tests/."""
+import base64
 import contextlib
 import errno
+import glob
+import gzip
 import hashlib
 import io
 import json
 import math
 import os
 import queue
+import random
+import re
 import shutil
 import signal
 import stat
@@ -29,6 +34,7 @@ import config as CF      # noqa: E402
 import prompt as P       # noqa: E402
 import relay as RL       # noqa: E402
 import run as R          # noqa: E402
+import transcript as T   # noqa: E402
 from mock_server import MockServer   # noqa: E402
 
 WORK = os.path.join(P.REPO, ".scratch", "agent-run-tests")
@@ -82,6 +88,27 @@ def swapped_after_listing(folder_path, make_link):
 
 def read(path):
     with open(path, encoding="utf-8") as fh:
+        return fh.read()
+
+
+def complete_lines(path):
+    """The complete lines of a transcript, also of one left without the end of its gzip stream."""
+    got = []
+    try:
+        with gzip.open(path, "rb") as fh:
+            for line in fh:
+                got.append(line)
+    except EOFError:
+        pass
+    return got
+
+
+def unzipped(path):
+    return b"".join(complete_lines(path))
+
+
+def read_bytes(path):
+    with open(path, "rb") as fh:
         return fh.read()
 
 
@@ -243,7 +270,14 @@ class OutcomeTests(Base):
             with self.subTest(name):
                 self.archive = os.path.join(self.dir, name)
                 most = getattr(AR, limit) if name == "unreadable" else 0
-                with holding(mode), mock.patch.object(AR, limit, most):
+                # not judged before the agent has asked the model: a limit ahead of that is "Pi did not start"
+                asked, size = len(self.mock.requests), AR.tree_size
+
+                def once_asked(path):
+                    return size(path) if len(self.mock.requests) > asked else 0
+
+                with holding(mode), mock.patch.object(AR, limit, most), \
+                        mock.patch.object(AR, "tree_size", once_asked):
                     self.ran()
                 self.assertEqual((self.record()["outcome"], self.record()["cap_limit"]), ("capped", "tree"))
 
@@ -411,33 +445,46 @@ def host(kernel="6.6.1-microsoft-standard-WSL2", wsl_version="2.0.0.0"):
 MADE_UP_KEY = "-".join(("sk", "made", "up")) + "-" + "0123456789abcdef" * 4
 
 
+def failing_writes(suffix):
+    """Writes to a transcript ending in `suffix` fail after its first one, the gzip header."""
+    real, seen = T._write_all, set()
+
+    def write_all(out, data):
+        if str(out.name).endswith(suffix) and out in seen:
+            raise OSError(errno.ENOSPC, "No space left on device")
+        seen.add(out)
+        real(out, data)
+
+    return mock.patch.object(T, "_write_all", write_all)
+
+
 class StderrTests(Base):
     def stderr(self, data):
         with open(os.path.join(self.dir, "stderr"), "wb") as fh:
             fh.write(data)
 
     def log(self):
-        with open(os.path.join(self.archive, ".work", self.record()["attempt_id"], "stderr.log"), "rb") as fh:
-            return fh.read()
+        return unzipped(os.path.join(os.path.dirname(self.path()), self.record()["transcript"]["stderr"]["file"]))
 
     def test_the_log_stays_within_the_cap_and_the_record_holds_the_end(self):
-        self.stderr(b"a" * 300000 + b"THE END")
-        with mock.patch.object(AR, "STDERR_CAP", 1000):
+        data = base64.b64encode(random.Random(1).randbytes(300000)) + b"THE END"
+        self.stderr(data)
+        with mock.patch.object(T, "TRANSCRIPT_CAP", 50000), mock.patch.object(T, "PIECE", 4096):
             self.ran()
-        self.assertEqual(self.log(), b"a" * (1000 - len(AR.STDERR_MARK)) + AR.STDERR_MARK)
-        tail = self.record()["stderr_tail"]
-        self.assertEqual((len(tail), tail[-10:]), (AR.STDERR_TAIL, "aaaTHE END"))
-
-    def test_a_stderr_of_just_the_cap_is_not_marked(self):
-        self.stderr(b"a" * 1000)
-        with mock.patch.object(AR, "STDERR_CAP", 1000):
-            self.ran()
-        self.assertEqual((self.log(), self.record()["stderr_tail"]), (b"a" * 1000, "a" * 1000))
+        rec = self.record()
+        part = rec["transcript"]["stderr"]
+        self.assertLessEqual(os.path.getsize(os.path.join(os.path.dirname(self.path()), part["file"])), 50000)
+        kept, rest = self.log().split(T.CUT_MARK)
+        self.assertEqual(rest, T.CUT_END % part["dropped_bytes"])
+        self.assertEqual((part["cut"], len(kept[:-1]) + part["dropped_bytes"]), (True, len(data)))
+        self.assertTrue(data.startswith(kept[:-1]))
+        tail = rec["stderr_tail"]
+        self.assertEqual((len(tail), tail[-7:]), (AR.STDERR_TAIL, "THE END"))
 
     def test_a_failing_write_does_not_block_the_runner(self):
         self.stderr(b"a" * (4 << 20) + b"THE END")          # far more than a pipe holds
-        with mock.patch.object(AR, "_write_all", side_effect=OSError(errno.ENOSPC, "full")):
-            self.ran(agent=self.limited(wall_s=30))
+        with failing_writes(".stderr.log.gz"):
+            self.ran(agent=self.limited(wall_s=30), status=7)
         rec = self.record()
         self.assertEqual((rec["outcome"], self.log()), ("ok", b""))
         self.assertTrue(rec["stderr_tail"].endswith("THE END"))
@@ -534,6 +581,15 @@ class SignalTests(Base):
                 self.assertIn("stopped by " + signum.name, out)
                 with self.assertRaises(ProcessLookupError):     # reaped by the harness before it ended
                     os.kill(pids[0], 0)
+                cell = os.path.join(fake, "a", "worker__m_1", "tiny", "python")
+                (events,), (errors,) = (glob.glob(os.path.join(cell, "*" + s)) for s in
+                                        (".events.jsonl.gz", ".stderr.log.gz"))
+                with gzip.open(events) as fh:                   # read() fails on a stream with no end
+                    kinds = [json.loads(line)["type"] for line in fh.read().splitlines()]
+                self.assertEqual(kinds[:3], ["session", "agent_start", "turn_start"])
+                self.assertIn("tool_execution_start", kinds)
+                with gzip.open(errors) as fh:
+                    fh.read()
 
 
 class ResumeTests(Base):
@@ -1105,6 +1161,24 @@ class EventTests(unittest.TestCase):
             AR._read_lines(io.BytesIO(b"abc\n" + b"x" * 30 + b"\nshort\n1234567\n"), out)
         self.assertEqual([out.get() for _ in range(out.qsize())], [b"abc\n", b"short\n", b"1234567\n", None])
 
+    def test_lines_and_their_limit_do_not_depend_on_how_the_bytes_arrive(self):
+        class Pieces:
+            def __init__(self, data, size):
+                self.pieces = [data[i:i + size] for i in range(0, len(data), size)]
+
+            def read1(self, n):
+                return self.pieces.pop(0) if self.pieces else b""
+
+        for last, kept in ((b"1234567", [b"1234567"]), (b"12345678", []), (b"x" * 30, []), (b"", [])):
+            data = b"abc\n1234567\n12345678\n" + b"x" * 30 + b"\n\ny\n" + last
+            for size in range(1, len(data) + 1):
+                out, seen = queue.Queue(), []
+                with self.subTest(last=last, size=size), mock.patch.object(AR, "EVENT_LINE", 8):
+                    AR._read_lines(Pieces(data, size), out, seen.append)
+                    self.assertEqual([out.get() for _ in range(out.qsize())],
+                                     [b"abc\n", b"1234567\n", b"\n", b"y\n"] + kept + [None])
+                    self.assertEqual(b"".join(seen), data)
+
     def test_a_line_too_deep_to_parse_is_counted_and_leaves_no_stale_reply(self):
         deep = "[" * 500000 + "]" * 500000
         reply = {"type": "message_end", "message": {"role": "assistant", "stopReason": "error", "errorMessage": "e",
@@ -1279,6 +1353,413 @@ class SetupTests(unittest.TestCase):
                 load(bad)
         example = CF.load_run_file(os.path.join(HARNESS, "run.example.json"))
         self.assertEqual(CF.agent_settings(example), CF.agent_settings(None))
+
+
+FAKE_HOME = {"HOME": "/srv/people/zed-made-up", "USER": "zed-made-up", "LOGNAME": "zed-made-up"}
+SLASH_KEY = "/".join(("sk", "made", "up", "0123456789abcdef" * 2))
+
+
+class WriterTests(unittest.TestCase):
+    def setUp(self):
+        self.dir = folder(self)
+        with mock.patch.dict(os.environ, FAKE_HOME):
+            self.scrub = RL._host_scrubber()
+        self.n = 0
+
+    def writer(self, key=SLASH_KEY):
+        self.n += 1
+        path = os.path.join(self.dir, "%d.gz" % self.n)
+        return path, T.TranscriptWriter(path, C._Redactor(key), self.scrub)
+
+    def written(self, *pieces, key=SLASH_KEY):
+        path, out = self.writer(key)
+        for piece in pieces:
+            out.write(piece)
+        out.close()
+        self.assertIsNone(out.error)
+        with gzip.open(path) as fh:
+            return fh.read()
+
+    def test_a_key_or_home_path_split_anywhere_is_taken_out(self):
+        escaped = SLASH_KEY.replace("/", "\\/")
+        cases = (("plain", SLASH_KEY, C.REDACTED), ("escaped", escaped, C.REDACTED),
+                 ("json", json.dumps({"k": SLASH_KEY}), '{"k": "%s"}' % C.REDACTED),
+                 ("home", FAKE_HOME["HOME"] + "/x", "/home/user/x"),
+                 ("escaped-home", FAKE_HOME["HOME"].replace("/", "\\/"), "/home/user"),      # the rule takes the leading \\ too
+                 ("mounts", "36 35 98:0 /zed-made-up /w", "36 35 98:0 /user /w"))
+        for name, secret, wanted in cases:
+            for newline in ("", "\n"):
+                before, after = "." * 200 + newline, newline + "," * 200
+                data = (before + secret + after).encode()
+                for at in range(len(before), len(before) + len(secret) + 1):
+                    with self.subTest(name, newline=bool(newline), at=at):
+                        self.assertEqual(self.written(data[:at], data[at:]).decode(), before + wanted + after)
+
+    def whole(self, text, key=SLASH_KEY):
+        """What the rules for JSON text give for the whole of `text` at once."""
+        out = C._Redactor(key)(text)
+        for pattern, neutral in self.scrub.json_rules_for(out):
+            out = pattern.sub(neutral, out)
+        return out
+
+    def assert_split_anywhere(self, text, wanted, first=0, key=SLASH_KEY):
+        data = text.encode()
+        for at in range(first, len(data) + 1):
+            with self.subTest(at=at):
+                self.assertEqual(self.written(data[:at], data[at:], key=key).decode(), wanted)
+        with self.subTest(pieces="single bytes"):
+            self.assertEqual(self.written(*(data[i:i + 1] for i in range(len(data))), key=key).decode(), wanted)
+
+    def test_a_home_path_in_json_text_is_taken_out_as_from_the_parsed_string(self):
+        name = FAKE_HOME["USER"]
+        texts = ["etc\nhome/%s", "etc\thome/%s", "etc\r\nhome/%s", "etc\fhome/%s", "etc\bUsers/%s",
+                 "98:0 /%s /work", "x\n98:0 /%s /work", "x\t98:0 /%s /work", "path=C:\\134Users\\134%s",
+                 "C:\\Users\\%s", "[\\/%s]", "a\\/home\\/%s", "\u2028home/%s\u2028", "\u001b98:0 /%s",
+                 "\u00a0home/%s\u00a0x", "\U0001f600 home/%s \u00e9", "\u2028[/%s]\U0001f600"]
+        for number, template in enumerate(texts):
+            value = template % name
+            for ascii_only in (False, True):
+                text = json.dumps({"t": value}, ensure_ascii=ascii_only)
+                wanted = json.dumps({"t": self.scrub(value)}, ensure_ascii=ascii_only)
+                with self.subTest(number, ascii_only=ascii_only):
+                    self.assertNotEqual(text, wanted)
+                    self.assert_split_anywhere("." * 200 + text + "," * 200, "." * 200 + wanted + "," * 200, 195)
+
+    def test_the_whole_home_folder_with_its_slashes_escaped_twice_is_taken_out(self):
+        value = FAKE_HOME["HOME"].replace("/", "\\/") + "\\/x"
+        text = json.dumps(value)
+        self.assert_split_anywhere(text, '"/home/user\\\\/x"')
+
+    def test_a_home_path_and_a_key_that_touch_are_both_taken_out(self):
+        # a key longer than what the home rules hold back, so that only the two holds added together reach over both
+        home, name, key = FAKE_HOME["HOME"], FAKE_HOME["USER"], SLASH_KEY + "0123456789abcdef" * 8
+        for number, (first, last) in enumerate(((home, ""), ("/home/" + name, ""), ("98:0 /" + name, ""),
+                                                ("", "home/" + name), ("", "98:0 /" + name),
+                                                (home + ".", ""), (home, key))):
+            for form in (key, key.replace("/", "\\/")):
+                text = "." * 200 + first + form + last + "," * 300
+                wanted = self.whole(text, key)
+                with self.subTest(number, escaped=form != key):
+                    self.assertNotIn(name, wanted.replace(home + ".", ""))
+                    self.assert_split_anywhere(text, wanted, 0, key)
+
+    def test_a_mount_line_with_long_numbers_split_anywhere_is_taken_out(self):
+        name = FAKE_HOME["USER"]
+        for numbers in ("9" * 300 + ":0", "98:" + "0" * 300, "\u0663" * 100 + ":1"):
+            for before in ("." * 100 + " ", "." * 100 + "\\n"):
+                text = "%s%s /%s /work%s" % (before, numbers, name, "," * 100)
+                wanted = text.replace(name, "user")
+                with self.subTest(numbers=numbers[:4], before=before[-2:]):
+                    self.assert_split_anywhere(text, wanted, 0, None)
+
+    def test_pieces_are_scrubbed_as_the_whole_would_be(self):
+        key = SLASH_KEY
+        for home in ("/home/zed.smith", "/home/zed-smith"):
+            with mock.patch.dict(os.environ, {"HOME": home, "USER": "zed", "LOGNAME": "zed"}):
+                self.scrub = RL._host_scrubber()
+            texts = ["cd %s/x" % home, "cd /home/zed/x /home/zed.s /home/zed. /home/zedx /home/zed-",
+                     "xhome/zed a.home/zed home/zed -home/zed/y", "a98:0 /zed 36 98:0 /zed w [/zed]",
+                     "%s %s %s/home/zed" % (home, key, key.replace("/", "\\/")),
+                     "\u00e9/home/zed\u00e9 %s.d %sx %s" % (home, home, home)]
+            for number, text in enumerate(texts):
+                for newline in ("", "\n"):
+                    text = "." * 200 + newline + text + newline + "," * 200
+                    wanted = self.scrub(C._Redactor(key)(text))
+                    data = text.encode()
+                    for at in range(190, len(data) - 190):
+                        with self.subTest(home=home, text=number, newline=bool(newline), at=at):
+                            self.assertEqual(self.written(data[:at], data[at:]).decode(), wanted)
+                    with self.subTest(home=home, text=number, newline=bool(newline), pieces="single bytes"):
+                        self.assertEqual(self.written(*(data[i:i + 1] for i in range(len(data)))).decode(), wanted)
+
+    def test_one_write_is_scrubbed_as_the_whole_would_be_across_a_piece_boundary(self):
+        home = "/home/zed.smith"
+        with mock.patch.dict(os.environ, {"HOME": home, "USER": "zed", "LOGNAME": "zed"}):
+            self.scrub = RL._host_scrubber()
+        for part in (home + "/x", "/home/zedx", " xhome/zed ", SLASH_KEY):
+            for back in range(len(part) + 3):
+                text = "." * (T.PIECE - back) + part + "," * 200
+                with self.subTest(part=part, back=back):
+                    self.assertEqual(self.written(text.encode()).decode(), self.scrub(C._Redactor(SLASH_KEY)(text)))
+
+    def test_an_unclosed_file_gives_every_complete_line(self):
+        path, out = self.writer()
+        self.addCleanup(out.close)
+        lines = [b"line %d\n" % n for n in range(50)]
+        for line in lines:
+            out.write(line)
+        out.write(b"no end")
+        self.assertEqual(complete_lines(path), lines)
+
+    def test_the_cap_holds_for_one_write_and_for_many(self):
+        rng, pieces = random.Random(2), []
+        while sum(map(len, pieces)) < 600000:
+            word = base64.b64encode(rng.randbytes(rng.randrange(10, 3000))).decode()
+            word = word.replace("/", "_")           # no chance run that looks like the key
+            pieces.append((json.dumps({"x": word, "y": "r" * rng.randrange(2000), "k": SLASH_KEY}) + "\n").encode())
+        data = b"".join(pieces)
+        clean = data.replace(SLASH_KEY.encode(), C.REDACTED.encode())
+        for name, given in (("one", [data]), ("many", [data[i:i + 700] for i in range(0, len(data), 700)])):
+            with self.subTest(name), mock.patch.object(T, "TRANSCRIPT_CAP", 200000), \
+                    mock.patch.object(T, "PIECE", 4096):
+                path, out = self.writer()
+                for piece in given:
+                    out.write(piece)
+                out.close()
+                self.assertLessEqual(os.path.getsize(path), 200000)
+                self.assertGreater(os.path.getsize(path), 200000 - 2 * (4096 + 1024))
+                with gzip.open(path) as fh:
+                    kept, rest = fh.read().split(T.CUT_MARK)
+                self.assertEqual(rest, T.CUT_END % out.dropped)
+                self.assertTrue(out.cut and kept.endswith(b"\n"))
+                for line in kept.split(b"\n")[:-2]:
+                    json.loads(line)
+                kept = kept if clean.startswith(kept) else kept[:-1]
+                self.assertTrue(clean.startswith(kept))
+                self.assertNotIn(SLASH_KEY[:8].encode(), kept)
+                # the input is counted as it was given, but for what was already scrubbed when the cap was reached
+                self.assertGreaterEqual(len(kept) + out.dropped, len(clean))
+                self.assertLessEqual(len(kept) + out.dropped, len(data))
+
+    def test_a_file_is_never_overwritten_and_its_name_is_of_no_other_kind(self):
+        path = os.path.join(self.dir, "there.gz")
+        with open(path, "wb") as fh:
+            fh.write(b"old")
+        with self.assertRaises(T.TranscriptError) as caught:
+            T.TranscriptWriter(path, C._Redactor(None), self.scrub)
+        self.assertNotIn(self.dir, str(caught.exception))
+        self.assertEqual(read_bytes(path), b"old")
+        pair = T.open_pair(os.path.join(self.dir, "r0_rep1.json"), C._Redactor(None), self.scrub)
+        for out in pair:
+            out.close()
+            self.assertTrue(out.name.startswith("r0_rep1."))
+            self.assertIsNone(AR.LEDGER_NAME.fullmatch(out.name))
+            self.assertIsNone(re.fullmatch(r"r\d+_rep\d+\.json", out.name))
+            self.assertIsNone(re.fullmatch(r"r0_rep1\.void-(\d+)\.(ledger\.jsonl|grade\.json|json)", out.name))
+
+    def test_bytes_that_are_not_utf8_come_out_as_they_went_in(self):
+        data = b"\xff\xfe caf\xc3\xa9 \x80\n" * 3
+        for at in range(len(data) + 1):
+            with self.subTest(at=at):
+                self.assertEqual(self.written(data[:at], data[at:]), data)
+        long = "\u00e9".encode() * 100000 + b"\xc3"
+        self.assertEqual(self.written(long), long)
+
+    def test_a_stream_that_ends_part_way_through_a_key_leaves_no_start_of_it(self):
+        for part in (SLASH_KEY[:-1], SLASH_KEY.replace("/", "\\/")[:20]):
+            with self.subTest(part):
+                self.assertEqual(self.written(b"boom\n" + part.encode()), b"boom\n")
+
+    def test_a_write_after_close_is_counted(self):
+        path, out = self.writer()
+        out.close()
+        out.write(b"late")
+        out.close()
+        self.assertEqual((out.late, unzipped(path)), (4, b""))
+
+    def test_a_failed_write_is_kept_as_an_error_without_a_path(self):
+        with failing_writes(".gz"):
+            path, out = self.writer()
+            out.write(b"a\n")
+            out.write(b"b\n")
+            out.close()
+        self.assertEqual(out.error, "OSError: No space left on device")
+
+
+class TranscriptRunTests(Base):
+    def names(self, record=None, repeat=1):
+        record = record or self.record(repeat)
+        return {kind: os.path.join(os.path.dirname(self.path()), part["file"])
+                for kind, part in record["transcript"].items()}
+
+    def all_transcripts(self):
+        return {path: read_bytes(path) for path in glob.glob(os.path.join(self.archive, "*", "tiny", "python", "*.gz"))}
+
+    def replay(self, events):
+        with open(os.path.join(self.dir, "events.jsonl"), "wb") as fh:
+            fh.write(b"".join(events))
+        return mock.patch.dict(os.environ, {"FAKE_MODE": "replay"})
+
+    @staticmethod
+    def event(kind, **fields):
+        return (json.dumps(dict({"type": kind}, **fields)) + "\n").encode()
+
+    def with_key(self, key):
+        real = R.configure
+
+        def configure(cfg):
+            real(cfg)
+            cfg.api_key = key
+
+        return mock.patch.object(R, "configure", configure)
+
+    def test_an_ok_run_has_both_transcripts_and_no_stderr_log(self):
+        self.ran()
+        rec, names = self.record(), self.names()
+        self.assertIsNone(rec["transcript_error"])
+        for kind in ("events", "stderr"):
+            part = rec["transcript"][kind]
+            self.assertEqual((part["cut"], part["dropped_bytes"], part["late_bytes"]), (False, 0, 0))
+        with gzip.open(names["events"]) as fh:
+            self.assertEqual(json.loads(fh.read().splitlines()[-1])["type"], "agent_settled")
+        with gzip.open(names["stderr"]) as fh:
+            self.assertEqual(fh.read(), b"")
+        self.assertFalse(os.path.exists(os.path.join(self.archive, ".work", rec["attempt_id"], "stderr.log")))
+
+    def test_no_later_launch_touches_an_earlier_transcript(self):
+        with mock.patch.dict(os.environ, {"FAKE_MODE": "nostart"}):
+            self.ran(status=3)
+        kept = self.all_transcripts()
+        self.assertEqual(len(kept), 2)
+        self.assertIn(b"no image", b"".join(unzipped(p) for p in kept))
+        self.mock.turns = [{"status": 500}]
+        self.ran()                                      # the retry, void
+        self.assertEqual(self.record()["outcome"], R.ENDPOINT_ERROR)
+        self.mock.turns = [write(), DONE]
+        for n, again in enumerate((lambda: self.ran("--rerun-void"),
+                                   lambda: (os.unlink(self.path()), self.ran()))):     # as a run that was cut off
+            before = self.all_transcripts()
+            again()
+            after = self.all_transcripts()
+            self.assertEqual(len(after), len(before) + 2, n)
+            self.assertEqual({p: after[p] for p in before}, before)
+        self.assertEqual({p: self.all_transcripts()[p] for p in kept}, kept)
+
+    def test_planner_and_scout_runs_have_transcripts(self):
+        self.mock.turns = [{"content": "A plan."}]
+        self.ran("--role", "scout")
+        self.mock.turns = [{"content": "A plan."}, write(), DONE]
+        self.ran("--planner", "p/1")
+        for slug in ("scout__m_1", "planner__p_1", "worker__m_1__plan__p_1"):
+            with self.subTest(slug):
+                cell = os.path.join(self.archive, slug, "tiny", "python")
+                self.assertEqual(len(glob.glob(os.path.join(cell, "*.events.jsonl.gz"))), 1)
+                self.assertEqual(len(glob.glob(os.path.join(cell, "*.stderr.log.gz"))), 1)
+
+    def test_a_line_too_long_to_read_is_kept_whole_with_its_key_taken_out(self):
+        long = self.event("x", pad="p" * 990 + SLASH_KEY + "q" * 5000)
+        with mock.patch.object(AR, "EVENT_LINE", 1000), self.replay([self.event("turn_start"), long]), \
+                self.with_key(SLASH_KEY):
+            self.ran()
+        self.assertIn(long.replace(SLASH_KEY.encode(), C.REDACTED.encode()), complete_lines(self.names()["events"]))
+
+    def test_lines_after_a_turn_limit_are_kept(self):
+        events = [self.event("turn_start")] * 3 + [self.event("x", n=n) for n in range(3000)]
+        with self.replay(events):
+            self.ran(agent=self.limited(turns=1))
+        self.assertEqual(self.record()["cap_limit"], "turns")
+        self.assertIn(self.event("x", n=2999), complete_lines(self.names()["events"]))
+
+    def test_the_home_folder_is_taken_out_of_both(self):
+        text = "see %s/file" % FAKE_HOME["HOME"]
+        with open(os.path.join(self.dir, "stderr"), "w") as fh:
+            fh.write(text + "\n")
+        with mock.patch.dict(os.environ, FAKE_HOME), self.replay([self.event("turn_start"), self.event("x", t=text)]):
+            self.ran()
+        for kind, path in self.names().items():
+            with self.subTest(kind):
+                self.assertIn(b"see /home/user/file", unzipped(path))
+                self.assertNotIn(b"zed-made-up", unzipped(path))
+
+    def test_a_transcript_that_cannot_be_opened_launches_nothing(self):
+        real = open
+        for n, suffix in enumerate((".events.jsonl.gz", ".stderr.log.gz")):
+            def refuse(path, *a, **kw):
+                if str(path).endswith(suffix):
+                    raise OSError(errno.EACCES, "Permission denied")
+                return real(path, *a, **kw)
+
+            with self.subTest(suffix), mock.patch.object(T, "open", refuse, create=True):
+                out = self.ran(status=3)
+                self.assertIn("a transcript cannot be opened", out)
+                self.assertFalse(os.path.exists(os.path.join(self.dir, "launches")))
+                self.assertEqual(self.mock.requests, [])
+                self.assertFalse(os.path.exists(self.path()))
+                self.assertEqual(len(self.all_transcripts()), n)        # the first of the pair stays
+
+    def test_a_failed_write_keeps_the_record_and_stops_the_batch(self):
+        for name, extra, turns in (("ok", (), [write(), DONE]),
+                                   ("errors", ("--max-consecutive-errors", "1"), [{"status": 500}])):
+            with self.subTest(name), failing_writes(".events.jsonl.gz"):
+                self.archive = os.path.join(self.dir, name)
+                self.mock.turns = turns
+                launches = os.path.join(self.dir, "launches")
+                before = len(read(launches).splitlines()) if os.path.exists(launches) else 0
+                out = self.ran(*extra, repeats=2, status=7)
+                rec = self.record()
+                self.assertEqual(rec["transcript_error"], "OSError: No space left on device")
+                self.assertEqual(rec["outcome"], "ok" if name == "ok" else R.ENDPOINT_ERROR)
+                self.assertTrue(os.path.exists(self.path(suffix=".grade.json")))
+                self.assertFalse(os.path.exists(self.path(2)))
+                self.assertEqual(len(read(launches).splitlines()), before + 1)
+                self.assertNotIn("consecutive endpoint errors", out)
+
+    def test_a_last_line_with_no_end_is_kept_while_a_left_over_process_holds_the_pipe(self):
+        holder = os.path.join(self.dir, "holder")
+        script = ("import subprocess, sys\n"
+                  "print('{\"type\": \"turn_start\"}'); sys.stdout.write('no end ' + sys.argv[2]); sys.stdout.flush()\n"
+                  "left = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
+                  "open(sys.argv[1], 'w').write(str(left.pid))\n")
+        self.addCleanup(lambda: os.kill(int(read(holder)), signal.SIGKILL))
+        pair = T.open_pair(os.path.join(self.dir, "r0_rep1.json"), C._Redactor(SLASH_KEY), RL._host_scrubber())
+        relay = mock.Mock(**{"lookup_wait_s.return_value": 0.0})
+        events = AR.drive([sys.executable, "-I", "-c", script, holder, SLASH_KEY], "name", *pair, relay, self.dir,
+                          {"turns": 1, "wall_s": 60, "disk_mb": 1}, 100)[0]
+        os.kill(int(read(holder)), 0)                   # it still holds the pipe
+        self.assertEqual(events.turns, 1)
+        self.assertEqual(complete_lines(os.path.join(self.dir, pair[0].name)), [b'{"type": "turn_start"}\n',
+                                                                              b"no end " + C.REDACTED.encode()])
+
+    def test_a_left_over_process_that_keeps_writing_is_counted_and_not_blocked(self):
+        holder = os.path.join(self.dir, "holder")
+        flood = ("import time\nend = time.monotonic() + 60\n"
+                 "while time.monotonic() < end: print('x' * 999); time.sleep(0.0001)\n")
+        script = ("import subprocess, sys\n"
+                  "left = subprocess.Popen([sys.executable, '-c', sys.argv[2]])\n"
+                  "open(sys.argv[1], 'w').write(str(left.pid))\n")
+        pair = T.open_pair(os.path.join(self.dir, "r0_rep1.json"), C._Redactor(None), RL._host_scrubber())
+        relay = mock.Mock(**{"lookup_wait_s.return_value": 0.0})
+        procs, real = [], subprocess.Popen
+
+        def popen(*args, **kw):
+            procs.append(real(*args, **kw))
+            return procs[-1]
+
+        with mock.patch.object(subprocess, "Popen", popen):
+            AR.drive([sys.executable, "-I", "-c", script, holder, flood], "name", *pair, relay, self.dir,
+                     {"turns": 1, "wall_s": 60, "disk_mb": 1}, 100)
+
+        def wait(what):
+            end = time.monotonic() + 20
+            while not what() and time.monotonic() < end:
+                time.sleep(0.05)
+            self.assertTrue(what())
+
+        try:
+            wait(lambda: pair[0].late > 4 << 20)        # far past what the queue and the pipe can hold
+        finally:
+            os.kill(int(read(holder)), signal.SIGKILL)
+        wait(lambda: procs[0].stdout.closed and procs[0].stderr.closed)
+
+    def test_a_signal_loses_no_line_the_reader_had_not_yet_handed_on(self):
+        printed = os.path.join(self.dir, "printed")
+        script = ("import sys, time\n"
+                  "for n in range(2000): print(n)\n"
+                  "sys.stdout.flush(); open(sys.argv[1], 'w').close(); time.sleep(60)\n")
+
+        def interrupted(events, line):
+            while not os.path.exists(printed):
+                time.sleep(0.01)
+            raise KeyboardInterrupt
+
+        pair = T.open_pair(os.path.join(self.dir, "r0_rep1.json"), C._Redactor(None), RL._host_scrubber())
+        with mock.patch.object(AR.Events, "feed", interrupted), self.assertRaises(KeyboardInterrupt), \
+                mock.patch.object(AR, "stop_container", lambda proc, *a: (proc.kill(), proc.wait())):
+            AR.drive([sys.executable, "-I", "-c", script, printed], "name", *pair, None, self.dir,
+                     {"turns": 1, "wall_s": 60, "disk_mb": 1}, 100)
+        path = os.path.join(self.dir, pair[0].name)
+        with gzip.open(path) as fh:
+            self.assertEqual(fh.read().split(), [b"%d" % n for n in range(2000)])
 
 
 if __name__ == "__main__":

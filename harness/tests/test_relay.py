@@ -5,6 +5,7 @@ import hashlib
 import http.client
 import json
 import os
+import random
 import shutil
 import socket
 import stat
@@ -253,6 +254,21 @@ class AllowlistTests(RelayBase):
             with self.subTest(text):
                 self.assertEqual(scrub(text), text)
 
+    def test_the_literal_check_before_the_rules_changes_no_output(self):
+        with mock.patch.dict(os.environ, {"HOME": "/srv/u/zz-fake", "USER": "zz-fake", "LOGNAME": "zz-fake"}):
+            scrub = RL._host_scrubber()
+        for text, wanted in (
+                ("nothing of it here: /srv/u/other 98:0 /x", None),
+                ("the name alone zz-fake", None),
+                ("cd /srv/u/zz-fake/a and /home/zz-fake", "cd /home/user/a and /home/user"),
+                ("\\/srv\\/u\\/zz-fake\\/a", "/home/user\\/a"),
+                ("36 35 98:0 /zz-fake /w rw", "36 35 98:0 /user /w rw"),
+                ("path=Q7:\\134Users\\134zz-fake", "path=Q7:\\134Users\\134user")):
+            with self.subTest(text):
+                self.assertEqual(scrub(text), text if wanted is None else wanted)
+        self.assertGreaterEqual(scrub.hold, len("\\/srv\\/u\\/zz-fake") + 2)
+        self.assertGreaterEqual(scrub.hold, len("zz-fake") + 64)
+
     def test_a_pinned_provider_and_the_key(self):
         self.relay(kind="openrouter", pin="prov", key=KEY)
         self.assertEqual(self.post()[0], 200)
@@ -281,6 +297,30 @@ class AllowlistTests(RelayBase):
         self.assertEqual({r["reason"] for r in relay.refusals}, {"bad-request"})
         self.assertEqual(len(relay.refusals), 7)
         self.assertEqual(relay.upstream_errors, [])
+
+    def test_a_refusal_reaches_a_client_that_is_still_sending(self):
+        """A reply sent before the body is read must not break the sending of it: the forwarder would drop the reply."""
+        self.relay()
+        big = b"x" * (4 << 20)                  # far more than the socket buffers hold
+        self.assertEqual(self.post(big, path="/v1/models")[0], 404)
+        with mock.patch.object(RL, "MAX_BODY", 10):
+            self.assertEqual(self.post(big)[0], 413)
+        for headers, status in (({"Transfer-Encoding": "chunked"}, 411), ({"Content-Length": "x"}, 411)):
+            conn = UnixConnection(self.sock)
+            self.addCleanup(conn.close)
+            conn.putrequest("POST", RL.PATH)
+            for name, value in headers.items():
+                conn.putheader(name, value)
+            conn.endheaders()
+            conn.send(big)
+            resp = conn.getresponse()
+            self.assertEqual(resp.status, status, headers)
+            resp.read()
+        conn = UnixConnection(self.sock)
+        self.addCleanup(conn.close)
+        conn.request("GET", "/v1/models", big)
+        self.assertEqual(conn.getresponse().status, 404)
+        self.assertEqual(self.mock.requests, [])
 
 
 class LimitTests(RelayBase):
@@ -596,6 +636,33 @@ class RedactionTests(RelayBase):
                     text = fh.read() + data.decode() + json.dumps(relay.upstream_errors)
                 self.assertEqual(resp.status, status)
                 self.assertNotIn("not.real", text)
+
+
+class NearRuleTests(unittest.TestCase):
+    """The rules tried only around a name give what the plain patterns give."""
+
+    def test_the_rules_near_a_name_match_as_the_plain_patterns_do(self):
+        rng, found = random.Random(5), 0
+        for home, user in (("/srv/people/zed", "zed"), ("/home/zed.smith", "zed"), ("/home/ann/ann", "ann"),
+                           ("/data/0/77", "7"), ("/" + "deep/" * 12 + "zed", "zed-made-up")):
+            with mock.patch.dict(os.environ, {"HOME": home, "USER": user, "LOGNAME": user}):
+                scrub = RL._host_scrubber()
+            base = home.rsplit("/", 1)[1]
+            words = [user, base, home, home.replace("/", "\\/"), home.replace("/", "\\\\/"), "home", "homes", "Users",
+                     "media", "/", "\\/", "\\", "\\\\", "134", "\\134", "98", "0", ":", " ", "98:0 /", "[", "[/",
+                     ".", "-", "_", "x", "\n", "\\n", "\\t", "\\u0041", "\u00e9", "\u0663", "1" * 40, "2 " * 30]
+            for number in range(3000):
+                text = "".join(rng.choice(words) for _ in range(rng.randrange(1, 30)))
+                if number % 3 == 0:         # a whole match, so that each form is met often
+                    text += rng.choice(("98:0 /", "1" * 90 + ":2 /", "x/home/", "[/", "\\nhome/", "\\\\134Users\\\\134",
+                                        "")) + rng.choice((user, base, home)) + rng.choice(words)
+                pos = rng.randrange(len(text) + 1)
+                for near, replacement in scrub.rules_for(text) + scrub.json_rules_for(text):
+                    wanted = [m.span() for m in near.pattern.finditer(text, pos)]
+                    found += len(wanted)
+                    self.assertEqual([m.span() for m in near.finditer(text, pos)], wanted, (near.pattern.pattern, text, pos))
+                    self.assertEqual(near.sub(replacement, text), near.pattern.sub(replacement, text), text)
+        self.assertGreater(found, 10000)
 
 
 class ErrorTests(RelayBase):

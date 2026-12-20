@@ -21,9 +21,11 @@ skipped. A run whose outcome is endpoint-error is void: --rerun-void renames its
 runs it again. The cost already spent is the sum over every ledger under the archive, void ones included.
 
 Exit codes: 0 done, 2 usage, configuration, corrupt record or settings mismatch, 3 gate command failed, an agent
-container is still running (or podman cannot say) or Pi did not start (no event and no request; nothing written for that
-attempt), 5 too many consecutive endpoint errors, 6 a request held back at the cost cap or a cost unknown, and 129, 130
-or 143 (128 + the signal) when stopped by SIGHUP, SIGINT or SIGTERM: the agent container is stopped on the way out.
+container is still running (or podman cannot say), Pi did not start (no event and no request) or a transcript could not
+be opened (no record written for that attempt; transcript files, possibly header-only, may remain beside it), 5 too many
+consecutive endpoint errors, 6 a request held back at the cost cap or a cost unknown, 7 a transcript write failed
+part-way (the record is kept and says so; the batch stops), and 129, 130 or 143 (128 + the signal) when stopped by
+SIGHUP, SIGINT or SIGTERM: the agent container is stopped on the way out.
 """
 import argparse
 import errno
@@ -52,6 +54,7 @@ import prompt as P       # noqa: E402
 import relay as RL       # noqa: E402
 import run as R          # noqa: E402
 import testfiles         # noqa: E402
+import transcript as T   # noqa: E402
 import trusted as TR     # noqa: E402
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -82,8 +85,6 @@ MAX_TOOL_LOG = 2000
 MAX_TEXT = 100000               # of the final text kept
 MAX_PLAN_BYTES = 64 << 10       # of a plan put in a prompt, which is one argument: Linux takes at most 128 KiB in one
 STDERR_TAIL = 4000
-STDERR_CAP = 256 << 20          # most kept of the runner's stderr in stderr.log
-STDERR_MARK = b"\n[cut here: more than the size limit]\n"      # ends a stderr.log that was cut
 KEY_MARGIN = 128                # least read before the record's tail, so that no part of a key is left at its start
 POLL_S = 0.1
 DISK_POLL_S = 1.0
@@ -471,32 +472,45 @@ class Events:
             self.stop_reason, self.error_message, self.final_text, self.final_calls_tools = None, None, "", False
 
 
-def _read_lines(stream, out):
-    """Puts each LF-terminated line of `stream` on the queue, then None. Over-long lines are dropped whole."""
-    skipping = False
+def _read_lines(stream, out, tee=None, gone=None):
+    """Puts each LF-terminated line of `stream` on the queue, then None. A line of more than EVENT_LINE bytes is dropped
+    whole. `tee` is given all that is read, as it arrives: a last line with no end too, while the stream is still open.
+    Once the event `gone` is set nobody takes lines: the stream is read on for `tee`, and no more are put."""
+    parts, size = [], 0                 # of the line being read; no parts are kept of one too long
     try:
         while True:
-            line = stream.readline(EVENT_LINE)
-            if not line:
+            data = stream.read1(1 << 16)
+            if not data:
                 break
-            whole = line.endswith(b"\n")
-            if not skipping and (whole or len(line) < EVENT_LINE):
-                out.put(line)
-            skipping = not whole
+            if tee is not None:
+                tee(data)
+            if gone is not None and gone.is_set():
+                parts, size = [], 0
+                continue
+            at = 0
+            while at < len(data):
+                end = data.find(b"\n", at) + 1
+                stop = end or len(data)
+                size += stop - at
+                if size <= EVENT_LINE:
+                    parts.append(data[at:stop])
+                else:
+                    parts = []
+                if end:
+                    if parts and not (gone is not None and gone.is_set()):
+                        out.put(b"".join(parts))
+                    parts, size = [], 0
+                at = stop
+        if parts and size < EVENT_LINE:
+            out.put(b"".join(parts))
     except (OSError, ValueError):
         pass
     out.put(None)
 
 
-def _write_all(out, data):
-    view = memoryview(data)
-    while view:
-        view = view[out.write(view):]
-
-
 class StderrLog(threading.Thread):
-    """Reads the runner's stderr to its end, into `out` up to STDERR_CAP bytes, and holds the last `keep` bytes. If a
-    write fails it writes no more but still reads, so that the runner never waits on a full pipe."""
+    """Reads the runner's stderr to its end, into the transcript writer `out`, which it then closes, and holds the last
+    `keep` bytes. The writer raises nothing, so the runner never waits on a full pipe."""
 
     def __init__(self, stream, out, keep):
         super().__init__(daemon=True)
@@ -504,7 +518,6 @@ class StderrLog(threading.Thread):
         self.last, self.total, self.lock = bytearray(), 0, threading.Lock()
 
     def run(self):
-        room, writing = STDERR_CAP, True
         try:
             while True:
                 data = self.stream.read1(1 << 16)
@@ -514,25 +527,12 @@ class StderrLog(threading.Thread):
                     self.total += len(data)
                     self.last += data
                     del self.last[:-self.keep]
-                if not writing:
-                    continue
-                try:
-                    _write_all(self.out, data[:room])
-                    if len(data) > room:            # the mark takes the place of the last bytes within the limit
-                        writing = False
-                        self.out.seek(STDERR_CAP - len(STDERR_MARK))
-                        self.out.truncate()
-                        _write_all(self.out, STDERR_MARK)
-                    room -= len(data)
-                except OSError:
-                    writing = False
+                self.out.write(data)
         except (OSError, ValueError):
             pass
         finally:
-            try:
-                self.out.close()
-            except OSError:
-                pass
+            self.out.close()
+            self.stream.close()             # here, as it may end long after the run
 
     def tail(self):
         """(the last bytes read, whether they are all that was read)."""
@@ -567,25 +567,30 @@ def stop_container(proc, name, relay):
     aborting.join()
 
 
-def drive(command, name, err_path, relay, work, limits, keep):
+def drive(command, name, events_t, err_t, relay, work, limits, keep):
     """Runs the agent to its end or to a limit. Returns (events, limit that stopped it or None, exit status, seconds,
     StderrLog.tail() of its last `keep` bytes of stderr).
 
-    The seconds are the harness's own, without the time the agent waited for cost lookups.
+    The seconds are the harness's own, without the time the agent waited for cost lookups. All of stdout goes to the
+    transcript writer `events_t` and all of stderr to `err_t`, also after a limit or a signal; both are closed here.
     """
     events, killed = Events(), None
-    err = open(err_path, "wb", buffering=0)             # closed by the thread that writes it
     began = time.monotonic()
-    try:
-        proc = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                start_new_session=True)
-    except BaseException:
-        err.close()
-        raise
-    errors = StderrLog(proc.stderr, err, keep)
+    proc = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                            start_new_session=True)
+    errors = StderrLog(proc.stderr, err_t, keep)
     errors.start()
     lines = queue.Queue(64)                             # bounds memory if the lines are long
-    threading.Thread(target=_read_lines, args=(proc.stdout, lines), daemon=True).start()
+    gone = threading.Event()                            # set when this function stops taking lines
+
+    def read():
+        try:
+            _read_lines(proc.stdout, lines, events_t.write, gone)
+        finally:
+            proc.stdout.close()             # here, as it may end long after the run
+
+    reader = threading.Thread(target=read, daemon=True)
+    reader.start()
     stopper, open_stream, ended, settled_at, seconds, next_disk = None, True, None, None, None, began
     try:
         while True:
@@ -628,15 +633,23 @@ def drive(command, name, err_path, relay, work, limits, keep):
             if ended is not None and (not open_stream or now - ended > 10):
                 break
     finally:
-        if stopper is not None:
-            stopper.join()
-        elif proc.poll() is None:       # an interrupt or a fault of the harness: no container is left behind
-            stop_container(proc, name, relay)
-    if not open_stream:
-        proc.stdout.close()
-    errors.join(max(ended + 10 - time.monotonic(), 0))  # as for the pipe of events
-    if not errors.is_alive():
-        proc.stderr.close()
+        if stopper is None and proc.poll() is None:     # an interrupt or a fault of the harness: no container is left
+            stopper = threading.Thread(target=stop_container, args=(proc, name, relay), daemon=True)
+            stopper.start()
+        # the pipes are read on while the container stops, for the transcripts: the reader waits on a full queue
+        deadline = (time.monotonic() if ended is None else ended) + 10
+        while (stopper is not None and stopper.is_alive()) or (reader.is_alive() and time.monotonic() < deadline):
+            try:
+                lines.get(timeout=POLL_S)
+            except queue.Empty:
+                pass
+        errors.join(max(deadline - time.monotonic(), 0))
+        # a process left behind may still write: the reader reads on, to count it, and must not wait on a full queue
+        gone.set()
+        while not lines.empty():
+            lines.get()                     # only this thread takes from the queue
+        events_t.close()
+        err_t.close()
     return events, killed, proc.returncode, max(seconds, 0.0), errors.tail()
 
 
@@ -871,7 +884,8 @@ def fingerprint(cfg, model, tcfg, language, rung, repeat, versions, role=ROLE, p
 
 def run_attempt(cfg, tcfg, model, task, language, rung, repeat, versions, trusted_table, money, rec_path, role=ROLE,
                 plan_record=None):
-    """Run the agent once and return the (unsealed) record. Raises NotStarted if Pi never started.
+    """Run the agent once and return the (unsealed) record. Raises NotStarted if Pi never started, and
+    transcript.TranscriptError, before anything is launched, if a transcript cannot be opened.
 
     plan_record: the planner's sealed record, for a worker of cfg.planner."""
     planner = None if plan_record is None else cfg.planner
@@ -884,33 +898,40 @@ def run_attempt(cfg, tcfg, model, task, language, rung, repeat, versions, truste
     run_dir = os.path.join(cfg.archive, ".work", attempt_id)
     work, config = prepare_workspace(run_dir, cfg, tcfg, rung, language, pr)
     ledger = ledger_path(rec_path)
-    err_path = os.path.join(run_dir, "stderr.log")
     relayed = RL.Role(name=role, model=model, turns=limits["turns"], max_tokens=cfg.max_tokens, seed=seed,
                       temperature=cfg.temperature)
     name = "coding-agent-run-%d-%s" % (os.getpid(), secrets.token_hex(4))
     # the container's own end, for a harness that dies: past the wall limit and every cost lookup
     backstop = int(limits["wall_s"]) + 300 + (90 * limits["requests"] if cfg.billing == "per-request" else 0)
     os.makedirs(SOCKET_ROOT, exist_ok=True)
-    sock_dir = tempfile.mkdtemp(dir=SOCKET_ROOT, prefix="")
     started = R.utc_now()
     redact, scrub = C._Redactor(cfg.api_key), RL._host_scrubber()
     margin = max([KEY_MARGIN] + [len(form) for form in redact.forms])     # a key has no longest length
+    os.makedirs(os.path.dirname(rec_path), exist_ok=True)
+    events_t, err_t = T.open_pair(rec_path, redact, scrub)
+    sock_dir = None
     try:
+        sock_dir = tempfile.mkdtemp(dir=SOCKET_ROOT, prefix="")
         socket_path = os.path.join(sock_dir, "s")
         command = RUN_AGENT + [
             "--work", work, "--agent-config", config, "--socket", socket_path, "--name", name,
             "--tag", versions["agent_version"][:12], "--command-s", str(limits["command_s"]),
             "--backstop-s", str(backstop), language, "--"] + pi_command(pr["prompt"], role)
         with RL.Relay(cfg, money, relayed, socket_path, ledger) as relay:
-            events, killed, status, wall_s, errors = drive(command, name, err_path, relay, work, limits,
+            events, killed, status, wall_s, errors = drive(command, name, events_t, err_t, relay, work, limits,
                                                           STDERR_TAIL + margin)
         finished = R.utc_now()
         lookup_s = relay.lookup_wait_s()
     finally:
-        shutil.rmtree(sock_dir, ignore_errors=True)
+        events_t.close()
+        err_t.close()
+        if sock_dir is not None:
+            shutil.rmtree(sock_dir, ignore_errors=True)
     stderr = stderr_tail(*errors, margin, redact, scrub)
+    transcript_error = events_t.error or err_t.error
     if not events.started and relay.requests == 0 and not relay.refusals:
-        raise NotStarted("exit status %s; %s" % (status, stderr.strip()[-1000:] or "no message"))
+        raise NotStarted("exit status %s; %s%s" % (status, stderr.strip()[-1000:] or "no message",
+                                                   "; transcript: %s" % transcript_error if transcript_error else ""))
     requests = ledger_requests(read_ledger(ledger)[0]) if os.path.exists(ledger) else []
     outcome, cap_limit = decide_outcome(relay.refusals, relay.upstream_errors, killed, events, requests)
     tokens, cost, served = totals(requests, cfg.billing)
@@ -950,6 +971,9 @@ def run_attempt(cfg, tcfg, model, task, language, rung, repeat, versions, truste
         "provider": {"pinned": cfg.pins.get(model), "served": served},
         "wall_s": round(wall_s, 3), "lookup_wait_s": round(lookup_s, 3),
         "agent_exit": status, "stderr_tail": stderr,
+        "transcript": {kind: {"file": w.name, "cut": w.cut, "dropped_bytes": w.dropped, "late_bytes": w.late}
+                       for kind, w in (("events", events_t), ("stderr", err_t))},
+        "transcript_error": transcript_error,
         "extraction": extraction,
         "code": code, "started_utc": started, "finished_utc": finished,
     }
@@ -1130,6 +1154,10 @@ def run_model(cfg, model, tasks, versions, trusted_table, money, tried):
         except NotStarted as exc:
             print("ABORT: the agent did not start for %s (no record written): %s" % (aid, exc), file=sys.stderr)
             return None, finish(3)
+        except T.TranscriptError as exc:
+            print("ABORT: a transcript cannot be opened for %s (nothing launched, no record written): %s" % (aid, exc),
+                  file=sys.stderr)
+            return None, finish(3)
         A.write_record(rec_path, rec)
         rec = A.load_verified(rec_path)
         said = (" program=%s" % rec["extraction"]["branch"] if ROLES[role]["graded"]
@@ -1148,6 +1176,13 @@ def run_model(cfg, model, tasks, versions, trusted_table, money, tried):
                 g = grade_one(cfg, tcfg, rec, rec_path)
                 print("%s grade %s%s" % (aid, g.get("status"),
                                          "" if g.get("status") != "graded" else (" pass" if g["all_pass"] else " fail")))
+        if rec["transcript_error"]:         # before the other stops: it always ends the batch
+            print("ABORT: a transcript of %s was not written in full (%s)" % (aid, rec["transcript_error"]),
+                  file=sys.stderr)
+            if money.unknown:
+                print("cost unknown for a request in %s: check it on the provider's account" % money.unknown,
+                      file=sys.stderr)
+            return None, finish(7)
         if money.unknown:
             print("cost unknown for a request in %s: check it on the provider's account; the next run stops until the "
                   "ledger holds the cost or has been moved out of the archive" % money.unknown, file=sys.stderr)
@@ -1359,7 +1394,7 @@ def main(argv=None):
     failure, tried = 0, set()
     for model in cfg.models:
         code = run_model(cfg, model, tasks, versions, trusted_table, money, tried)
-        if code in (2, 3) or money.unknown:
+        if code in (2, 3, 7) or money.unknown:
             return code
         if code != 6:
             failure = failure or code
