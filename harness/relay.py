@@ -37,6 +37,7 @@ PATH = "/v1/chat/completions"
 MAX_BODY = 8 << 20              # longest request body taken from the agent
 MAX_CONNECTIONS = 8             # live at once; one more is closed unread
 CLIENT_S = 60.0                 # longest wait for the agent to send, or to take, the next bytes
+LINGER_S = 5.0                  # longest spent taking the rest of a refused request's body
 SOCKET_PATH_BYTES = 107         # sun_path holds 108 with the closing NUL
 ERROR_SEARCH = 64 << 10         # most of a non-200 body searched for the context-length pattern
 MAX_REFUSALS = 20               # noted per reason: the agent must not fill the disk with refused requests
@@ -138,25 +139,88 @@ _SEP = r"(?:\\?/|\\134|\\{1,2})"
 # What comes before a user name in a path to a home folder: /home/, /Users/ (also on a Windows drive) or /media/; or the
 # start of a path inside a file system, as the mount table ("98:0 /name") and findmnt ("[/name") give it, for a /home
 # that is a file system of its own.
-_HOMES = r"((?:%s(?:home|homes|Users|media)|(?<![\w.-])(?:home|homes|Users))%s|\b\d+:\d+ \\?/|\[\\?/)" % (_SEP, _SEP)
+def _homes(sep, slash, apart, word):
+    return (r"((?:%s(?:home|homes|Users|media)|%s(?:home|homes|Users))%s|%s\d+:\d+ %s|\[%s)"
+            % (sep, apart, sep, word, slash, slash))
+
+
+_HOMES = _homes(_SEP, r"\\?/", r"(?<![\w.-])", r"\b")
+# The same for JSON text that has not been parsed: a backslash there is written twice, and the letter or digits of an
+# escape (\n, \t, \u001b) are not part of the word that follows.
+_JSON_SLASH = r"\\{0,2}/"
+_JSON_SEP = r"(?:%s|\\{1,4}134|\\{1,4})" % _JSON_SLASH
+_ESCAPE = r"(?<=\\[bfnrt])|(?<=\\u[0-9a-fA-F]{4})"
+_JSON_HOMES = _homes(_JSON_SEP, _JSON_SLASH, r"(?:(?<![\w.-])|%s)" % _ESCAPE, r"(?:\b|%s)" % _ESCAPE)
+JSON_LOOK_BACK = 6              # the most characters before a match that a rule for JSON text looks at
+
+
+NEAR = 32                       # characters before a name that a rule's match can start in, a run of numbers aside
+
+
+class _Near:
+    """A rule tried only around the places of `word`, which each of its matches ends with: finditer and sub give what
+    `pattern` itself would give, far sooner. A match starts at most `reach` characters before its word, but for the
+    numbers of a mount-table line ("98:0 /name"), which are walked back over however many they are."""
+
+    def __init__(self, pattern, word, reach=NEAR):
+        self.pattern, self.word, self.reach = pattern, word, reach
+
+    def _spans(self, text, pos):
+        """The (start, end) to search, in order and apart, for matches that start at `pos` or later."""
+        start = end = -1
+        at = text.find(self.word, pos)
+        while at >= 0:
+            first, floor = max(at - self.reach, pos), max(end, pos)
+            while first > floor and (text[first - 1] in ": " or text[first - 1].isdecimal()):
+                first -= 1
+            if first > end:
+                if end >= 0:
+                    yield start, end
+                start = first
+            end = at + len(self.word) + 2       # +2: what a rule looks ahead at
+            at = text.find(self.word, at + 1)
+        if end >= 0:
+            yield start, end
+
+    def finditer(self, text, pos=0):
+        for start, end in self._spans(text, pos):
+            yield from self.pattern.finditer(text, start, end)
+
+    def sub(self, replacement, text):
+        parts, done = [], 0
+        for match in self.finditer(text):
+            parts += (text[done:match.start()], match.expand(replacement))
+            done = match.end()
+        return "".join(parts) + text[done:] if parts else text
 
 
 def _host_scrubber():
     """A function that takes this machine's home folder, and the user name where it names a home folder (_HOMES), out
     of strings, lists and dicts. The container's mount table can show both to the agent. The name anywhere else is left
     alone: a login such as "dev" or "src" is an ordinary folder name too. Only the plain form is found: an encoded,
-    split or respelt copy goes through (containers/agent/README.md)."""
+    split or respelt copy goes through (containers/agent/README.md). For a caller that reads a stream in pieces,
+    `hold` of the function is the longest text a rule matches or looks ahead at (but for a mount-table line with more
+    than some 60 characters of numbers), and `rules_for(text)` the (pattern, replacement) pairs to apply to `text`.
+    `json_rules_for(text)` and `json_hold` are the same for JSON text as it came, not parsed (the transcripts)."""
     home = os.path.expanduser("~").rstrip("/")          # from HOME
     names = {os.path.basename(home), os.environ.get("USER"), os.environ.get("LOGNAME")}
-    rules = []
+    rules, json_rules = [], []
+    present = sorted(filter(None, names))               # every rule holds one of these: none there, nothing to do
     if home:
-        rules.append((re.compile(r"\\?/".join(map(re.escape, home.split("/"))) + r"(?![\w-])"), "/home/user"))
+        parts = home.split("/")
+        for out, slash in ((rules, r"\\?/"), (json_rules, _JSON_SLASH)):
+            pattern = re.compile(slash.join(map(re.escape, parts)) + r"(?![\w-])")
+            out.append((_Near(pattern, parts[-1], max(NEAR, len(home) + 2 * len(parts))), "/home/user"))
     for name in sorted(filter(None, names), key=len, reverse=True):
-        rules.append((re.compile(_HOMES + re.escape(name) + r"(?![\w-]|\.\w)"), r"\g<1>user"))
+        for out, homes in ((rules, _HOMES), (json_rules, _JSON_HOMES)):
+            out.append((_Near(re.compile(homes + re.escape(name) + r"(?![\w-]|\.\w)"), name), r"\g<1>user"))
+
+    def rules_for(text):
+        return rules if any(name in text for name in present) else []      # far faster than the rules
 
     def scrub(value):
         if isinstance(value, str):
-            for pattern, neutral in rules:
+            for pattern, neutral in rules_for(value):
                 value = pattern.sub(neutral, value)
             return value
         if isinstance(value, list):
@@ -165,6 +229,11 @@ def _host_scrubber():
             return {scrub(k): scrub(v) for k, v in value.items()}
         return value
 
+    # +2: what the name rule looks ahead at; +64: what _HOMES can match before a name
+    scrub.rules_for = rules_for
+    scrub.hold = max([len(home) + home.count("/") + 2 if home else 0] + [len(name) + 64 for name in present])
+    scrub.json_rules_for = lambda text: json_rules if rules_for(text) else []
+    scrub.json_hold = max(scrub.hold, len(home) + 2 * home.count("/") + 2 if home else 0)
     return scrub
 
 
@@ -409,6 +478,7 @@ class _Server(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
 class _Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     streaming = False
+    body_read = False
 
     def log_message(self, *a):
         pass
@@ -444,8 +514,24 @@ class _Handler(BaseHTTPRequestHandler):
                 self.send_header(name, value)
             self.end_headers()
             self.wfile.write(data)
+            if not self.body_read:
+                self.discard_body()
         except OSError:
             pass
+
+    def discard_body(self):
+        """Takes and drops what is left of a request's body, for at most LINGER_S. Closing with it unread breaks the
+        client's sending of it, and the forwarder then drops the reply too."""
+        length = self.headers.get("Content-Length", "0")
+        known = re.fullmatch(r"[0-9]{1,12}", length) and not self.headers.get("Transfer-Encoding")
+        left = int(length) if known else float("inf")   # unknown: until the client, having read the reply, closes
+        deadline = time.monotonic() + LINGER_S
+        while left > 0 and time.monotonic() < deadline:
+            self.connection.settimeout(max(deadline - time.monotonic(), 0.001))
+            piece = self.rfile.read1(min(left, 1 << 16))
+            if not piece:
+                break
+            left -= len(piece)
 
     def send_piece(self, data):
         """One piece of the streamed reply, after the headers if it is the first."""
@@ -562,6 +648,7 @@ class Relay:
             return self._refuse(handler, 413, "bad-request", "the request body is over %d bytes" % MAX_BODY)
         try:
             raw = handler.rfile.read(int(length))
+            handler.body_read = True
         except OSError:                                         # too slow, or gone: the agent's own doing
             handler.close_connection = True
             return None

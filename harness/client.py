@@ -88,6 +88,7 @@ class _Redactor:
     def __init__(self, key):
         self.forms = list(dict.fromkeys((key.replace("/", "\\/"), key))) if key else []
         self.count = 0
+        self.hold = max(map(len, self.forms), default=0)    # the longest text it replaces
 
     def __call__(self, value):
         if isinstance(value, str):

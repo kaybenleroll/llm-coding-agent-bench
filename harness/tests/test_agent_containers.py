@@ -8,6 +8,7 @@ EndToEndTests run harness/agent_run.py itself on task T1, and also need its test
 Work goes to .scratch/ac/ (short names: a unix socket path holds at most 107 bytes)."""
 import argparse
 import hashlib
+import gzip
 import json
 import os
 import pwd
@@ -448,6 +449,13 @@ class EndToEndTests(Images):
                     rec = self.record(base, language)
                     self.assertEqual((rec["outcome"], rec["capped"], rec["turns"], rec["code"]),
                                      ("ok", False, 3, program))
+                    cell = base / "a" / "worker__m_1" / "recurrence" / language
+                    names = {kind: cell / part["file"] for kind, part in rec["transcript"].items()}
+                    self.assertIsNone(rec["transcript_error"])
+                    self.assertEqual(sorted(cell.glob("*.gz")), sorted(names.values()))
+                    events = [json.loads(line) for line in gzip.decompress(names["events"].read_bytes()).splitlines()]
+                    self.assertEqual(events[-1]["type"], "agent_settled")
+                    gzip.decompress(names["stderr"].read_bytes())
                     self.assertEqual([(t["name"], t["is_error"]) for t in rec["tool_log"]],
                                      [("write", False), ("bash", False)])
                     ledger = base / "a" / "worker__m_1" / "recurrence" / language / "r0_rep1.ledger.jsonl"
@@ -528,13 +536,18 @@ class EndToEndTests(Images):
                 self.assert_no_container(running.pid)
                 self.assertEqual(set(Path(AR.SOCKET_ROOT).glob("*")), sockets)
                 cell = base / "a" / "worker__m_1" / "recurrence" / "python"
-                self.assertEqual(sorted(p.name for p in cell.iterdir()), ["r0_rep1.ledger.jsonl"])
+                kept = {p: p.read_bytes() for p in cell.glob("*.gz")}
+                self.assertEqual(sorted(p.name for p in cell.iterdir() if p not in kept), ["r0_rep1.ledger.jsonl"])
+                self.assertEqual(sorted(p.name.split(".", 3)[3] for p in kept), ["events.jsonl.gz", "stderr.log.gz"])
+                for path in kept:                       # closed on the way out: each gzip stream has its end
+                    gzip.decompress(kept[path])
                 events = [json.loads(line)["event"] for line in (cell / "r0_rep1.ledger.jsonl").read_text().splitlines()]
                 self.assertEqual(events.count("start"), events.count("end"))
                 mock.turns = [{"content": "done"}]
                 self.agent_run(mock, base, "python", "--no-grade")
                 self.assertEqual(self.record(base, "python")["outcome"], "ok")
                 self.assertTrue((cell / "r0_rep1.void-1.ledger.jsonl").exists())
+                self.assertEqual({p: p.read_bytes() for p in kept}, kept)
 
 
 if __name__ == "__main__":

@@ -7,7 +7,7 @@ Runs one model through the tasks, one attempt at a time, and marks each program.
 | File | What it does |
 |---|---|
 | `run.py` | The run loop: prompt, request, extract the program, mark it, save the records |
-| `agent_run.py`, `relay.py`, `templates/{agent,planner,scout,worker_plan}_v1.txt` | [Agent runs](#agent-runs): the Pi coding agent plans, scouts or writes the program in a container with no network, and reaches the model through the relay |
+| `agent_run.py`, `relay.py`, `transcript.py`, `templates/{agent,planner,scout,worker_plan}_v1.txt` | [Agent runs](#agent-runs): the Pi coding agent plans, scouts or writes the program in a container with no network, and reaches the model through the relay |
 | `config.py`, `endpoints.json`, `run.example.json` | The endpoint catalogue, the run file, key files and how they combine with the command line |
 | `prompt.py`, `templates/single_shot_v2.txt`, `languages.json` | Build the prompt from a task text and a language |
 | `tasks.json` | The task registry: text file, test folder, test version, levels, which test files each level is marked on |
@@ -142,11 +142,20 @@ Each run has a record, `results-agent/<role>__<model>/<task>/<language>/r<rung>_
 
 The cost already spent is the sum over **every** ledger under the archive, of any model, void and cut-off runs included. A request with an unknown cost stops the run (exit 6) until the cost has been added to the ledger or the ledger moved out of the archive. A request with no closing line is one of these.
 
-Each attempt also has a folder, `.work/<attempt id>/` under the archive (`results-agent/.work/` by default): `work/`, the agent's files as it left them; `cfg/`, Pi's settings; `stderr.log`, what the container runner wrote to stderr; and, once a program has been marked, `grade/`. It is kept after the run (a run of the same attempt replaces it). One can reach `disk_mb` of agent files (a little more, as the size is checked once a second), plus 256 MiB of `stderr.log` (`STDERR_CAP` in `agent_run.py`, after which the rest is dropped), plus the `grade/` folder. They are safe to delete when no run is active.
+Each attempt also has a folder, `.work/<attempt id>/` under the archive (`results-agent/.work/` by default): `work/`, the agent's files as it left them; `cfg/`, Pi's settings; and, once a program has been marked, `grade/`. It is kept after the run (a run of the same attempt replaces it). One can reach `disk_mb` of agent files (a little more, as the size is checked once a second), plus the `grade/` folder. They are safe to delete when no run is active.
+
+Every launch of the agent leaves two transcripts beside its record: `r<rung>_rep<repeat>.<time>-<random>.events.jsonl.gz`, Pi's output as it came (lines too long for the harness to read, and those after a limit, included), and the same name with `.stderr.log.gz`, what the container runner wrote to stderr. Keys and this machine's home folder are taken out as they are written. The record names both files under `transcript`. A run that left no record (not started, cut off) leaves its transcripts too. No later run renames, replaces or removes them, and nothing prunes them or checks for free space.
+
+- Each file is capped at 256 MiB compressed (`TRANSCRIPT_CAP` in `transcript.py`). The start is kept. A capped file is closed normally, has `{"type":"transcript_cut"}` where it was cut and ends with a line of that type that gives `dropped_bytes`; the record says `cut: true`.
+- A file left by a killed harness or a failed write has no gzip trailer: `zcat` prints all of it and exits 1; in Python, read it line by line and catch `EOFError`. A failed write sets `transcript_error` in the record and stops the batch (exit 7). Output that arrives after a transcript was closed, from a process still holding the pipe, is not kept; `late_bytes` counts what was seen of it by the time the record was written.
+- A capped file can expand to tens of GB, and one line has no bound: stream it, never read it whole.
+- The text is untrusted: a command in the container can write into the stream.
+- An `--archive` inside the repo, other than `results-agent/`, is not ignored by git.
+- Scrubbing is best-effort, as in [../containers/agent/README.md](../containers/agent/README.md): an encoded or respelt copy goes through, as does a key split across separate events. So can a home folder in a mount-table line whose numbers run past 4,096 characters, when the line arrives in two reads.
 
 The record's `events_skipped` counts the lines of Pi's output that were too deeply nested to parse. A tool call that such a line starts is still counted in `tool_calls` but is not in `tool_log`, and after such a last reply the record has no final text and no finish reason.
 
-Exit codes: 0 done, 2 usage, configuration, corrupt record or other settings, 3 the gate command failed, an agent container is still running or Pi did not start, 5 too many endpoint errors in a row, 6 a request held back at the cost cap or a cost unknown, and 129, 130 or 143 (128 + the signal) when stopped by SIGHUP, SIGINT (Ctrl-C) or SIGTERM. It stops the agent container first, and ignores further such signals while it does. An agent run cut off this way has no record: its ledger still counts, and the next run sets it aside and starts the attempt again.
+Exit codes: 0 done, 2 usage, configuration, corrupt record or other settings, 3 the gate command failed, an agent container is still running, Pi did not start or a transcript could not be opened (no record written; transcript files, possibly header-only, may remain beside it), 5 too many endpoint errors in a row, 6 a request held back at the cost cap or a cost unknown, 7 a transcript could not be written part-way (the run is finished and marked, its record says so and the batch stops), and 129, 130 or 143 (128 + the signal) when stopped by SIGHUP, SIGINT (Ctrl-C) or SIGTERM. It stops the agent container first, and ignores further such signals while it does. An agent run cut off this way has no record: its ledger still counts, and the next run sets it aside and starts the attempt again.
 
 ## Prompt
 
