@@ -322,6 +322,7 @@ class _Split:
         if not isinstance(value, list):
             return value
         out, details = [], path[-1] == "reasoning_details"
+        steps, ends = ({}, {}) if details else self.groups(value)
         for n, item in enumerate(value):
             if isinstance(item, dict):
                 fixed = {k: item[k] for k in ("index",) + FIXED_FIELDS if k in item}
@@ -330,11 +331,40 @@ class _Split:
                     step = self.entry(path, items, item, fixed, out)
                     final = last and n == len(value) - 1     # the items of one finishing delta are still joined
                 else:
-                    step = item["index"] if type(item.get("index")) is int else n
+                    step = steps[n]
+                    final = last and n == ends[step]
                 seen.add(path + (step,))
                 item = self.walk(item, path + (step,), items + (fixed,), final, seen)
             out.append(item)
         return out
+
+    @staticmethod
+    def groups(value):
+        """The step of each dict item of a list delta, and the last position of each step. Items that Pi would join into one
+        call share a step: Pi looks an item up by its int index, else by a non-empty id, else starts a new call. The step is
+        the index of the group's first item that has one, else -1 less its first position, which no index can equal."""
+        by_index, by_id, lead, own = {}, {}, {}, {}         # lead: position -> position of its group's first item
+        for n, item in enumerate(value):
+            if not isinstance(item, dict):
+                continue
+            index, ident = item.get("index"), item.get("id")
+            index = index if type(index) is int else None
+            ident = ident if isinstance(ident, str) and ident else None
+            g = by_index.get(index) if index is not None else None
+            if g is None and ident is not None:
+                g = by_id.get(ident)
+            g = n if g is None else g
+            lead[n] = g
+            if index is not None:
+                by_index.setdefault(index, g)
+                own.setdefault(g, index)
+            if ident is not None:
+                by_id.setdefault(ident, g)
+        steps, ends = {}, {}
+        for n, g in lead.items():
+            steps[n] = own.get(g, -1 - g)
+            ends[steps[n]] = n
+        return steps, ends
 
     def entry(self, path, items, item, fixed, out):
         """The (index, type) of the entry that `item` of the reasoning_details list at `path` belongs to. What is held for
@@ -369,6 +399,8 @@ class _Split:
                 fixed = next(items)
                 if type(step) is tuple:
                     found = [x for x in node if isinstance(x, dict)][-1:]
+                elif step < 0:
+                    found = [x for x in node[-1 - step:][:1] if isinstance(x, dict)]
                 else:
                     found = [x for n, x in enumerate(node) if isinstance(x, dict) and x.get("index", n) == step]
                 if not found:

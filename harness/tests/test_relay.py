@@ -594,6 +594,72 @@ class RedactionTests(RelayBase):
         got = self.pi_merge(end["choices"][0]["delta"]["reasoning_details"])
         self.assertEqual([d["text"] for d in got], ["[api-key]"])
 
+    @staticmethod
+    def pi_calls(deltas):
+        """The arguments of each tool call Pi builds from the tool_calls of `deltas`: it finds a call by its int index, else
+        by a non-empty id, else starts a new one (openai-completions.ts, Pi v1.10.0)."""
+        calls = []
+        for items in deltas:
+            for t in items:
+                index, ident = t.get("index"), t.get("id")
+                hit = [c for c in calls if type(index) is int and c["index"] == index]
+                hit = hit or [c for c in calls if ident and c["id"] == ident]
+                if not hit:
+                    calls.append({"index": index, "id": ident, "args": ""})
+                    hit = calls[-1:]
+                hit[0]["args"] += t.get("function", {}).get("arguments", "")
+        return [c["args"] for c in calls]
+
+    def tool_pieces(self, *deltas):
+        """Runs `deltas` (lists of tool_calls items; the last finishes the choice) through the redaction and returns the
+        arguments of each call as Pi builds them from the input and from the output."""
+        key = "s" + "k-" + "not-a-real-key"
+        split = RL._Split(RL.C._Redactor(key))
+        want = [a.replace(key, "[api-key]") for a in self.pi_calls(deltas)]
+        out = []
+        for n, items in enumerate(deltas):
+            chunk = {"choices": [{"index": 0, "delta": {"tool_calls": items}}]}
+            if n == len(deltas) - 1:
+                chunk["choices"][0]["finish_reason"] = "tool_calls"
+            split.apply(chunk)
+            out.append(chunk["choices"][0]["delta"].get("tool_calls", []))
+        return self.pi_calls(out), want
+
+    @staticmethod
+    def piece(text, **kw):
+        return dict(kw, function={"arguments": text})
+
+    def check_pieces(self, *deltas):
+        got, want = self.tool_pieces(*deltas)
+        self.assertEqual(got, want)
+        for args in got:
+            self.assertNotIn("not-a-real", args)
+
+    def test_a_key_split_between_calls_items_of_one_finishing_delta(self):
+        p = self.piece
+        for name, deltas in (
+                ("same index", [[p("sk-no", index=0), p("t-a-real-key", index=0)]]),
+                ("interleaved", [[p("sk-no", index=0), p("{}", index=1), p("t-a-real-key", index=0)]]),
+                ("no index, same id", [[p("sk-no", id="a"), p("t-a-real-key", id="a")]]),
+                ("no index, different ids", [[p("sk-no", id="a"), p("t-a-real-key", id="b")]]),
+                ("no index, no ids", [[p("sk-no"), p("t-a-real-key")]]),
+                ("index then same id", [[p("sk-no", index=0, id="a"), p("t-a-real-key", index=1, id="a")]]),
+                ("index then none", [[p("sk-no", index=1), p("t-a-real-key")]]),
+                ("none then index", [[p("sk-no"), p("t-a-real-key", index=0)]]),
+                ("two groups", [[p("sk-no", index=0), p("sk-no", id="x"), p("t-a-real-key", index=0),
+                                 p("t-a-real-key", id="x")]]),
+                ("held tail", [[p("sk-no", index=0)], [p("t-a-", index=0), p("real-key", index=0)]]),
+                ("held tail, no index", [[p("sk-no", id="a")], [p("t-a-", id="a"), p("real-key", id="a")]])):
+            with self.subTest(name):
+                self.check_pieces(*deltas)
+
+    def test_items_of_different_calls_do_not_exchange_text(self):
+        got, want = self.tool_pieces([self.piece("sk-no", index=1), self.piece("t-a-real-key")])
+        self.assertEqual(got, want)
+        self.assertEqual(len(got), 2)
+        got, want = self.tool_pieces([self.piece("{\"a\":1}"), self.piece("{\"b\":2}")])
+        self.assertEqual(got, ["{\"a\":1}", "{\"b\":2}"])
+
     def test_a_name_that_could_start_the_key_is_sent_whole(self):
         self.mock.script = [{"tool_calls": [{"id": "c1", "name": "ls", "arguments": ["{", "}"]}]}]
         self.relay(key="sk-not-a-real-key")
