@@ -950,8 +950,8 @@ def run_attempt(cfg, tcfg, model, task, language, rung, repeat, versions, truste
     if not events.started and relay.requests == 0 and not relay.refusals:
         raise NotStarted("exit status %s; %s%s" % (status, stderr.strip()[-1000:] or "no message",
                                                    "; transcript: %s" % transcript_error if transcript_error else ""))
-    requests = ledger_requests(read_ledger(ledger)[0]) if os.path.exists(ledger) else []
     ledger_lines = read_ledger(ledger)[0] if os.path.exists(ledger) else []
+    requests = ledger_requests(ledger_lines)
     outcome, cap_limit = decide_outcome(relay.refusals, relay.upstream_errors, killed, events, requests, status,
                                         refused_after_last_request(ledger_lines))
     tokens, cost, served = totals(requests, cfg.billing)
