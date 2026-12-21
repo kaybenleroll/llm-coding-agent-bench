@@ -653,6 +653,25 @@ class RedactionTests(RelayBase):
             with self.subTest(name):
                 self.check_pieces(*deltas)
 
+    def test_a_negative_index_does_not_join_a_no_index_item(self):
+        p = self.piece
+        steps, _ = RL._Split.groups([p("t-a-real-key"), p("sk-no", index=-1)])
+        self.assertNotEqual(steps[0], steps[1])
+        got, want = self.tool_pieces([p("t-a-real-key"), p("sk-no", index=-1)])
+        self.assertEqual(got, want)
+        self.assertEqual(got, ["t-a-real-key", "sk-no"])
+
+    def test_a_held_tail_on_a_no_index_item_returns_to_it(self):
+        p = self.piece
+        split = RL._Split(RL.C._Redactor("s" + "k-" + "not-a-real-key"))
+        split.apply({"choices": [{"index": 0, "delta": {"tool_calls": [p("{}", id="b"), p("sk-no", id="a")]}}]})
+        end = {"choices": [{"index": 0, "finish_reason": "tool_calls", "delta": {"tool_calls": [
+            p("{}", id="b"), {"id": "a", "function": {"name": "f"}}]}}]}
+        split.apply(end)
+        items = end["choices"][0]["delta"]["tool_calls"]
+        self.assertEqual(len(items), 2)
+        self.assertEqual(items[1]["function"], {"name": "f", "arguments": "sk-no"})
+
     def test_items_of_different_calls_do_not_exchange_text(self):
         got, want = self.tool_pieces([self.piece("sk-no", index=1), self.piece("t-a-real-key")])
         self.assertEqual(got, want)
