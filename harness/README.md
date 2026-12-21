@@ -126,13 +126,13 @@ The first that applies:
 | `outcome` | `cap_limit` | When |
 |---|---|---|
 | `capped` | `budget`, `requests` | The relay refused a request |
-| `capped` | `turns`, `wall`, `disk` | The harness stopped the agent |
+| `capped` | `turns`, `wall`, `disk` | The harness stopped the agent. The wall, disk and tree limits are checked until the container ends, also after Pi said it had finished, so a run that settles in the last seconds of `wall_s` can end `capped`/`wall` |
 | `capped` | `tree` | The harness stopped the agent: the size of the work folder could not be counted |
 | `capped` | `context` | The conversation no longer fitted the model |
 | `endpoint-error` | | Any other failure of the endpoint or the connection, or a request whose cost was not reported. The run is void and is not marked |
-| `endpoint-error` | | Pi ended with an error and one of its turns has no request that reached the model, for example one the relay refused as too large. The run is void and is not marked |
-| `agent-crash` | | Pi ended without saying it had finished. A failed run |
-| `ok` | | None of the above |
+| `endpoint-error` | | Pi ended with an error and its last request got no whole reply, or the relay refused a request as too large after the last one it forwarded. The run is void and is not marked |
+| `agent-crash` | | Pi ended without saying it had finished, or said so but exited with a nonzero status. A failed run |
+| `ok` | | None of the above: Pi said it had finished, and exited 0 (Pi's `--mode json` does, whatever the stop reason) or was stopped by the harness 30 s later because the container did not end |
 
 Every worker run but a void one is marked; without a usable file it is marked as `no code`. If Pi did not start at all, nothing is recorded and the run stops.
 
@@ -152,6 +152,8 @@ Every launch of the agent leaves two transcripts beside its record: `r<rung>_rep
 - The text is untrusted: a command in the container can write into the stream.
 - An `--archive` inside the repo, other than `results-agent/`, is not ignored by git.
 - Scrubbing is best-effort, as in [../containers/agent/README.md](../containers/agent/README.md): an encoded or respelt copy goes through, as does a key split across separate events. So can a home folder in a mount-table line whose numbers run past 4,096 characters, when the line arrives in two reads.
+
+A command in the container can write lines into Pi's output, so Pi's events do not decide a run alone. `turns` is the number of requests in the ledger, up to the turn limit. It can exceed Pi's own count only when a command in the container sends requests of its own, since Pi's retries are off. `events_turns` is the number of `turn_start` events Pi's output holds, and `events_mismatch` is true when it exceeds the requests plus the relay's refusals by more than one, or is below the requests. `unverified` names the fields that come from Pi's output (`tool_calls`, `tool_log`, `final_text`, `finish_reason`, `final_calls_tools`, `error`, `events_turns`, `events_skipped`, and `plan` on a worker's record, which is the planner's `final_text`): a command in the container could have forged them. The ledger is not proof either, as a command can send requests through the relay as well.
 
 The record's `events_skipped` counts the lines of Pi's output that were too deeply nested to parse. A tool call that such a line starts is still counted in `tool_calls` but is not in `tool_log`, and after such a last reply the record has no final text and no finish reason.
 

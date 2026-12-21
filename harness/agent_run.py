@@ -91,6 +91,10 @@ DISK_POLL_S = 1.0
 MAX_TREE_ENTRIES = 100000       # in the work folder; more, or deeper, counts as over the disk limit
 MAX_TREE_DEPTH = 64             # folder levels; each holds one open file while the size is counted
 SETTLED_GRACE_S = 30.0          # for the container to end after Pi says it has finished
+# what in a record comes from Pi's stdout, which a command in the container can write to: the host cannot check it
+UNVERIFIED = ("tool_calls", "tool_log", "final_text", "finish_reason", "final_calls_tools", "error", "events_turns",
+              "events_skipped")
+GRACE_KILL = "settled-grace"      # the "limit" of a run Pi said had finished but whose container did not end
 KILL_WAIT_S = 10.0              # after "podman kill", before the runner script is signalled
 CRASH = "agent-crash"
 MAX_EVENT_DEPTH = 16            # levels of lists and objects kept of an event
@@ -611,9 +615,11 @@ def drive(command, name, events_t, err_t, relay, work, limits, keep):
                 ended, seconds = now, now - began - relay.lookup_wait_s()
             if stopper is None:
                 reason = None
+                if running and events.settled:
+                    settled_at = settled_at or now      # Pi's word: it can end the run early, never lift a limit
                 if killed is None and events.turns > limits["turns"]:
                     reason = "turns"                    # whether or not the process is still there
-                elif running and not events.settled:
+                elif running:
                     if now - began - relay.lookup_wait_s() >= limits["wall_s"]:
                         reason = "wall"
                     elif now >= next_disk:
@@ -623,10 +629,8 @@ def drive(command, name, events_t, err_t, relay, work, limits, keep):
                             reason = "tree"
                         elif size > limits["disk_mb"] << 20:
                             reason = "disk"
-                elif running:
-                    settled_at = settled_at or now
                 if reason or (running and settled_at and now - settled_at > SETTLED_GRACE_S):
-                    killed = reason
+                    killed = reason or GRACE_KILL
                     stopper = threading.Thread(target=stop_container, args=(proc, name, relay), daemon=True)
                     stopper.start()
             # a process left behind may hold the pipe open: it gets 10 s after the runner has gone
@@ -801,22 +805,36 @@ def delivered(requests):
     return bool(end and end.get("finish_reason") and not end.get("error") and not end.get("cancelled"))
 
 
-def decide_outcome(refusals, upstream_errors, killed, events, requests):
-    """(outcome, cap_limit): the first rule that matches, the relay's account before Pi's."""
+def refused_after_last_request(lines, reason="bad-request"):
+    """Whether the ledger's last request or refusal is a refusal for `reason`: a turn whose request never got through."""
+    for line in reversed(lines):
+        if line.get("event") == "start":
+            return False
+        if line.get("event") == "refused":
+            return line.get("refusal") == reason
+    return False
+
+
+def decide_outcome(refusals, upstream_errors, killed, events, requests, status=None, refused_last=False):
+    """(outcome, cap_limit): the first rule that matches, the relay's account before Pi's.
+
+    `status` is the agent's exit status; `refused_last` is refused_after_last_request(). Pi's events can be forged by
+    a command in the container, so a settle counts only with a clean exit or the kill that ends a container which
+    would not end after it (GRACE_KILL), and a turn count from Pi does not void a run."""
     reasons = [r["reason"] for r in refusals]
     for reason in reasons:
         if reason in ("budget", "requests"):
             return "capped", reason
-    if killed:
+    if killed and killed != GRACE_KILL:
         return "capped", killed
     if any(e["kind"] == "context-length" for e in upstream_errors):
         return "capped", "context"
     # "unknown-cost": the relay ended the run because the endpoint did not say what a request cost
     if upstream_errors or "unknown-cost" in reasons:
         return R.ENDPOINT_ERROR, None
-    if events.stop_reason in ("error", "aborted") and (not delivered(requests) or len(requests) < events.turns):
+    if events.stop_reason in ("error", "aborted") and (not delivered(requests) or refused_last):
         return R.ENDPOINT_ERROR, None       # the connection to the relay failed, or a turn's request was never sent on
-    if not events.settled:
+    if not events.settled or not (status == 0 or killed == GRACE_KILL):
         return CRASH, None
     return "ok", None
 
@@ -933,7 +951,9 @@ def run_attempt(cfg, tcfg, model, task, language, rung, repeat, versions, truste
         raise NotStarted("exit status %s; %s%s" % (status, stderr.strip()[-1000:] or "no message",
                                                    "; transcript: %s" % transcript_error if transcript_error else ""))
     requests = ledger_requests(read_ledger(ledger)[0]) if os.path.exists(ledger) else []
-    outcome, cap_limit = decide_outcome(relay.refusals, relay.upstream_errors, killed, events, requests)
+    ledger_lines = read_ledger(ledger)[0] if os.path.exists(ledger) else []
+    outcome, cap_limit = decide_outcome(relay.refusals, relay.upstream_errors, killed, events, requests, status,
+                                        refused_after_last_request(ledger_lines))
     tokens, cost, served = totals(requests, cfg.billing)
     code = extraction = None                    # only a marked role has a program file
     if ROLES[role]["graded"]:
@@ -961,7 +981,10 @@ def run_attempt(cfg, tcfg, model, task, language, rung, repeat, versions, truste
         "outcome": outcome, "capped": outcome == "capped", "cap_limit": cap_limit,
         "finish_reason": events.stop_reason, "final_calls_tools": events.final_calls_tools,
         "error": scrub(events.error_message),
-        "turns": min(events.turns, limits["turns"]), "tool_calls": events.tool_calls,
+        "turns": min(len(requests), limits["turns"]), "events_turns": events.turns,
+        "events_mismatch": events.turns > len(requests) + len(relay.refusals) + 1 or len(requests) > events.turns,
+        "unverified": list(UNVERIFIED) + (["plan"] if plan_record is not None else []),
+        "tool_calls": events.tool_calls,
         "events_skipped": events.events_skipped,
         "tool_log": scrub(events.tool_log), "final_text": scrub(events.final_text),
         "requests": relay.requests, "refusals": scrub(relay.refusals),

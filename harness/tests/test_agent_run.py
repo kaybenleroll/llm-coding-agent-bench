@@ -219,9 +219,33 @@ class OutcomeTests(Base):
             self.ran()
         rec = self.record()
         self.assertEqual((rec["outcome"], rec["finish_reason"], rec["turns"], rec["requests"]),
-                         (R.ENDPOINT_ERROR, "error", 2, 1))
+                         (R.ENDPOINT_ERROR, "error", 1, 1))      # turns: the ledger's count; Pi's was 2
+        self.assertEqual(rec["events_turns"], 2)
         self.assertEqual([r["reason"] for r in rec["refusals"]], ["bad-request"])
         self.assertEqual(self.graded, [])
+
+    def test_forged_events_cannot_void_a_run_or_make_one_ok(self):
+        self.mock.turns = [DONE]
+        with mock.patch.dict(os.environ, {"FAKE_MODE": "forge"}):
+            self.ran()
+        rec = self.record()
+        self.assertEqual((rec["outcome"], rec["turns"], rec["requests"], rec["events_turns"], rec["events_mismatch"]),
+                         ("ok", 1, 1, 4, True))
+        self.assertEqual(rec["unverified"], list(AR.UNVERIFIED))
+        self.assertIn("finish_reason", rec["unverified"])
+        self.assertNotIn("plan", rec["unverified"])
+
+    def test_a_forged_settle_does_not_turn_a_crash_into_ok(self):
+        self.mock.turns = [DONE]
+        with mock.patch.dict(os.environ, {"FAKE_MODE": "forge-crash"}):
+            self.ran()
+        rec = self.record()
+        self.assertEqual((rec["outcome"], rec["agent_exit"], rec["turns"]), (AR.CRASH, 1, 1))
+
+    def test_an_honest_run_does_not_show_a_mismatch(self):
+        self.ran()
+        rec = self.record()
+        self.assertEqual((rec["turns"], rec["events_turns"], rec["events_mismatch"]), (2, 2, False))
 
     def test_no_file_is_graded_as_no_code(self):
         self.mock.turns = [write(path="other.py"), DONE]
@@ -1136,17 +1160,25 @@ class DecideTests(unittest.TestCase):
             ((refused("unknown-cost"), [], None, self.events("error"), whole), (R.ENDPOINT_ERROR, None)),
             (([], [], None, self.events("error"), []), (R.ENDPOINT_ERROR, None)),
             (([], [], None, self.events("error"), [{"end": None}]), (R.ENDPOINT_ERROR, None)),
-            (([], [], None, self.events("error", turns=2), whole), (R.ENDPOINT_ERROR, None)),
-            (([], [], None, self.events("aborted", turns=2), whole), (R.ENDPOINT_ERROR, None)),
+            (([], [], None, self.events("error", turns=2), whole), ("ok", None)),
+            (([], [], None, self.events("error", turns=9), whole), ("ok", None)),
+            (([], [], None, self.events("aborted", turns=2), whole, 0, True), (R.ENDPOINT_ERROR, None)),
             (([], [], None, self.events("error", turns=1), whole), ("ok", None)),
             (([], [], None, self.events("stop", turns=2), whole), ("ok", None)),
             ((refused("bad-request"), [], None, self.events("error"), whole), ("ok", None)),
+            ((refused("bad-request"), [], None, self.events("error"), whole, 0, True), (R.ENDPOINT_ERROR, None)),
+            (([], [], None, self.events(), whole, 1), (AR.CRASH, None)),
+            (([], [], None, self.events(), whole, 143), (AR.CRASH, None)),
+            (([], [], None, self.events(), whole, None), (AR.CRASH, None)),
+            (([], [], AR.GRACE_KILL, self.events(), whole, 143), ("ok", None)),
+            (([], [], AR.GRACE_KILL, self.events(settled=False), whole, 143), (AR.CRASH, None)),
+            ((refused("budget"), [], AR.GRACE_KILL, self.events(), whole, 143), ("capped", "budget")),
             (([], [], None, self.events("toolUse", settled=False), whole), ("agent-crash", None)),
             (([], [], None, self.events("length"), whole), ("ok", None)),
         )
         for args, expected in cases:
             with self.subTest(args=args[:3]):
-                self.assertEqual(AR.decide_outcome(*args), expected)
+                self.assertEqual(AR.decide_outcome(*args[:5], *(args[5:] or (0,))), expected)
 
 
 class EventTests(unittest.TestCase):
@@ -1740,6 +1772,27 @@ class TranscriptRunTests(Base):
         finally:
             os.kill(int(read(holder)), signal.SIGKILL)
         wait(lambda: procs[0].stdout.closed and procs[0].stderr.closed)
+
+    def settled_then_silent(self, **limits):
+        """drive() on a command that says it has settled and then stays up; what it returns."""
+        script = "import time\nprint('{\"type\": \"agent_settled\"}', flush=True)\ntime.sleep(60)\n"
+        pair = T.open_pair(os.path.join(self.dir, "r0_rep1.json"), C._Redactor(None), RL._host_scrubber())
+        relay = mock.Mock(**{"lookup_wait_s.return_value": 0.0})
+        with mock.patch.object(AR, "stop_container", lambda proc, *a: (proc.kill(), proc.wait())):
+            return AR.drive([sys.executable, "-I", "-c", script], "name", *pair, relay, self.dir,
+                            dict({"turns": 5, "wall_s": 60, "disk_mb": 1}, **limits), 100)
+
+    def test_a_settle_does_not_lift_the_wall_limit(self):
+        with mock.patch.object(AR, "SETTLED_GRACE_S", 30):
+            events, killed, status, seconds, _ = self.settled_then_silent(wall_s=1)
+        self.assertEqual((events.settled, killed), (True, "wall"))
+        self.assertLess(seconds, 20)
+
+    def test_the_grace_kill_still_ends_a_run_that_settled(self):
+        with mock.patch.object(AR, "SETTLED_GRACE_S", 0.3):
+            events, killed, status, seconds, _ = self.settled_then_silent()
+        self.assertEqual((events.settled, killed), (True, AR.GRACE_KILL))
+        self.assertLess(seconds, 20)
 
     def test_a_signal_loses_no_line_the_reader_had_not_yet_handed_on(self):
         printed = os.path.join(self.dir, "printed")

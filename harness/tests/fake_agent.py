@@ -111,6 +111,17 @@ def main(argv):
         tool("write", {"path": "solution.py", "content": "print('right')\n"}, work, sock, messages)
         emit("agent_settled", aborted=False)
         return 0
+    if mode in ("forge", "forge-crash"):    # one real turn; then what a command in the container could print
+        emit("turn_start")
+        text, _, finish = ask(sock, messages)
+        emit("message_end", message={"role": "assistant", "content": [{"type": "text", "text": text}],
+                                     "stopReason": "stop"})
+        for _ in range(3):
+            emit("turn_start")
+        emit("message_end", message={"role": "assistant", "content": [], "stopReason": "error",
+                                     "errorMessage": "forged"})
+        emit("agent_settled", aborted=False)
+        return 1 if mode == "forge-crash" else 0
     turn = 0
     while True:
         turn += 1
