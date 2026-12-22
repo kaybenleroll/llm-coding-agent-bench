@@ -286,7 +286,8 @@ class _Split:
     """Redacts a key that arrives in pieces. Every string in a delta, but for FIXED_FIELDS and the whole-value fields of reasoning_details, holds back an end that could
     be the start of the key until a later piece settles it; the chunk that finishes a choice releases what is held.
 
-    A field is named by its path: the choice, then object keys, and for a list item its "index" (else its position), or in
+    A field is named by its path: the choice, then object keys, and for a list item the index of its group's first item
+    that has one (else a _Pos, the position of the group's first item), or in
     reasoning_details the (index, type) of its entry. As in Pi, an item of that list joins the entry before it unless
     both give an index, or a type, and they differ. What is held for an entry is released ahead of an item of another
     one, so a key split across alternating entries (index or type) is not redacted.
@@ -345,6 +346,13 @@ class _Split:
         return out
 
     @staticmethod
+    def index_of(value):
+        """The tool-call index Pi would use: a number (typeof is "number", so 1.0 is 1 and a bool or string is none)."""
+        if type(value) is float and value.is_integer():
+            return int(value)
+        return value if type(value) in (int, float) and value == value else None
+
+    @staticmethod
     def groups(value):
         """The step of each dict item of a list delta, and the last position of each step. Items that Pi would join into one
         call share a step. Pi looks an item up by its int index (any int, negative too), else by a non-empty id, else starts
@@ -355,7 +363,7 @@ class _Split:
             if not isinstance(item, dict):
                 continue
             index, ident = item.get("index"), item.get("id")
-            index = index if type(index) is int else None
+            index = _Split.index_of(index)
             ident = ident if isinstance(ident, str) and ident else None
             g = by_index.get(index) if index is not None else None
             if g is None and ident is not None:
@@ -376,7 +384,7 @@ class _Split:
     def entry(self, path, items, item, fixed, out):
         """The (index, type) of the entry that `item` of the reasoning_details list at `path` belongs to. What is held for
         the list's last entry moves with it if that is the same one, else it is released into `out`, ahead of the item."""
-        new = (item["index"] if type(item.get("index")) is int else None,
+        new = (self.index_of(item.get("index")),
                item["type"] if isinstance(item.get("type"), str) else None)
         old = self.entries.get(path)
         same = old is not None and all(a is None or b is None or a == b for a, b in zip(old, new))
@@ -402,20 +410,20 @@ class _Split:
         entry held for is the list's last one."""
         items = iter(items)
         for step, following in zip(path, path[1:]):
-            if type(step) in (int, tuple, _Pos):
+            if type(step) in (int, float, tuple, _Pos):
                 fixed = next(items)
                 if type(step) is tuple:
                     found = [x for x in node if isinstance(x, dict)][-1:]
                 elif type(step) is _Pos:
                     found = [x for x in node[step.n:][:1] if isinstance(x, dict)]
                 else:
-                    found = [x for n, x in enumerate(node) if isinstance(x, dict) and x.get("index", n) == step]
+                    found = [x for n, x in enumerate(node) if isinstance(x, dict) and _Split.index_of(x.get("index")) == step]
                 if not found:
                     found = [dict(fixed)]
                     node.append(found[0])
                 node = found[0]
             else:
-                kind = list if type(following) in (int, tuple, _Pos) else dict
+                kind = list if type(following) in (int, float, tuple, _Pos) else dict
                 if not isinstance(node.get(step), kind):
                     node[step] = kind()
                 node = node[step]

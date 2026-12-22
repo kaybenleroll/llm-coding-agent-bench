@@ -235,6 +235,27 @@ class OutcomeTests(Base):
         self.assertIn("finish_reason", rec["unverified"])
         self.assertNotIn("plan", rec["unverified"])
 
+    def test_more_requests_than_turns_in_the_events_is_a_mismatch(self):
+        self.mock.turns = [call("flood", n=2), DONE]
+        self.ran()
+        rec = self.record()
+        self.assertEqual((rec["outcome"], rec["requests"], rec["events_turns"], rec["events_mismatch"]),
+                         ("ok", 4, 2, True))
+
+    def test_refused_after_last_request_looks_only_at_the_last_request_or_refusal(self):
+        start, bad, other = {"event": "start"}, {"event": "refused", "refusal": "bad-request"}, \
+            {"event": "refused", "refusal": "budget"}
+        self.assertTrue(AR.refused_after_last_request([start, bad]))
+        self.assertTrue(AR.refused_after_last_request([start, other, bad]))
+        self.assertFalse(AR.refused_after_last_request([start, bad, start]))         # a request was sent after it
+        self.assertFalse(AR.refused_after_last_request([bad, start, {"event": "id"}]))
+        self.assertFalse(AR.refused_after_last_request([start, bad, other]))
+        self.assertFalse(AR.refused_after_last_request([start, other]))
+        self.assertTrue(AR.refused_after_last_request([start, other], "budget"))
+        self.assertFalse(AR.refused_after_last_request([start, bad], "budget"))
+        self.assertFalse(AR.refused_after_last_request([]))
+        self.assertFalse(AR.refused_after_last_request([start]))
+
     def test_a_forged_settle_does_not_turn_a_crash_into_ok(self):
         self.mock.turns = [DONE]
         with mock.patch.dict(os.environ, {"FAKE_MODE": "forge-crash"}):
@@ -838,6 +859,8 @@ class RoleTests(RoleBase):
         self.assertEqual([r["model"] for r in self.mock.requests], ["p/1", "m/1", "m/1"] * 2)
         for repeat, plan in ((1, "PLAN-ONE"), (2, "PLAN-TWO")):
             planner, rec = self.planner_record(repeat), self.planned_record(repeat)
+            self.assertIn("plan", rec["unverified"])
+            self.assertNotIn("plan", planner["unverified"])
             self.assertEqual((rec["role"], rec["role_slug"], rec["planner"]), ("worker", "worker__m_1__plan__p_1", "p/1"))
             self.assertEqual((rec["plan"], rec["plan_chars"], rec["plan_truncated"]), (plan, len(plan), False))
             self.assertEqual((rec["planner_record_id"], rec["planner_record_sha256"]),

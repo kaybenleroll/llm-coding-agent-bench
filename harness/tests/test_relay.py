@@ -596,13 +596,13 @@ class RedactionTests(RelayBase):
 
     @staticmethod
     def pi_calls(deltas):
-        """The arguments of each tool call Pi builds from the tool_calls of `deltas`: it finds a call by its int index, else
+        """The arguments of each tool call Pi builds from the tool_calls of `deltas`: it finds a call by its numeric index (1.0 is 1), else
         by a non-empty id, else starts a new one. A call takes the first index it sees and no later one; an id always
         points at the last call it was seen on (ensureToolCallBlock, openai-completions.ts, Pi v1.10.0)."""
         calls, by_index, by_id = [], {}, {}
         for items in deltas:
             for t in items:
-                index = t["index"] if type(t.get("index")) is int else None
+                index = t["index"] if type(t.get("index")) in (int, float) else None
                 ident = t.get("id")
                 call = by_index.get(index) if index is not None else None
                 call = call or (by_id.get(ident) if ident else None)
@@ -695,6 +695,53 @@ class RedactionTests(RelayBase):
         items = end["choices"][0]["delta"]["tool_calls"]
         self.assertEqual(len(items), 2)
         self.assertEqual(items[1]["function"], {"name": "f", "arguments": "sk-no"})
+
+    def test_an_id_is_re_pointed_at_the_call_it_was_last_seen_on_and_is_checked_after_the_index(self):
+        p = self.piece
+        for name, deltas in (
+                ("re-pointed", [[p("{}", index=0, id="a"), p("{}", index=1, id="b"), p("sk-no", index=1, id="a"),
+                                 p("t-a-real-key", id="a")]]),
+                ("index before id", [[p("{}", index=0, id="a"), p("sk-no", index=1, id="b"),
+                                      p("t-a-real-key", index=1, id="a")]])):
+            with self.subTest(name):
+                self.check_pieces(*deltas)
+        got, want = self.tool_pieces([p("{}", index=0, id="a"), p("sk-no", index=1, id="b"),
+                                      p("t-a-real-key", index=1, id="a")])
+        self.assertEqual(got, want)
+        self.assertEqual(len(got), 2)
+
+    def test_a_held_tail_goes_back_to_its_position_when_that_is_not_the_last(self):
+        p = self.piece
+        split = RL._Split(RL.C._Redactor("s" + "k-" + "not-a-real-key"))
+        split.apply({"choices": [{"index": 0, "delta": {"tool_calls": [p("sk-no"), p("{}")]}}]})
+        end = {"choices": [{"index": 0, "finish_reason": "tool_calls", "delta": {"tool_calls": [
+            {"function": {"name": "f"}}, p("{}")]}}]}
+        split.apply(end)
+        items = end["choices"][0]["delta"]["tool_calls"]
+        self.assertEqual(len(items), 2)
+        self.assertEqual(items[0]["function"], {"name": "f", "arguments": "sk-no"})
+        self.assertEqual(items[1]["function"], {"arguments": "{}"})
+
+    def test_a_held_tail_does_not_go_to_a_no_index_item_that_only_sits_at_its_index(self):
+        p = self.piece
+        split = RL._Split(RL.C._Redactor("s" + "k-" + "not-a-real-key"))
+        split.apply({"choices": [{"index": 0, "delta": {"tool_calls": [p("sk-no", index=0)]}}]})
+        end = {"choices": [{"index": 0, "finish_reason": "tool_calls", "delta": {"tool_calls": [p("{}")]}}]}
+        split.apply(end)
+        items = end["choices"][0]["delta"]["tool_calls"]
+        self.assertEqual([i["function"]["arguments"] for i in items], ["{}", "sk-no"])
+        self.assertEqual(items[1]["index"], 0)
+
+    def test_an_integral_float_index_is_the_same_index_as_the_int(self):
+        p = self.piece
+        self.check_pieces([p("sk-no", index=1), p("t-a-real-key", index=1.0)])
+        self.check_pieces([p("sk-no", index=1.0)], [p("t-a-", index=1), p("real-key", index=1.0)])
+        steps, _ = RL._Split.groups([p("a", index=1), p("b", index=1.0), p("c", index=1.5), p("d", index=True),
+                                     p("e", index="1")])
+        self.assertEqual(steps[0], steps[1])
+        self.assertEqual(len({steps[0], steps[2]}), 2)
+        self.assertEqual(len({steps[n] for n in range(5)}), 4)      # True and "1" are no index: their own calls
+        self.assertEqual(steps[2], 1.5)
 
     def test_items_of_different_calls_do_not_exchange_text(self):
         got, want = self.tool_pieces([self.piece("sk-no", index=1), self.piece("t-a-real-key")])
