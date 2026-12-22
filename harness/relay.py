@@ -276,11 +276,18 @@ def clean_body(body, cfg, role):
     return out
 
 
+@dataclasses.dataclass(frozen=True)
+class _Pos:
+    """The step of a tool-call group with no index: its first position in the list. It never equals an int index."""
+    n: int
+
+
 class _Split:
     """Redacts a key that arrives in pieces. Every string in a delta, but for FIXED_FIELDS and the whole-value fields of reasoning_details, holds back an end that could
     be the start of the key until a later piece settles it; the chunk that finishes a choice releases what is held.
 
-    A field is named by its path: the choice, then object keys, and for a list item its "index" (else its position), or in
+    A field is named by its path: the choice, then object keys, and for a list item the index of its group's first item
+    that has one (else a _Pos, the position of the group's first item), or in
     reasoning_details the (index, type) of its entry. As in Pi, an item of that list joins the entry before it unless
     both give an index, or a type, and they differ. What is held for an entry is released ahead of an item of another
     one, so a key split across alternating entries (index or type) is not redacted.
@@ -322,6 +329,7 @@ class _Split:
         if not isinstance(value, list):
             return value
         out, details = [], path[-1] == "reasoning_details"
+        steps, ends = ({}, {}) if details else self.groups(value)
         for n, item in enumerate(value):
             if isinstance(item, dict):
                 fixed = {k: item[k] for k in ("index",) + FIXED_FIELDS if k in item}
@@ -330,16 +338,58 @@ class _Split:
                     step = self.entry(path, items, item, fixed, out)
                     final = last and n == len(value) - 1     # the items of one finishing delta are still joined
                 else:
-                    step = item["index"] if type(item.get("index")) is int else n
+                    step = steps[n]
+                    final = last and n == ends[step]
                 seen.add(path + (step,))
                 item = self.walk(item, path + (step,), items + (fixed,), final, seen)
             out.append(item)
         return out
 
+    @staticmethod
+    def index_of(value):
+        """The tool-call index Pi would use. Pi keys a Map on a JSON number, which is a double there: 1.0 is 1, integers above
+        2**53 that round to one double are one key, a huge int is Infinity, and a bool, string or null is none. NaN is none too."""
+        if type(value) not in (int, float):
+            return None
+        try:
+            key = float(value)
+        except OverflowError:
+            key = float("inf") if value > 0 else float("-inf")
+        return key if key == key else None
+
+    @staticmethod
+    def groups(value):
+        """The step of each dict item of a list delta, and the last position of each step. Items that Pi would join into one
+        call share a step. Pi looks an item up by its int index (any int, negative too), else by a non-empty id, else starts
+        a call. A call keeps its first index only, and an id is always (re)pointed at the call it was seen on. The step is
+        the index of the call's first item that has one, else a _Pos of its first position, which no index can equal."""
+        by_index, by_id, lead, own = {}, {}, {}, {}         # lead: position -> position of its group's first item
+        for n, item in enumerate(value):
+            if not isinstance(item, dict):
+                continue
+            index, ident = item.get("index"), item.get("id")
+            index = _Split.index_of(index)
+            ident = ident if isinstance(ident, str) and ident else None
+            g = by_index.get(index) if index is not None else None
+            if g is None and ident is not None:
+                g = by_id.get(ident)
+            g = n if g is None else g
+            lead[n] = g
+            if index is not None and g not in own:
+                by_index[index] = g
+                own[g] = index
+            if ident is not None:
+                by_id[ident] = g
+        steps, ends = {}, {}
+        for n, g in lead.items():
+            steps[n] = own.get(g, _Pos(g))
+            ends[steps[n]] = n
+        return steps, ends
+
     def entry(self, path, items, item, fixed, out):
         """The (index, type) of the entry that `item` of the reasoning_details list at `path` belongs to. What is held for
         the list's last entry moves with it if that is the same one, else it is released into `out`, ahead of the item."""
-        new = (item["index"] if type(item.get("index")) is int else None,
+        new = (self.index_of(item.get("index")),
                item["type"] if isinstance(item.get("type"), str) else None)
         old = self.entries.get(path)
         same = old is not None and all(a is None or b is None or a == b for a, b in zip(old, new))
@@ -365,18 +415,20 @@ class _Split:
         entry held for is the list's last one."""
         items = iter(items)
         for step, following in zip(path, path[1:]):
-            if type(step) in (int, tuple):
+            if type(step) in (int, float, tuple, _Pos):
                 fixed = next(items)
                 if type(step) is tuple:
                     found = [x for x in node if isinstance(x, dict)][-1:]
+                elif type(step) is _Pos:
+                    found = [x for x in node[step.n:][:1] if isinstance(x, dict)]
                 else:
-                    found = [x for n, x in enumerate(node) if isinstance(x, dict) and x.get("index", n) == step]
+                    found = [x for n, x in enumerate(node) if isinstance(x, dict) and _Split.index_of(x.get("index")) == step]
                 if not found:
                     found = [dict(fixed)]
                     node.append(found[0])
                 node = found[0]
             else:
-                kind = list if type(following) in (int, tuple) else dict
+                kind = list if type(following) in (int, float, tuple, _Pos) else dict
                 if not isinstance(node.get(step), kind):
                     node[step] = kind()
                 node = node[step]
