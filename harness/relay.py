@@ -347,10 +347,15 @@ class _Split:
 
     @staticmethod
     def index_of(value):
-        """The tool-call index Pi would use: a number (typeof is "number", so 1.0 is 1 and a bool or string is none)."""
-        if type(value) is float and value.is_integer():
-            return int(value)
-        return value if type(value) in (int, float) and value == value else None
+        """The tool-call index Pi would use. Pi keys a Map on a JSON number, which is a double there: 1.0 is 1, integers above
+        2**53 that round to one double are one key, a huge int is Infinity, and a bool, string or null is none. NaN is none too."""
+        if type(value) not in (int, float):
+            return None
+        try:
+            key = float(value)
+        except OverflowError:
+            key = float("inf") if value > 0 else float("-inf")
+        return key if key == key else None
 
     @staticmethod
     def groups(value):
