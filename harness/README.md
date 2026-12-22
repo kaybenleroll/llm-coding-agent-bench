@@ -155,9 +155,10 @@ Every launch of the agent leaves two transcripts beside its record: `r<rung>_rep
 
 A command in the container can write lines into Pi's output, so Pi's events do not decide a run alone. `turns` is the number of requests in the ledger, up to the turn limit. It can exceed Pi's own count only when a command in the container sends requests of its own, since Pi's retries are off. `events_turns` is the number of `turn_start` events Pi's output holds, and `events_mismatch` is true when it exceeds the requests plus the relay's refusals by more than one, or is below the requests. `unverified` names the fields that come from Pi's output (`tool_calls`, `tool_log`, `final_text`, `finish_reason`, `final_calls_tools`, `error`, `events_turns`, `events_skipped`, and `plan` on a worker's record, which is the planner's `final_text`): a command in the container could have forged them. The ledger is not proof either: the agent container shares Pi's user and network, so the relay cannot tell a command's requests from Pi's. A command in the container can still:
 
-- send requests of its own. They count toward `turns`, the cost and the request cap (twice the turn limit); `events_mismatch` flags the extra count;
+- send requests of its own. They count toward `turns`, the cost and the request cap (twice the turn limit); `events_mismatch` can flag the difference from Pi's count, but it is taken from the unverified events, so forged events can hide it;
 - have a request refused, as too large or malformed. Together with an error from Pi, that voids the run;
 - cancel a request, or provoke an error from the endpoint (on endpoints that reject it, a request with a tool message that answers no call can do so). Either can void a run;
+- send a request big enough to draw a context-length error from the endpoint. On endpoints that report it that way, the run is graded `capped` (`context`), against the model, and not voided;
 - on per-request billing, cancel a request before its first chunk, so that its cost is unknown. The relay then refuses Pi's next request, and the run is void.
 
 The real fix is to run commands under a separate user from Pi. That needs host subuid setup and rebuilt images, and is deliberately not done. An honest endpoint fault is voided and run again, which is why a cancelled request still counts as "no whole reply".
