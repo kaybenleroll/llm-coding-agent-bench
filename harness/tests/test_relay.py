@@ -597,17 +597,24 @@ class RedactionTests(RelayBase):
     @staticmethod
     def pi_calls(deltas):
         """The arguments of each tool call Pi builds from the tool_calls of `deltas`: it finds a call by its int index, else
-        by a non-empty id, else starts a new one (openai-completions.ts, Pi v1.10.0)."""
-        calls = []
+        by a non-empty id, else starts a new one. A call takes the first index it sees and no later one; an id always
+        points at the last call it was seen on (ensureToolCallBlock, openai-completions.ts, Pi v1.10.0)."""
+        calls, by_index, by_id = [], {}, {}
         for items in deltas:
             for t in items:
-                index, ident = t.get("index"), t.get("id")
-                hit = [c for c in calls if type(index) is int and c["index"] == index]
-                hit = hit or [c for c in calls if ident and c["id"] == ident]
-                if not hit:
-                    calls.append({"index": index, "id": ident, "args": ""})
-                    hit = calls[-1:]
-                hit[0]["args"] += t.get("function", {}).get("arguments", "")
+                index = t["index"] if type(t.get("index")) is int else None
+                ident = t.get("id")
+                call = by_index.get(index) if index is not None else None
+                call = call or (by_id.get(ident) if ident else None)
+                if call is None:
+                    call = {"index": None, "args": ""}
+                    calls.append(call)
+                if index is not None and call["index"] is None:
+                    call["index"] = index
+                    by_index[index] = call
+                if ident:
+                    by_id[ident] = call
+                call["args"] += t.get("function", {}).get("arguments", "")
         return [c["args"] for c in calls]
 
     def tool_pieces(self, *deltas):
@@ -652,6 +659,23 @@ class RedactionTests(RelayBase):
                 ("held tail, no index", [[p("sk-no", id="a")], [p("t-a-", id="a"), p("real-key", id="a")]])):
             with self.subTest(name):
                 self.check_pieces(*deltas)
+
+    def test_negative_indexes_join_as_indexes_in_pi(self):
+        p = self.piece
+        self.check_pieces([p("sk-no", index=-1), p("t-a-real-key", index=-1)])
+        self.check_pieces([p("sk-no", index=-1)], [p("t-a-", index=-1), p("real-key", index=-1)])
+        steps, _ = RL._Split.groups([p("a", index=-1), p("b", index=-1), p("c")])
+        self.assertEqual(steps[0], steps[1])
+        self.assertEqual(steps[0], -1)
+        self.assertNotEqual(steps[2], -1)
+
+    def test_an_item_joined_by_id_does_not_register_its_index(self):
+        p = self.piece
+        deltas = [[p("sk-no", index=0, id="a"), p("t-a-", index=1, id="a"), p("real-key", index=1)]]
+        got, want = self.tool_pieces(*deltas)
+        self.assertEqual(want, ["sk-not-a-", "real-key"])
+        self.assertEqual(got, want)
+        self.assertEqual(got, ["sk-not-a-", "real-key"])
 
     def test_a_negative_index_does_not_join_a_no_index_item(self):
         p = self.piece

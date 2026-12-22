@@ -276,6 +276,12 @@ def clean_body(body, cfg, role):
     return out
 
 
+@dataclasses.dataclass(frozen=True)
+class _Pos:
+    """The step of a tool-call group with no index: its first position in the list. It never equals an int index."""
+    n: int
+
+
 class _Split:
     """Redacts a key that arrives in pieces. Every string in a delta, but for FIXED_FIELDS and the whole-value fields of reasoning_details, holds back an end that could
     be the start of the key until a later piece settles it; the chunk that finishes a choice releases what is held.
@@ -341,29 +347,29 @@ class _Split:
     @staticmethod
     def groups(value):
         """The step of each dict item of a list delta, and the last position of each step. Items that Pi would join into one
-        call share a step: Pi looks an item up by its int index, else by a non-empty id, else starts a new call. The step is
-        the index of the group's first item that has one, else -1 less its first position, which no index can equal because a
-        negative index is not used: it counts as no index, so the item joins by id or starts a group."""
+        call share a step. Pi looks an item up by its int index (any int, negative too), else by a non-empty id, else starts
+        a call. A call keeps its first index only, and an id is always (re)pointed at the call it was seen on. The step is
+        the index of the call's first item that has one, else a _Pos of its first position, which no index can equal."""
         by_index, by_id, lead, own = {}, {}, {}, {}         # lead: position -> position of its group's first item
         for n, item in enumerate(value):
             if not isinstance(item, dict):
                 continue
             index, ident = item.get("index"), item.get("id")
-            index = index if type(index) is int and index >= 0 else None
+            index = index if type(index) is int else None
             ident = ident if isinstance(ident, str) and ident else None
             g = by_index.get(index) if index is not None else None
             if g is None and ident is not None:
                 g = by_id.get(ident)
             g = n if g is None else g
             lead[n] = g
-            if index is not None:
-                by_index.setdefault(index, g)
-                own.setdefault(g, index)
+            if index is not None and g not in own:
+                by_index[index] = g
+                own[g] = index
             if ident is not None:
-                by_id.setdefault(ident, g)
+                by_id[ident] = g
         steps, ends = {}, {}
         for n, g in lead.items():
-            steps[n] = own.get(g, -1 - g)
+            steps[n] = own.get(g, _Pos(g))
             ends[steps[n]] = n
         return steps, ends
 
@@ -396,12 +402,12 @@ class _Split:
         entry held for is the list's last one."""
         items = iter(items)
         for step, following in zip(path, path[1:]):
-            if type(step) in (int, tuple):
+            if type(step) in (int, tuple, _Pos):
                 fixed = next(items)
                 if type(step) is tuple:
                     found = [x for x in node if isinstance(x, dict)][-1:]
-                elif step < 0:
-                    found = [x for x in node[-1 - step:][:1] if isinstance(x, dict)]
+                elif type(step) is _Pos:
+                    found = [x for x in node[step.n:][:1] if isinstance(x, dict)]
                 else:
                     found = [x for n, x in enumerate(node) if isinstance(x, dict) and x.get("index", n) == step]
                 if not found:
@@ -409,7 +415,7 @@ class _Split:
                     node.append(found[0])
                 node = found[0]
             else:
-                kind = list if type(following) in (int, tuple) else dict
+                kind = list if type(following) in (int, tuple, _Pos) else dict
                 if not isinstance(node.get(step), kind):
                     node[step] = kind()
                 node = node[step]
