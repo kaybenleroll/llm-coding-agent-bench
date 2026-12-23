@@ -90,7 +90,7 @@ The folders `tests/T1` to `tests/T4` hold the test files for `recurrence`, `aggr
 
        "tasks": ["recurrence", "aggregation", "orderbook", "graph"],
        "languages": ["python", "go", "rust", "typescript", "cpp", "java"],
-       "rungs": [0, 1, 2], "repeats": 1
+       "rungs": [0, 1, 2], "repeats": 1,
 
    As one observed example, those 72 attempts with `deepseek/deepseek-v4.1-flash-1214` took about 1 h 50 min and cost about 0.18 USD on OpenRouter. Other models differ widely in both time and cost.
 
