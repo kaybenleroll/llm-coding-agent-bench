@@ -21,6 +21,8 @@ Four tasks, T1 to T4, each with three levels (0, 1, 2) and six languages (Python
 | T3 | `orderbook` | Limit order book |
 | T4 | `graph` | Shortest distances and shortest-path counts |
 
+Agent runs are also in place: `harness/agent_run.py` has the Pi coding agent plan, scout or write the program in a container with no network (see [harness/README.md](harness/README.md#agent-runs)).
+
 The text a model receives is in `tasks/T<n>/SPEC.md`, with a small worked example for each level in `tasks/T<n>/examples/`. More on the harness is in [harness/README.md](harness/README.md).
 
 The published time limits (`tasks/limits.json`), the trusted flags (`tasks/trusted.json`) and the list of test files with a checksum for each (`tasks/tests.json`, 470 files) are in the repository. A combination of task, level and language is marked trusted only if its limit is above the 2 second floor and the slowest run is at most a fifth of the limit. The hidden test files themselves are not in the repository: test version 1 is published as the release `tests-v1`, and each file is checked against the list.
@@ -49,15 +51,15 @@ The folders `tests/T1` to `tests/T4` hold the test files for `recurrence`, `aggr
 
    downloads it into the git-ignored `tests/` folder and refuses a missing, extra or changed file. A run that marks attempts checks the same list first.
 
-3. Time your machine. The limit used is the published limit times a machine factor, and at least 2 seconds.
+3. Time your machine, while it is idle. The limit used is the published limit times a machine factor, and at least 2 seconds.
 
-       harness/tools/time_machine --published SECONDS
+       harness/tools/time_machine
 
-   Pass the factor it prints to `harness/run.py` as `--machine-factor`.
+   It times a small program and divides by the published result (`timing_program_s` in `tasks/limits.json`; `--published SECONDS` overrides it). Pass the `factor` it prints to `harness/run.py` and `harness/agent_run.py` as `--machine-factor`, shown as `FACTOR` below. Without the flag the factor is 1.0, so the published limits apply unscaled. To change it after a run, use a new `--archive`: records made with another factor are refused.
 
 4. Look at what a run would do, with no request sent:
 
-       python3 -I harness/run.py --base-url http://127.0.0.1:8080/v1 --billing free --model NAME --dry-run
+       python3 -I harness/run.py --base-url http://127.0.0.1:8080/v1 --billing free --model NAME --machine-factor FACTOR --dry-run
 
    Or put the endpoint, the models and the run size in a run file (see [harness/README.md](harness/README.md#endpoints-run-files-and-keys)). For a local server, `run.local.json` can be
 
@@ -65,15 +67,15 @@ The folders `tests/T1` to `tests/T4` hold the test files for `recurrence`, `aggr
 
    and then
 
-       python3 -I harness/run.py --run-file run.local.json --dry-run
+       python3 -I harness/run.py --run-file run.local.json --machine-factor FACTOR --dry-run
 
 5. Run it:
 
        python3 -I harness/run.py --base-url http://127.0.0.1:8080/v1 --billing free --model NAME \
            --tasks recurrence,aggregation,orderbook,graph --languages python,go,rust,typescript,cpp,java \
-           --rungs 0,1,2 --repeats 3
+           --rungs 0,1,2 --repeats 3 --machine-factor FACTOR
 
-   With a run file: `python3 -I harness/run.py --run-file run.local.json`. An endpoint with a key needs a key file, never a command line option.
+   With a run file: `python3 -I harness/run.py --run-file run.local.json --machine-factor FACTOR`. An endpoint with a key needs a key file, never a command line option.
 
    The command line says `--rungs`; a rung is a level. One model and one attempt at a time. Nothing is retried: a request that fails is saved as an endpoint error, which is not a failure of the model, and an attempt that already has a record is skipped, so a stopped run can be started again.
 

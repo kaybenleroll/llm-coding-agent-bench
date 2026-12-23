@@ -63,14 +63,18 @@ A key is in `~/.config/llm-coding-agent-bench/keys/NAME`, where `NAME` is 1 to 6
 
 The key is read before any request or write, also for `--dry-run`. `--api-key` no longer exists.
 
+## Machine factor
+
+`run.py` and `agent_run.py` take `--machine-factor`: a limit used is the published limit times the factor, and at least 2 s. To get it, run `tools/time_machine` on an idle machine and take `factor` from what it prints (this machine's timing program result over `timing_program_s` in `../tasks/limits.json`, or over `--published SECONDS`). The default is 1.0, the published limits unscaled. The factor is part of each record's [fingerprint](#records) (not for planner and scout runs, which are not marked), so to change it use a new `--archive`.
+
 ## A run through OpenRouter
 
 1. Make a key on OpenRouter **with a credit limit**. The limit on the key is the backstop for everything the harness's own cap cannot see (below).
 2. Put it in the key file `openrouter` (see [Key files](#key-files): mode 600, in a folder of mode 700).
 3. `cp harness/run.example.json run.local.json`, then set the model, the provider and `budget_usd` in it.
 4. Find the full endpoint slug of the provider: the copy button on the model's page, or the `tag` field of `GET https://openrouter.ai/api/v1/models/{author}/{slug}/endpoints`.
-5. `python3 -I harness/run.py --run-file run.local.json --dry-run`
-6. `python3 -I harness/run.py --run-file run.local.json`
+5. `python3 -I harness/run.py --run-file run.local.json --machine-factor FACTOR --dry-run` (see [Machine factor](#machine-factor))
+6. `python3 -I harness/run.py --run-file run.local.json --machine-factor FACTOR`
 
 An `openrouter` endpoint needs a provider pin for every model. Only that provider is used, with no fallback, and it must support every field sent (`require_parameters`). Each record holds the pin, the name of the provider that served the reply (compare the two yourself; the harness does not), the reply id, the tokens and the cost. No reasoning setting is sent. Account-wide settings (allowed providers, presets, plugins) can affect routing, and `require_parameters` can leave no provider (for example one without `seed`), which shows as a failed warm-up.
 
@@ -90,10 +94,10 @@ A per-token service that reports no cost is not supported. A rented server (bill
 
 `agent_run.py` has the [Pi](https://github.com/earendil-works/pi) coding agent write each program, in a locked-down container where it can read, edit, compile and run. Build the images first (`containers/build`, then `containers/agent/build`; see [../containers/agent/README.md](../containers/agent/README.md)).
 
-    python3 -I harness/agent_run.py --run-file run.local.json --dry-run
-    python3 -I harness/agent_run.py --run-file run.local.json
+    python3 -I harness/agent_run.py --run-file run.local.json --machine-factor FACTOR --dry-run
+    python3 -I harness/agent_run.py --run-file run.local.json --machine-factor FACTOR
 
-Endpoint, models, keys and run size are those of `run.py`, with the same options, apart from `--cap-s` (a `cap_s` in the run file is not used), `--no-warmup` (there is no warm-up) and `--published`. `--archive` defaults to `results-agent/`. The limits are in the `agent` object of the run file; these are the defaults:
+Endpoint, models, keys and run size are those of `run.py`, with the same options, apart from `--cap-s` (a `cap_s` in the run file is not used) and `--no-warmup` (there is no warm-up). `--archive` defaults to `results-agent/`. The limits are in the `agent` object of the run file; these are the defaults:
 
     "agent": {"context_window": 128000, "command_s": 120, "disk_mb": 512, "roles": {"worker": {"turns": 100, "wall_s": 3600}, "planner": {"turns": 20, "wall_s": 600}, "scout": {"turns": 20, "wall_s": 900}}}
 
@@ -113,7 +117,7 @@ A run is of one role. The model is the run's model (`--model`, or `models` of th
 
 A worker runs alone, or with `--planner NAME`, which gives it the plan of that model (it may be the worker's own):
 
-    python3 -I harness/agent_run.py --run-file run.local.json --planner NAME
+    python3 -I harness/agent_run.py --run-file run.local.json --machine-factor FACTOR --planner NAME
 
 For each worker run the planner record of the same task, language, level and repeat is used. It is made first if it is missing, and one record serves every worker that asks for it. A planner record is refused (exit 2) if it is corrupt, is not of that attempt, or was made with other settings; its URL, provider pin, kernel and WSL version may differ, so a planner on another endpoint is run first, by its own invocation with `--role planner`. An `openrouter` planner that has to be run needs a pin: its own if it is among the run file's `models`, else the run file's `provider`. Under `--planner` this holds with `--model` too, and a planner that is also the worker uses the worker's pin. A planner pin on an endpoint of another kind is refused (exit 2). `--role planner --model NAME` instead follows the [`--model` rule](#precedence) and pins to the top-level `provider`, so its records can be refused as differing in `provider` next to those made by `--planner`, and `--planner` reusing them does not check the provider. To keep one pin, run `--role planner` without `--model`: it takes each model's own pin from `models`. If the planner's run is void, the worker is not run; `--rerun-void` runs the planner again.
 
