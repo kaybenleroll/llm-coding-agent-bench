@@ -51,11 +51,13 @@ The folders `tests/T1` to `tests/T4` hold the test files for `recurrence`, `aggr
 
    downloads it into the git-ignored `tests/` folder and refuses a missing, extra or changed file. A run that marks attempts checks the same list first.
 
-3. Time your machine, while it is idle. The limit used is the published limit times a machine factor, and at least 2 seconds.
+3. Time your machine. Stop other work first, and keep the machine idle during the run too. The limit used is the published limit times a machine factor, and at least 2 seconds.
 
        harness/tools/time_machine
 
    It times a small program and divides by the published result (`timing_program_s` in `tasks/limits.json`; `--published SECONDS` overrides it). Pass the `factor` it prints to `harness/run.py` and `harness/agent_run.py` as `--machine-factor`, shown as `FACTOR` below. Without the flag the factor is 1.0, so the published limits apply unscaled. To change it after a run, use a new `--archive`: records made with another factor are refused.
+
+   If two timings differ by more than about 3%, find what is using the machine and time it again. Use one factor for all the runs you intend to compare.
 
 4. Look at what a run would do, with no request sent:
 
@@ -79,7 +81,27 @@ The folders `tests/T1` to `tests/T4` hold the test files for `recurrence`, `aggr
 
    The command line says `--rungs`; a rung is a level. One model and one attempt at a time. Nothing is retried: a request that fails is saved as an endpoint error, which is not a failure of the model, and an attempt that already has a record is skipped, so a stopped run can be started again.
 
-   **A run through OpenRouter** costs money. Make a key with a credit limit (the backstop for what the harness cannot count), put it in the key file `~/.config/llm-coding-agent-bench/keys/openrouter` (mode 600, folder mode 700), copy `harness/run.example.json` to `run.local.json` and set the model, the full provider slug (the copy button on the model's page, or the `tag` field of `GET https://openrouter.ai/api/v1/models/{author}/{slug}/endpoints`) and `budget_usd`, run with `--dry-run`, then run. An endpoint that bills per request cannot be run without a budget cap; the cap may overshoot by one request. The run ends with exit 6 if a request is held back because recorded spend has reached the cap, or if a cost cannot be found. If the last request of the matrix crosses the cap, the run exits 0, so exit 0 does not by itself mean that spend is within the cap; a later run that needs a request exits 6. A fresh `--archive` starts the cap's total again from zero. Details, and what the cap does not cover, are in [harness/README.md](harness/README.md#a-run-through-openrouter).
+   **A run through OpenRouter** costs money. Make a key with a credit limit (the backstop for what the harness cannot count), put it in the key file `~/.config/llm-coding-agent-bench/keys/openrouter` (mode 600, folder mode 700), copy `harness/run.example.json` to `run.local.json` and set the model, the full provider slug (the copy button on the model's page, or the `tag` field of `GET https://openrouter.ai/api/v1/models/{author}/{slug}/endpoints`) and `budget_usd`. Then look, and run:
+
+       python3 -I harness/run.py --run-file run.local.json --machine-factor FACTOR --dry-run
+       python3 -I harness/run.py --run-file run.local.json --machine-factor FACTOR
+
+   The example file runs only T1, Python, level 0, once. To run every task, level and language, set these fields in `run.local.json` (`repeats` is the number of attempts at each combination; 1 here gives 72 attempts):
+
+       "tasks": ["recurrence", "aggregation", "orderbook", "graph"],
+       "languages": ["python", "go", "rust", "typescript", "cpp", "java"],
+       "rungs": [0, 1, 2], "repeats": 1
+
+   As one observed example, those 72 attempts with `deepseek/deepseek-v4.1-flash-1214` took about 1 h 50 min and cost about 0.18 USD on OpenRouter. Other models differ widely in both time and cost.
+
+   An endpoint that bills per request cannot be run without a budget cap; the cap may overshoot by one request. The run ends with exit 6 if a request is held back because recorded spend has reached the cap, or if a cost cannot be found. If the last request of the matrix crosses the cap, the run exits 0, so exit 0 does not by itself mean that spend is within the cap; a later run that needs a request exits 6. A fresh `--archive` starts the cap's total again from zero. Details, and what the cap does not cover, are in [harness/README.md](harness/README.md#a-run-through-openrouter).
+
+   **To check progress**, count the saved records and grades from the repository root (with `--archive DIR`, use `DIR` in place of `results`):
+
+       find results -name 'r*_rep*.json' ! -name '*.grade.json' | wc -l
+       find results -name 'r*_rep*.grade.json' | wc -l
+
+   This counts every model in the folder. The dry run prints the number of attempts in the run. If you send the output to a file, it arrives there in blocks and lags behind; `python3 -I -u` writes each line at once.
 
 6. Read the results. Each attempt is saved under `results/<model>/<task>/<language>/` as `r<level>_rep<n>.json` (the request, the answer and the extracted program) and `r<level>_rep<n>.grade.json` (the marking, with the share of tests passed in each group of test files). Each record is sealed with a checksum and saved with the versions it was made with. `python3 -I harness/tools/report` prints a comparison of the models in `results/` (see [harness/README.md](harness/README.md#report)).
 
