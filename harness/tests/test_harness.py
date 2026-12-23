@@ -4,6 +4,8 @@ current container version (containers/build python); it is skipped otherwise."""
 import contextlib
 import functools
 import http.client
+import importlib.machinery
+import importlib.util
 import io
 import json
 import os
@@ -820,6 +822,54 @@ class RunFileTests(ConfigBase):
             self.refused(s, self.start(self.write("run.local.json", {"models": ["m"]})))
             self.refused(s, self.start(self.write("run.local.json", {"endpoint": "mock"})))
             self.refused(s, self.start(self.run_file("zqvalue")), hidden=("zqvalue",))
+
+
+class TimeMachineTests(unittest.TestCase):
+    """tools/time_machine with the measurement faked: where the published result comes from."""
+
+    def setUp(self):
+        path = os.path.join(HARNESS, "tools", "time_machine")
+        loader = importlib.machinery.SourceFileLoader("time_machine_tool", path)
+        self.tool = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+        with mock.patch.object(sys, "path", list(sys.path)), mock.patch.object(sys, "dont_write_bytecode", True):
+            loader.exec_module(self.tool)
+
+    def run_tool(self, *args):
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(self.tool.timing, "time_this_machine", return_value={"result_s": 3.0}) as timed, \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            status = self.tool.main(list(args))
+        return status, out.getvalue(), err.getvalue(), timed.called
+
+    def test_the_published_result_comes_from_the_limits_file(self):
+        with open(os.path.join(P.REPO, "tasks", "limits.json"), encoding="utf-8") as fh:
+            published = json.load(fh)["timing_program_s"]
+        status, out, err, _ = self.run_tool()
+        self.assertEqual(status, 0, err)
+        self.assertEqual(json.loads(out), {"result_s": 3.0, "published_s": published,
+                                           "factor": round(3.0 / published, 6)})
+
+    def test_the_flag_overrides_the_limits_file(self):
+        with mock.patch.object(self.tool, "LIMITS_PATH", os.path.join(WORK, "no-such-limits.json")):
+            status, out, err, _ = self.run_tool("--published", "2")
+        self.assertEqual(status, 0, err)
+        self.assertEqual(json.loads(out), {"result_s": 3.0, "published_s": 2.0, "factor": 1.5})
+
+    def test_a_missing_or_unreadable_limits_file_is_an_error(self):
+        os.makedirs(WORK, exist_ok=True)
+        path = os.path.join(WORK, "time-machine-limits.json")
+        table = '"limits": {"t": {"0": {"python": 2.0}}}'
+        for content in (None, "{", "{%s}" % table, '{"timing_program_s": 0, %s}' % table):
+            with self.subTest(content=content):
+                if os.path.exists(path):
+                    os.remove(path)
+                if content is not None:
+                    with open(path, "w", encoding="utf-8") as fh:
+                        fh.write(content)
+                with mock.patch.object(self.tool, "LIMITS_PATH", path):
+                    status, out, err, timed = self.run_tool()
+                self.assertEqual((status, out, timed), (2, "", False))
+                self.assertIn("cannot read the published result (or give --published)", err)
 
 
 class CommittedConfigTests(unittest.TestCase):

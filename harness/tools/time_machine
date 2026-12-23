@@ -3,9 +3,10 @@
 
     harness/tools/time_machine [--published SECONDS] [--repeats 5]
 
-Prints the result as JSON. With --published, the timing result published with
-the limits, it also prints the machine factor: a limit used here is the
-published limit times the factor, and at least 2 seconds.
+Prints the result as JSON, with the machine factor: this result over the one
+published with the limits (timing_program_s in tasks/limits.json, or
+--published). A limit used here is the published limit times the factor, and
+at least 2 seconds.
 Needs the cpp image (containers/build cpp). Run it on an idle machine.
 Exit status: 0 done, 2 it could not be measured.
 """
@@ -18,22 +19,39 @@ from pathlib import Path
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import limits  # noqa: E402
 import timing  # noqa: E402
+
+LIMITS_PATH = Path(__file__).resolve().parents[2] / "tasks" / "limits.json"
+
+
+def published_result(path):
+    """The timing program result published in the limits file."""
+    value = limits.load(path).get("timing_program_s")
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not value > 0:
+        raise ValueError(f"{path}: timing_program_s must be a number above 0")
+    return float(value)
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.split("\n", 1)[0])
-    parser.add_argument("--published", type=float, help="published timing result in seconds")
+    parser.add_argument("--published", type=float, help="published timing result in seconds (default: from tasks/limits.json)")
     parser.add_argument("--repeats", type=int, default=5)
     parser.add_argument("--work-dir", help="where to put temporary files")
     args = parser.parse_args(argv)
     if args.repeats < 1 or (args.published is not None and not args.published > 0):
         parser.error("--repeats and --published must be above 0")
+    published = args.published
+    if published is None:           # read first: a bad file must not cost a measurement
+        try:
+            published = published_result(LIMITS_PATH)
+        except (OSError, ValueError) as exc:
+            print(f"time_machine: cannot read the published result (or give --published): {exc}", file=sys.stderr)
+            return 2
     try:
         result = timing.time_this_machine(repeats=args.repeats, work_dir=args.work_dir)
-        if args.published is not None:
-            result["published_s"] = args.published
-            result["factor"] = round(timing.machine_factor(result["result_s"], args.published), 6)
+        result["published_s"] = published
+        result["factor"] = round(timing.machine_factor(result["result_s"], published), 6)
     except (timing.MeasureError, OSError, ValueError, subprocess.CalledProcessError) as exc:
         print(f"time_machine: {exc}", file=sys.stderr)
         return 2

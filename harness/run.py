@@ -551,7 +551,7 @@ def parse_args(argv):
     ap.add_argument("--sandbox-cpus", type=float, default=None)
     ap.add_argument("--limits-json", default=DEFAULT_LIMITS, help="the published limits: task, level, language (harness/limits.py)")
     ap.add_argument("--machine-factor", type=float, default=1.0,
-                    help="this machine's timing program result / the published one (harness/tools/time_machine --published); "
+                    help="this machine's timing program result / the published one (harness/tools/time_machine); "
                          "limit used = published limit x factor, at least 2 s; saved with every grade")
     ap.add_argument("--tests-list", default=None,
                     help="file list of the test files, checked before the first attempt (default with the shipped task registry: "
