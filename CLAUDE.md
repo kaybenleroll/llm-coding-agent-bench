@@ -4,10 +4,12 @@ Rules for autonomous work in this repo. Claude Code builds the benchmark. Runnin
 
 ## Scope
 
-- Work only inside this repo. Touch nothing outside it and nothing in global config.
+- One session may work on this repo and the companion private repo checked out beside this one, and may read and write both. Touch nothing outside these two and nothing in global config.
 - `.scratch/` is a private scratch folder, never committed. Put temporary files there.
 - Everything runs on one machine. The private word list and the leave-out list stay local.
 - Generators live only in the private repo. Do not add generator, oracle or old-solution code here.
+- Generator, oracle and old-solution code or content never goes into this repo, including its commit messages, PR text, issues and any `.scratch/` file that gets published. This rule replaces the old separation of the two repos into separate sessions as the guard.
+- Tell a subagent working on a public-only task not to read the private repo.
 
 ## Never
 
@@ -61,6 +63,8 @@ An autonomous run may merge a PR without asking, but only after ALL of these pas
 
 Any finding stops the merge. A gate that fails, is skipped or is unavailable also means no merge: do not merge until it passes.
 
+This merge rule covers this repo only. Merges in the companion private repo are the maintainer's decision. Each repo gets its own branch and PR.
+
 ## Stop and report
 
 Stop when:
@@ -69,7 +73,7 @@ Stop when:
 - any leak hit;
 - a podman or sudo problem (the maintainer runs the podman fix script once);
 - a design change the plan does not settle, for example a limit that breaks the 2 s floor or the gap-of-16 rule;
-- anything that would touch something outside this repo or global config;
+- anything that would touch something outside this repo and the companion private repo, or global config;
 - the step that deletes the old benchmark (it needs the maintainer's own yes).
 
 ## Caps
