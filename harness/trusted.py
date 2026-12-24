@@ -5,7 +5,8 @@ One file, tasks/trusted.json, keyed like the limits: task, then level, then lang
 
     {"trusted": {"aggregation": {"0": {"python": "no", "go": "no"}}}}
 
-A combination that is not in the file is "no". The value is saved in every attempt record, so a result can be read
+A combination that is not in the file is "no", except for a task that asks questions: its marking compares text and
+runs nothing, so it is "yes" unless the file says "no". The value is saved in every attempt record, so a result can be read
 with or without the trusted combinations. Nothing here changes how an attempt is run or marked.
 """
 import json
@@ -39,6 +40,6 @@ def load(path):
     return out
 
 
-def flag(table, task, level, language):
-    """"yes" or "no"; a combination that is not in the table is "no"."""
-    return table.get(task, {}).get(level, {}).get(language, NO)
+def flag(table, task, level, language, default=NO):
+    """"yes" or "no"; a combination that is not in the table is `default`."""
+    return table.get(task, {}).get(level, {}).get(language, default)

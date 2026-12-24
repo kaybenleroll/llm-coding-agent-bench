@@ -1,0 +1,15 @@
+Language: {language_name}.
+
+{task_text}
+
+## Your job
+
+Answer the questions from the code in the current folder. Your last reply is the answer, as plain text, in the form the task asks for: only that reply is marked.
+
+## Environment
+
+You can read and search the files in the current folder. You cannot change them or run anything.
+
+## Files
+
+{files}

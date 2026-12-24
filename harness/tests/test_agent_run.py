@@ -40,6 +40,8 @@ from mock_server import MockServer   # noqa: E402
 
 WORK = os.path.join(P.REPO, ".scratch", "agent-run-tests")
 TINY = os.path.join(HERE, "tiny_task")
+ASKS = os.path.join(HERE, "tiny_questions")      # a made-up task that asks questions
+ANSWERS = "1: 4\n2: pot\n3: rooibos, assam\n4: assam\n"
 CONTEXT_ERROR = {"error": {"message": "This model's maximum context length is 10 tokens"}}
 
 
@@ -1451,6 +1453,117 @@ class StartingGradeTests(StartingCodeBase):
         self.assertEqual((read_bytes(path), len(self.mock.requests)), (record, sent))
 
 
+class QuestionTests(RoleBase):
+    """A task of kind "questions": the scout run is marked, as text, and calls to tools it was not offered fail it."""
+
+    def run_main(self, *extra, agent=None, tasks="tiny_questions"):
+        argv = ["--base-url", self.mock.base_url, "--billing", "free", "--model", "m/1", "--tasks", tasks,
+                "--tasks-file", os.path.join(ASKS, "tasks.json"), "--tests-list", os.path.join(ASKS, "tests.json"),
+                "--languages", "python", "--repeats", "1", "--archive", self.archive]
+        if agent is not None:
+            path = os.path.join(self.dir, "run.local.json")
+            with open(path, "w") as fh:
+                json.dump({"agent": agent}, fh)
+            argv += ["--run-file", path]
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+            code = AR.main(argv + list(extra))
+        return code, out.getvalue()
+
+    def scout(self, *extra, **kw):
+        return self.ran("--role", "scout", *extra, **kw)
+
+    def cell(self, archive=None, suffix=".json"):
+        return os.path.join(archive or self.archive, "scout__m_1", "tiny_questions", "python", "r0_rep1" + suffix)
+
+    def rec(self, archive=None):
+        return A.load_verified(self.cell(archive))
+
+    def graded_as(self, archive=None):
+        return A.load_verified(self.cell(archive, ".grade.json"))
+
+    def test_the_scout_gets_the_files_and_its_reply_is_marked(self):
+        self.mock.script = [call("ls", path="."), call("read", path="../../nowhere"), says(ANSWERS)]
+        out = self.scout(agent={"roles": {"scout": {"turns": 40}}})
+        self.assertIn("grade graded pass", out)
+        rec, grade = self.rec(), self.graded_as()
+        self.assertEqual((rec["role"], rec["task_kind"], rec["template"], rec["code"], rec["extraction"]),
+                         ("scout", "questions", "scout_questions_v1", None, None))
+        self.assertEqual((rec["limits"]["turns"], rec["tools"], rec["trusted"]),
+                         (40, ["read", "grep", "find", "ls"], "yes"))
+        self.assertEqual((rec["forbidden_tool_calls"], rec["tool_calls"]), (0, 2))     # outside the folder: not a fail
+        self.assertIn("forbidden_tool_calls", rec["unverified"])
+        self.assertEqual(sorted(rec["code_files"]), ["main.py", "shop/pot.py"])
+        self.assertEqual((rec["fingerprint"]["test_version"], rec["fingerprint"]["limits_sha256"],
+                          rec["fingerprint"]["machine_factor"]), ("tiny-q1", None, None))
+        self.assertEqual((grade["correct"], grade["format_failures"], grade["passed"]), (4, 0, True))
+        self.assertEqual(self.graded, [])                               # nothing was compiled or run
+        work = os.path.join(self.archive, ".work", rec["attempt_id"], "work")
+        found = sorted(os.path.relpath(os.path.join(root, name), work).replace(os.sep, "/")
+                       for root, _, names in os.walk(work) for name in names)
+        self.assertEqual(found, ["TASK.md", "main.py", "shop/pot.py"])
+        prompt = rec["prompt"]
+        self.assertIn("read and search the files", prompt)
+        self.assertIn("- `shop/pot.py`", prompt)
+        for word in ("Toolchain", "toolchain", "build", "program", "code block", "from shop.pot"):
+            self.assertNotIn(word, prompt)
+        folder_of_cell = os.path.dirname(self.cell())
+        transcripts = b"".join(unzipped(p) for p in glob.glob(os.path.join(folder_of_cell, "*.gz")))
+        for text in (prompt.encode(), transcripts, read_bytes(self.cell())):
+            self.assertNotIn(b'r0_count_00', text)
+        os.unlink(self.cell(suffix=".grade.json"))
+        self.assertIn("grade-only graded", self.scout(agent={"roles": {"scout": {"turns": 40}}}))
+        self.assertIn("skip (record exists)", self.scout(agent={"roles": {"scout": {"turns": 40}}}))
+
+    def test_a_call_to_a_tool_that_was_not_offered_is_recorded_and_fails_the_run(self):
+        self.mock.script = [call("bash", command="ls"), call("Read", path="main.py"), call("grep", pattern="x"),
+                            says(ANSWERS)]
+        self.assertIn("grade graded fail", self.scout())
+        rec, grade = self.rec(), self.graded_as()
+        self.assertEqual(rec["forbidden_tool_calls"], 2)
+        self.assertEqual([t["name"] for t in rec["tool_log"]], ["bash", "Read", "grep"])
+        self.assertEqual((grade["correct"], grade["forbidden_attempts"], grade["passed"]), (4, 2, False))
+
+    def test_a_run_without_a_complete_reply_has_a_format_failure_for_every_question(self):
+        cases = (("capped", [call("ls", path="."), says(ANSWERS)], {"roles": {"scout": {"turns": 1}}}),
+                 ("agent-crash", [dict(call("crash"), content=ANSWERS)], None))
+        for number, (outcome, script, agent) in enumerate(cases):
+            with self.subTest(outcome):
+                archive = os.path.join(self.dir, str(number))
+                self.mock.script = list(script)
+                self.scout("--archive", archive, agent=agent)
+                self.assertEqual(self.rec(archive)["outcome"], outcome)
+                grade = self.graded_as(archive)
+                self.assertEqual((grade["correct"], grade["format_failures"], grade["passed"]), (0, 4, False))
+
+    def test_only_the_scout_takes_a_task_that_asks_questions(self):
+        for extra in ((), ("--role", "planner"), ("--planner", "p/1")):
+            with self.subTest(extra=extra):
+                out = self.ran(*extra, status=2)
+                self.assertIn("run it with --role scout", out)
+        self.assertEqual(self.mock.requests, [])
+
+    def test_the_report_puts_scout_and_single_reply_side_by_side(self):
+        self.mock.script = [call("bash", command="ls"), says("1: 4\n2: pot\n3: x y,\n"), says("1: 4\n")]
+        self.scout()
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(R.main(["--base-url", self.mock.base_url, "--billing", "free", "--model", "m/1", "--tasks",
+                                     "tiny_questions", "--tasks-file", os.path.join(ASKS, "tasks.json"),
+                                     "--tests-list", os.path.join(ASKS, "tests.json"), "--languages", "python",
+                                     "--repeats", "1", "--archive", self.archive, "--no-warmup"]), 0)
+        done = subprocess.run([os.path.join(HARNESS, "tools", "report"), self.archive], capture_output=True, text=True)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        out = done.stdout
+        self.assertNotIn("No marked runs", out)
+        self.assertNotIn("Planner and scout runs", out)
+        self.assertNotIn("Settings differ", out)
+        row = "| tiny_questions | m/1 | %s | 1 | %s | %s | %d | %d | 0 | 0 | 0 |"
+        self.assertIn(row % ("scout", "0/1 0.0%", "2/4 50.0%", 2, 1), out)
+        self.assertIn(row % ("single-reply", "0/1 0.0%", "1/4 25.0%", 3, 0), out)
+        self.assertIn("| names | tiny_questions | m/1 | scout | 0/2 0.0% |", out)
+        self.assertIn("| count | tiny_questions | m/1 | single-reply | 1/1 100.0% |", out)
+
+
 class DecideTests(unittest.TestCase):
     """The order of the rules, where several hold."""
 
@@ -1550,6 +1663,53 @@ class EventTests(unittest.TestCase):
                                  (1, 3, ("error", "e", "old", True)))
                 events.feed(line("message_end", role("assistant")))
                 self.assertEqual((events.events_skipped, last(events)), (4, (None, None, "", False)))
+
+
+class ForbiddenCallTests(unittest.TestCase):
+    """What Events counts as a call to a tool that was not offered."""
+
+    @staticmethod
+    def events(*lines):
+        events = AR.Events(("read", "ls"))
+        for line in lines:
+            events.feed(line if isinstance(line, bytes) else (json.dumps(line) + "\n").encode())
+        return events
+
+    @staticmethod
+    def start(**fields):
+        return dict({"type": "tool_execution_start", "toolCallId": "c", "args": {}}, **fields)
+
+    @staticmethod
+    def reply(*names):
+        return {"type": "message_end", "message": {"role": "assistant", "content": [
+            {"type": "toolCall", "id": "c", "name": n} for n in names]}}
+
+    def test_names_that_are_not_offered_or_cannot_be_read(self):
+        self.assertEqual(self.events(self.start(toolName="read"), self.reply("ls", "read")).forbidden, 0)
+        for fields in ({}, {"toolName": None}, {"toolName": 3}, {"toolName": ["read"]}, {"toolName": "read "}):
+            with self.subTest(fields=fields):
+                self.assertEqual(self.events(self.start(**fields)).forbidden, 1)
+        deep = b'{"type":"tool_execution_start","args":' + b"[" * 500000 + b"]" * 500000 + b"}\n"
+        self.assertEqual(self.events(deep).forbidden, 1)
+        self.assertEqual(self.events(b'{"type":"tool_execution_start","toolName":"read\xff"}\n').forbidden, 1)
+
+    def test_a_call_is_counted_once_whether_it_was_asked_for_started_or_both(self):
+        self.assertEqual(self.events(self.reply("bash", "bash"), self.start(toolName="bash"),
+                                     self.start(toolName="bash")).forbidden, 2)
+        self.assertEqual(self.events(self.reply("bash")).forbidden, 1)                  # asked for, never started
+        self.assertEqual(self.events(self.start(toolName="bash")).forbidden, 1)         # the reply was not seen
+
+    def test_a_line_too_long_to_keep_is_not_taken_as_allowed(self):
+        long = json.dumps(self.start(toolName="read", args={"x": "y" * 500})).encode() + b"\n"
+        reply = b'{"type":"message_end","message":{"role":"assistant","content":"' + b"y" * 500 + b'"}}\n'
+        out = queue.Queue()
+        with mock.patch.object(AR, "EVENT_LINE", 200):
+            AR._read_lines(io.BytesIO(long + reply + b"z" * 500), out)
+        events = AR.Events(("read",))
+        events.final_text = "an earlier reply"
+        for line in iter(out.get, None):
+            events.feed(line)
+        self.assertEqual((events.forbidden, events.tool_calls, events.events_skipped, events.final_text), (1, 1, 2, ""))
 
 
 class FileTests(unittest.TestCase):

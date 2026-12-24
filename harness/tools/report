@@ -6,6 +6,7 @@
 RESULTS_DIR is the --archive of run.py (default results/ in the repository). The report is Markdown on stdout; see
 harness/README.md for what counts. The archive of agent_run.py (results-agent/) is read the same way, one row for each
 role and model (and planner, for a worker with a plan); planner and scout runs are not marked and have their own table.
+Runs of tasks that ask questions have their own section, with scout and single-reply runs side by side.
 Exit status: 0 report printed, 2 bad folder, no records or a corrupt record.
 """
 
@@ -62,15 +63,17 @@ def read_attempt(path):
     try:
         a = {"rec": rec, "name": row_name(rec), "cell": (rec["task"], rec["rung"], rec["language"], rec["repeat"]),
              "status": "not graded", "passed": False, "share": 0.0, "no_code": False, "grader_version": None,
-             "tests": None}
+             "tests": None, "asked": rec.get("task_kind") == "questions", "marks": None}
         if rec["outcome"] == R.ENDPOINT_ERROR:
             a["status"] = "endpoint error"
         elif grade.get("attempt_record_sha256") != rec[A.CHECKSUM_FIELD]:
             pass                    # no grade, or the grade of another record
         elif grade["status"] == "graded":
             summary = grade["summary"]
-            a.update(status="counted", passed=bool(grade["all_pass"]), share=summary["pass"] / summary["total"],
+            a.update(status="counted", passed=bool(R.passed(grade)), share=summary["pass"] / summary["total"],
                      grader_version=summary["grader_version"])
+            if a["asked"]:
+                a["marks"] = {k: grade[k] for k in ("correct", "total", "format_failures", "forbidden_attempts")}
             if "tests" in grade:
                 a["tests"] = {t["test"]: t["status"] == "pass" for t in grade["tests"]}
         elif grade["status"] == "not-graded" and grade["reason"].startswith("extraction-"):
@@ -384,7 +387,72 @@ def settings_lines(models, host=False):
     return lines
 
 
-def report(label, rows):
+def mode_of(a):
+    return a["rec"]["role"] if a["rec"].get("kind") == AGENT_KIND else "single-reply"
+
+
+def split(rows):
+    """(the rows of the runs of programs, the rows of the runs of tasks that ask questions). A model's warm-ups stay
+    with its program runs, if it has any."""
+    programs, asked = {}, {}
+    for name, m in rows.items():
+        mine = {cell: a for cell, a in m["attempts"].items() if a["asked"]}
+        rest = {cell: a for cell, a in m["attempts"].items() if not a["asked"]}
+        if mine:
+            asked[name] = {"attempts": mine, "warmups": [] if rest else m["warmups"]}
+        if rest or not mine:
+            programs[name] = {"attempts": rest, "warmups": m["warmups"]}
+    return programs, asked
+
+
+def questions_section(asked):
+    """The section on the tasks that ask questions; no line if there is no run of one."""
+    if not asked:
+        return []
+    by, grid, warmups = {}, {}, {}      # by: (task, model, mode) -> attempts
+    for m in asked.values():
+        for cell, a in m["attempts"].items():
+            by.setdefault((cell[0], a["rec"]["model"], mode_of(a)), []).append(a)
+            grid.setdefault(cell[0], set()).add(cell[1:])
+        for rec in m["warmups"]:
+            warmups.setdefault(rec["model"], []).append(rec)
+    rows, kinds = [], {}
+    for key in sorted(by):
+        attempts = by[key]
+        counted = counted_of(attempts)
+        marks = [a["marks"] for a in counted]
+        n = len(counted)
+        spent = [a["rec"] for a in attempts if a["status"] != "counted"]
+        if key[2] == "single-reply":
+            spent += warmups.pop(key[1], [])
+        rows.append([*key, fraction(n, len(grid[key[0]])), of_total(sum(a["passed"] for a in counted), n),
+                     of_total(sum(m["correct"] for m in marks), sum(m["total"] for m in marks)),
+                     str(sum(m["format_failures"] for m in marks)) if n else "-",
+                     str(sum(m["forbidden_attempts"] for m in marks)) if n else "-",
+                     str(sum(bool(a["rec"].get("capped")) for a in counted)),
+                     str(sum(a["status"] == "endpoint error" for a in attempts)),
+                     str(sum(a["status"] == "not graded" for a in attempts)),
+                     *time_texts([a["rec"]["wall_s"] for a in counted]),
+                     cost_text([a["rec"] for a in counted]), cost_text(spent)])
+        for a in counted:
+            for test, right in a["tests"].items():
+                kinds.setdefault((R.G.group_of(test),) + key, []).append(right)
+    lines = ["", "## Code questions"]
+    lines += table("By model and mode", ["task", "model", "mode", "runs", "passed", "questions right",
+                                         "format failures", "forbidden attempts", "capped", "endpoint error",
+                                         "not graded", "median s", "total s", "cost", "other spend"], rows, "###")
+    if kinds:
+        lines += table("By kind of question", ["kind", "task", "model", "mode", "questions right"],
+                       [[*key, of_total(sum(got), len(got))] for key, got in sorted(kinds.items())], "###")
+    for mode in sorted({key[2] for key in by}):     # the two modes differ by design, so each is compared with itself
+        same = {name: {"attempts": {c: a for c, a in m["attempts"].items() if mode_of(a) == mode}}
+                for name, m in asked.items()}
+        lines += [x for line in settings_lines({n: m for n, m in same.items() if m["attempts"]}) for x in ("", line)]
+    return lines
+
+
+def report(label, every):
+    rows, asked = split(every)
     others = {name: m for name, m in rows.items() if role_of(m)}
     models = {name: m for name, m in rows.items() if name not in others}
     tail = []
@@ -393,9 +461,11 @@ def report(label, rows):
                  for x in ("", line)]
     if others:
         tail += unmarked(others)
-    machine = [x for line in settings_lines(rows, host=True) for x in ("", line)]
+    machine = [x for line in settings_lines(every, host=True) for x in ("", line)]
+    questions = questions_section(asked)
     if not models:
-        return "\n".join(["Results: %s   No marked runs." % label] + machine + tail)
+        head = "Results: %s" % label + ("" if asked else "   No marked runs.")
+        return "\n".join([head] + machine + questions + tail)
     attempts = [a for m in models.values() for a in m["attempts"].values()]
     tasks, levels, languages, repeats = (sorted({a["cell"][i] for a in attempts}) for i in range(4))
     grid = set(itertools.product(tasks, levels, languages, repeats))
@@ -426,7 +496,7 @@ def report(label, rows):
     lines += grouped("By task and level", "task, level", lambda cell: cell[:2], lambda g: "%s %s" % g)
     lines += grouped("By language", "language", lambda cell: cell[2], str)
     lines += by_test_group(models)
-    return "\n".join(lines + tail + starting_code(models, grid))
+    return "\n".join(lines + questions + tail + starting_code(models, grid))
 
 
 def main(argv=None):

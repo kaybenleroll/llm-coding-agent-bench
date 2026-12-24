@@ -1,0 +1,11 @@
+Language: {language_name}.
+
+{task_text}
+
+## The code
+
+{code}
+
+## Your reply
+
+No tools are offered and nothing can be run. Answer from the code above, as plain text, in the form the task asks for.

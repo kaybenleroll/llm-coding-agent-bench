@@ -15,6 +15,9 @@ not a failure of the model.
 A record also holds a fingerprint of the endpoint and settings; a resume over a record made with others is refused, and
 so is one over a marking made on test files that are no longer the same.
 
+A task that asks questions (README.md, "Code questions") has no program: its reply is marked as text, and nothing is
+compiled or run.
+
 Before the first request, the starting program of a task with starting code is marked: the tests it does not pass have
 to be those the task lists.
 
@@ -41,6 +44,7 @@ import tempfile
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import answers as AN     # noqa: E402
 import archive as A      # noqa: E402
 import client as C       # noqa: E402
 import config as CF      # noqa: E402
@@ -123,6 +127,21 @@ def check_fails(cfg, tasks):
             for rung in cfg.rungs:
                 if rung in marked and not marked[rung].intersection(listed):
                     raise ValueError("%s has no test that level %d is marked on" % (where, rung))
+
+
+def check_expected(tasks, names):
+    """ValueError unless the expected answers of every selected task that asks questions can be read."""
+    for name in names:
+        if P.is_questions(tasks[name]):
+            try:
+                AN.load_expected(tasks[name]["tests_dir"])
+            except ValueError as exc:
+                raise ValueError("task %s: %s" % (name, exc)) from None
+
+
+def passed(grade):
+    """Whether a "graded" grade is a pass: every test of a program; for questions, what answers.mark says."""
+    return grade["passed"] if grade.get("kind") == "questions" else grade["all_pass"]
 
 
 def start_grade(tcfg, language, rung, code, tests):
@@ -242,6 +261,7 @@ def write_grade(rec_path, record, grade):
     return grade
 
 
+CONTAINER_FIELDS = ("limits_sha256", "container_version", "machine_factor")    # of marking that runs a program
 HOST_FIELDS = ("kernel", "wsl_version")   # a change in either can change the machine's speed, so the machine factor
 
 
@@ -313,6 +333,8 @@ def attempt_request(cfg, tcfg, model, language, rung, repeat, versions):
     Without a task (tcfg None) there is no prompt (None) and no test version; the rest is as it would be sent.
     """
     seed = cfg.seed_base + repeat
+    if P.is_questions(tcfg):        # nothing runs, so neither the limits nor the containers are part of the result
+        versions = dict(versions, **dict.fromkeys(CONTAINER_FIELDS))
     pr = P.build_prompt(tcfg, rung, language) if tcfg else None
     body = C.build_body(model, pr["prompt"] if pr else "", cfg.max_tokens, seed, cfg.temperature,
                         provider=cfg.pins.get(model))
@@ -344,6 +366,10 @@ def changed_tests(cfg, tcfg, rec_path, rec, hashes):
     folder = tcfg["tests_dir"]
     if not os.path.isdir(folder) and rec["task"] not in cfg.tasks:
         return set()
+    if grade.get("kind") == "questions":
+        path = os.path.join(folder, AN.EXPECTED_NAME)
+        same = os.path.isfile(path) and G.sha256_file(path) == grade["expected_sha256"]
+        return set() if same else {AN.EXPECTED_NAME}
     marked = {t["test"]: (t.get("input_sha256"), t.get("expected_sha256")) for t in grade["tests"]}
     names = set(select_test_names(folder, rec["rung"], tcfg["rung_policy"])) if os.path.isdir(folder) else set()
     changed = names.symmetric_difference(marked)
@@ -396,6 +422,9 @@ def preflight(cfg, models, tasks, versions):
                 new["test_version"] = tcfg.get("tests_version")
             if tcfg is None:                                # the task has left the tasks file: nothing to compare these with
                 del new["prompt_sha256"], new["test_version"]
+                if rec.get("task_kind") == P.QUESTIONS:
+                    for name in CONTAINER_FIELDS:
+                        del new[name]
             differing = {k for k in new if k not in old or old[k] != new[k]}
             if differing:
                 different += 1
@@ -593,8 +622,13 @@ def build_record(cfg, tcfg, model, task, language, rung, repeat, versions, trust
     res = C.stream_chat(cfg.base_url, body, cfg.cap_s, cfg.api_key, extra_headers=extra_headers(cfg))
     finished = utc_now()
     cost = request_cost(cfg, res)
-    ex = X.extract(res["content"], language) if not res["error"] else {
-        "rule_version": X.EXTRACT_VERSION, "status": "no-code", "branch": ENDPOINT_ERROR, "code": None}
+    asks = P.is_questions(tcfg)
+    if res["error"]:
+        ex = {"rule_version": X.EXTRACT_VERSION, "status": "no-code", "branch": ENDPOINT_ERROR, "code": None}
+    elif asks:                              # the reply itself is marked: nothing is taken out of it
+        ex = {"rule_version": X.EXTRACT_VERSION, "status": "not-extracted", "branch": P.QUESTIONS, "code": None}
+    else:
+        ex = X.extract(res["content"], language)
     tokens = token_record(res)
     settings = {k: v for k, v in body.items() if k != "messages"}
     settings.update({"endpoint": cfg.base_url.rstrip("/") + "/chat/completions", "cap_s": cfg.cap_s,
@@ -606,12 +640,13 @@ def build_record(cfg, tcfg, model, task, language, rung, repeat, versions, trust
         "kind": "attempt", "record_schema": A.RECORD_SCHEMA, "harness_version": A.HARNESS_VERSION,
         "attempt_id": A.attempt_id(model, task, language, rung, repeat),
         "model": model, "task": task, "language": language, "rung": rung, "repeat": repeat, "seed": seed,
-        "trusted": TR.flag(trusted_table, task, rung, language),
+        "trusted": TR.flag(trusted_table, task, rung, language, TR.YES if asks else TR.NO),
         "prompt": pr["prompt"], "prompt_sha256": pr["prompt_sha256"], "template": pr["template"],
         "template_sha256": pr["template_sha256"], "languages_sha256": pr["languages_sha256"],
         "spec_sha256": pr["spec_sha256"],
         "settings": settings,
-        "versions": dict(versions, test_version=tcfg.get("tests_version")),
+        "versions": dict(versions, test_version=tcfg.get("tests_version"),
+                         **(dict.fromkeys(CONTAINER_FIELDS) if asks else {})),
         "fingerprint": fp,
         "outcome": outcome, "capped": res["capped"], "finish_reason": res["finish_reason"],
         "error": ({"message": res["error"], "http_status": res["http_status"]} if res["error"] else None),
@@ -627,6 +662,8 @@ def build_record(cfg, tcfg, model, task, language, rung, repeat, versions, trust
     }
     if "start" in pr:                       # tasks with starting code only
         record["start"] = pr["start"]
+    if asks:
+        record.update(task_kind=P.QUESTIONS, code_files=pr["code_files"], forbidden_tool_calls=res["tool_calls"])
     if "redactions" in res:                 # the server sent the key back, even if what held it was not kept
         record["redactions"] = res["redactions"]
     return record
@@ -768,6 +805,11 @@ def main(argv=None):
         print("starting code: %s" % exc, file=sys.stderr)
         return 2
     try:
+        P.check_questions(tasks, cfg.tasks, cfg.languages)
+    except ValueError as exc:
+        print("questions: %s" % exc, file=sys.stderr)
+        return 2
+    try:
         trusted_table = TR.load(cfg.trusted_json)
     except (OSError, ValueError) as exc:
         print("trusted table: %s" % exc, file=sys.stderr)
@@ -788,6 +830,11 @@ def main(argv=None):
             check_fails(cfg, tasks)
         except ValueError as exc:
             print("starting code: %s" % exc, file=sys.stderr)
+            return 2
+        try:
+            check_expected(tasks, cfg.tasks)
+        except ValueError as exc:
+            print("questions: %s" % exc, file=sys.stderr)
             return 2
     cfg.archive = os.path.abspath(cfg.archive)
     if cfg.dry_run:
@@ -927,7 +974,7 @@ def run_model(cfg, model, tasks, versions, trusted_table, money):
         consecutive = 0
         if not cfg.no_grade:
             g = grade_one(cfg, task, tcfg, rec, rec_path, language, rung)
-            print("%s grade %s%s" % (aid, g.get("status"), "" if g.get("status") != "graded" else (" pass" if g["all_pass"] else " fail")))
+            print("%s grade %s%s" % (aid, g.get("status"), "" if g.get("status") != "graded" else (" pass" if passed(g) else " fail")))
         if money.unknown:               # after the grade, which needs no request
             unknown_cost(rec_path)
             return finish(6)
@@ -935,6 +982,11 @@ def run_model(cfg, model, tasks, versions, trusted_table, money):
 
 
 def grade_one(cfg, task, tcfg, rec, rec_path, language, rung):
+    if P.is_questions(tcfg):
+        if rec["outcome"] == ENDPOINT_ERROR:
+            return write_grade(rec_path, rec, not_graded(ENDPOINT_ERROR))
+        return write_grade(rec_path, rec, AN.grade(tcfg["tests_dir"], rec["raw_answer"],
+                                                   rec.get("forbidden_tool_calls", 0)))
     if rec["extraction"]["status"] != "ok" or rec.get("code") is None:
         g = not_graded("extraction-" + rec["extraction"]["status"])
         # an endpoint error is graded again here when its grade was moved aside, and looks like an answer with no program
