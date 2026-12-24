@@ -19,7 +19,7 @@ Runs one model through the tasks, one attempt at a time, and marks each program.
 | `testfiles.py`, `tools/fetch_tests` | Download the test archive and check every file against the list in git |
 | `trusted.py` | The trusted table (task, level, language): whether the marking of that combination has been checked |
 | `archive.py` | Attempt records: one sealed JSON file per attempt |
-| `tools/` | `time_machine`, `measure_limits`, `check_text`, `fetch_tests`, `report` |
+| `tools/` | `time_machine`, `measure_limits`, [`check_speed`](#checking-a-speed-rule), `check_text`, `fetch_tests`, `report` |
 
 ## Endpoints, run files and keys
 
@@ -75,6 +75,38 @@ The key is read before any request or write, also for `--dry-run`. `--api-key` n
 `SOURCE` is a correct program. The limit is 10 times its slowest test, at least 2 s; with `--slow PROGRAM` it is half way, as a ratio, between the two, and is usable only if the slow one is at least 16 times slower and the limit at least 2 s. A limits file holds published limits, so every measured time is first divided by `--machine-factor` (see [Machine factor](#machine-factor); 1 on the machine the limits are published for). The result is printed as JSON, or written to `--out`.
 
 `--limits-file` with `--task` also puts the limit in `FILE`, in the form `--limits-json` reads, under the task, the level of the tests and the language; other entries are kept, and a new file takes `timing_program_s` from `../tasks/limits.json`. It needs `--machine-factor` and tests of one level, and writes nothing if there is no usable limit.
+
+## Checking a speed rule
+
+A speed-fix exercise hands the model a correct but slow program. `tools/check_speed` checks that the limits tell that program from a good one, in every language:
+
+    harness/tools/check_speed PLAN --limits-file FILE --task NAME --machine-factor FACTOR --work-dir DIR --out RESULT
+
+| Program | Tests | Must be |
+|---|---|---|
+| handed out | large | still running at 10 x the limit |
+| handed out | all others | right within half the limit |
+| any other in the plan | those listed under `still_running` | still running at the limit |
+| any other in the plan | those listed under `right_within` | right within the limit |
+
+The limit of a test is the published one of `FILE` (the form `--limits-json` reads, as [`measure_limits --limits-file`](#measuring-limits) writes it) for `NAME`, the level of the test and the language, times `FACTOR` ([machine factor](#machine-factor)), and at least 2 s. "Right" means exit status 0 and exactly the expected bytes. A program that crashes, runs out of memory or writes too much is not "still running".
+
+`PLAN` is a JSON file; its paths are relative to its own folder:
+
+    {"tests": "tests",
+     "large": ["r0_large_*"],
+     "handed_out": {"python": "slow/solution.py", "go": "slow/solution.go"},
+     "others": {
+       "another": {"files": {"python": "another/solution.py", "go": "another/solution.go"},
+                   "still_running": ["r0_large_00"], "right_within": ["r0_large_01"]}}}
+
+- `tests` holds `<name>.in` with `<name>.out`, named `r<level>_<group>_<number>`; one without the other is an error.
+- `large` and the two lists of another program are shell-style patterns on test names. A pattern that matches no test is an error, as is an unknown field. `others` is optional.
+- `handed_out` and each `files` need one source file for every language checked. The default is all six; `--languages python,go` checks fewer, and the last line says which.
+
+Every image is checked and every program compiled before the first timed run. Tests run one at a time; a program that must still be running at 10 x the limit takes that long on each large test, so run it on an idle machine and allow for it. `RESULT` must not exist. It is rewritten after every run, with `verdict` `incomplete` until the end, so a check that is cut off keeps the runs it made. It holds `runs`, `misses`, `errors`, the program hashes and the versions. Temporary files go under `--work-dir` only; `RESULT` is where you say. Both may be outside this repository.
+
+Exit codes: 0 the rule holds, 1 it is missed (each language, program and test is named), 2 it could not be checked in full (a bad plan, a missing image or limit, a program that does not compile, a run that was not timed; misses found are still listed), 130 interrupted.
 
 ## A run through OpenRouter
 
@@ -324,6 +356,7 @@ Exit codes: 0 report printed, 2 a bad folder, no attempt records or a corrupt re
     python3 -m unittest discover -s harness/tests -p 'test_report.py'
     python3 -m unittest discover -s harness/tests -p 'test_relay.py'
     python3 -m unittest discover -s harness/tests -p 'test_agent_run.py'
+    python3 -m unittest discover -s harness/tests -p 'test_check_speed.py'
 
 The container and timing tests are described in [../containers/README.md](../containers/README.md). Tests that need an image are skipped when the image is missing. `tests/tiny_task/` is a small task with good, wrong, slow and crashing programs, used by the tests.
 
