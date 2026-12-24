@@ -113,6 +113,31 @@ Early. In place: the language containers and the program timing, the harness, th
 
 Everyone who pushes installs the secret check once per clone with `.githooks/install`. It writes a small `pre-push` stub into the clone's own hooks folder. Leave `core.hooksPath` unset (empty): the installer removes the older setting and refuses if it is set another way. Details, and the two private lists the check needs, are in [.githooks/README.md](.githooks/README.md). Run `harness/tools/check_text` on any text before posting it.
 
+### Checking new tests with other providers' models
+
+Before new tests are published, three models from three different providers each write a program from the task description alone, and all three must print the expected output on every test. A task with starting code gives them neither the starting program nor the request.
+
+Write a run file such as `cross.local.json` (git ignores it), with the endpoint, key and budget as for [a run through OpenRouter](harness/README.md#a-run-through-openrouter) and three models whose names start with different authors (`author/model`):
+
+    {"endpoint": "openrouter", "budget_usd": 1.0, "temperature": 0.0, "tasks": ["recurrence"], "rungs": [0],
+     "models": [{"model": "AUTHOR-A/MODEL", "provider": "SLUG"}, {"model": "AUTHOR-B/MODEL", "provider": "SLUG"},
+                {"model": "AUTHOR-C/MODEL", "provider": "SLUG"}]}
+
+Use authors other than that of the models that checked the tests while they were being built. Check the machine first (`containers/check_limits`, see [Steps](#steps)), then look, and run:
+
+    python3 -I tools/cross_check --run-file cross.local.json --out ~/cross-check --dry-run
+    python3 -I tools/cross_check --run-file cross.local.json --out ~/cross-check
+
+For tasks of your own add `--tasks-file FILE`, and `--tests-list FILE` to have the test files checked first. Programs are Python unless `--languages` (or the run file) says otherwise.
+
+It reports every test on which the three do not all print the expected output, naming who printed what; where the three agree with each other and not with the expected output, look at the test. Exit status: 0 passed, 1 a disagreement or a program that does not compile, 2 usage, configuration or refusal, 5 a model gave no program, 6 cost cap reached or a cost not found.
+
+`--out` must be outside this repository. It holds the answers, programs and reports. Running again asks only for missing programs, so give changed settings (or `--seed-base N`) to ask again. The cap counts every request recorded under `--out` and may be overshot by one request; a new `--out` starts it from zero, so set a credit limit on the key too. After a cost that cannot be found, check it on the provider's account and move that record out of `--out`.
+
+Its tests use a fake model only and are not part of `pre_merge_check`:
+
+    python3 -m unittest discover -s tools/tests -p 'test_cross_check.py'
+
 ## Licence
 
 MIT. See [LICENSE](LICENSE).

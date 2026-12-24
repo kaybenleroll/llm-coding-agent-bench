@@ -1,0 +1,424 @@
+#!/usr/bin/env -S python3 -I
+"""Check new tests with three models from different providers. Run by the maintainer before the tests are published.
+
+    python3 -I tools/cross_check --run-file cross.local.json --out DIR [--tasks NAME[,NAME]] [--dry-run]
+
+Each model is asked, separately, to write a program from the task description alone: a task with starting code gets
+neither the starting program nor the request. The programs are run in the sandbox on the tests of each selected level,
+and every test on which they do not all print the expected output is reported.
+
+The run file is that of harness/run.py. It names three models as author/model, with three different authors. Endpoint,
+key, provider pins and budget_usd work as there; tasks, languages (here: python) and rungs select what is checked, and
+repeats, report_style and agent are not used. An endpoint that bills per request needs a budget. It counts everything
+recorded under --out, and a run may overshoot it by one request.
+
+--out must be outside this repository. It holds the requests, answers and programs, and a copy of each report. Running
+again asks only for the programs that are missing: one already obtained with the same prompt and settings is reused.
+
+Exit codes: 0 all three agree with the expected outputs; 1 a disagreement, or a program that does not compile;
+2 usage, configuration or refusal; 5 a model gave no program; 6 cost cap reached, or a cost not found.
+"""
+import argparse
+import datetime
+import glob
+import os
+import re
+import shutil
+import subprocess
+import sys
+
+sys.dont_write_bytecode = True
+REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(REPO, "harness"))
+import archive as A      # noqa: E402
+import client as C       # noqa: E402
+import config as CF      # noqa: E402
+import extract as X      # noqa: E402
+import grade as G        # noqa: E402
+import prompt as P       # noqa: E402
+import run as R          # noqa: E402
+import testfiles         # noqa: E402
+import timing            # noqa: E402
+
+MODELS = 3
+MODEL_NAME = re.compile(r"[A-Za-z0-9][^/\s]*/\S+")
+KIND = "cross-check"
+AGREES = ("pass", "over-limit")     # the output is the expected one; time is not what this checks
+
+
+class Refusal(Exception):
+    pass
+
+
+def parse_args(argv):
+    ap = R.Parser(prog="cross_check", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter,
+                  allow_abbrev=False)
+    ap.add_argument("--run-file", default=None, help="endpoint, three models and budget; the name must end .local.json")
+    ap.add_argument("--out", default=None, help="folder outside this repository for programs and reports")
+    ap.add_argument("--base-url", default=None, help="replaces the run file's endpoint; no key is sent")
+    ap.add_argument("--billing", default=None, choices=CF.BILLING, help="how --base-url is billed; required with it")
+    ap.add_argument("--budget-usd", type=float, default=None, help="cost cap in USD")
+    ap.add_argument("--tasks", default=None, help="default recurrence,aggregation,orderbook,graph")
+    ap.add_argument("--languages", default=None, help="default python")
+    ap.add_argument("--rungs", default=None, help="default 0,1,2, as far as the task has them")
+    ap.add_argument("--tasks-file", default=P.TASKS_PATH, help="for tasks of your own")
+    ap.add_argument("--tests-list", default=None,
+                    help="file list of the test files, checked first (default tasks/tests.json with the shipped tasks)")
+    ap.add_argument("--max-tokens", type=int, default=None, help="default 32768")
+    ap.add_argument("--temperature", type=float, default=None, help="default: not sent")
+    ap.add_argument("--seed-base", type=int, default=None, help="seed sent = seed-base + 1 (default 1000)")
+    ap.add_argument("--cap-s", type=float, default=None, help="wall-clock cap per request, seconds (default 1200)")
+    ap.add_argument("--limit-s", type=float, default=60.0,
+                    help="a test run is stopped at twice this many seconds (default 60)")
+    ap.add_argument("--compile-timeout-s", type=float, default=120.0)
+    ap.add_argument("--dry-run", action="store_true", help="print what would be asked; no network, nothing written")
+    # names that config.resolve reads and this tool has no option for
+    ap.set_defaults(model=None, repeats=None, report_style=None, max_consecutive_errors=None, sandbox_mem_mb=None,
+                    sandbox_cpus=None, machine_factor=None)
+    cfg = ap.parse_args(argv)
+    for name, item in (("tasks", str), ("languages", str), ("rungs", int)):
+        value = getattr(cfg, name)
+        if value is not None:
+            try:
+                setattr(cfg, name, [item(t) for t in value.split(",") if t])
+            except ValueError:
+                raise R.UsageError("bad value for --rungs") from None
+    if cfg.run_file is None or cfg.out is None:
+        raise R.UsageError("--run-file and --out are required")
+    if not 0 < cfg.limit_s <= 86400:
+        raise R.UsageError("bad value for --limit-s")
+    if cfg.tests_list is None and os.path.abspath(cfg.tasks_file) == P.TASKS_PATH:
+        cfg.tests_list = R.DEFAULT_TESTS_LIST
+    return cfg
+
+
+def git_dir(folder):
+    """The git folder shared by all worktrees of the repository `folder` is in, or None."""
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    done = subprocess.run(["git", "-C", folder, "rev-parse", "--path-format=absolute", "--git-common-dir"],
+                          capture_output=True, text=True, env=env)
+    return os.path.realpath(done.stdout.strip()) if done.returncode == 0 else None
+
+
+def in_repo(path):
+    """True if `path` is inside this checkout or any other worktree of the same clone, links followed."""
+    real, repo = os.path.realpath(path), os.path.realpath(REPO)
+    if os.path.commonpath([real, repo]) == repo:
+        return True
+    while not os.path.isdir(real):
+        real = os.path.dirname(real)
+    theirs = git_dir(real)
+    return theirs is not None and theirs == git_dir(repo)
+
+
+def check_models(models):
+    good = len(models) == MODELS and all(MODEL_NAME.fullmatch(m) for m in models)
+    if not good or len({m.split("/")[0].lower() for m in models}) != MODELS:
+        raise Refusal("name three models, as author/model, from three different providers (authors)")
+
+
+def load_cells(cfg):
+    """[(task, language, rung, description-only task config, test names)] of what is to be checked."""
+    tasks = P.load_tasks(cfg.tasks_file)
+    languages = P.load_languages()
+    if any(t not in tasks for t in cfg.tasks):
+        raise Refusal("unknown task")
+    if any(language not in languages for language in cfg.languages):
+        raise Refusal("unknown language")
+    if cfg.tests_list and not cfg.dry_run:
+        listing = testfiles.load_list(cfg.tests_list)
+        testfiles.check_versions(listing, {os.path.basename(t["tests_dir"]): t.get("tests_version") for t in tasks.values()})
+        for name in cfg.tasks:
+            folder = tasks[name]["tests_dir"]
+            testfiles.verify(listing, os.path.dirname(folder), {os.path.basename(folder)})
+    cells = []
+    for task in cfg.tasks:
+        # without "start" the prompt is the task description alone
+        tcfg = {k: v for k, v in tasks[task].items() if k != "start"}
+        for language in cfg.languages:
+            for rung in cfg.rungs:
+                if rung not in tcfg["rungs"]:
+                    continue
+                names = R.select_test_names(tcfg["tests_dir"], rung, tcfg["rung_policy"])
+                if not names:
+                    raise Refusal("task %s: no tests for level %d" % (task, rung))
+                cells.append((task, language, rung, tcfg, names))
+    if not cells:
+        raise Refusal("no selected task has a selected level")
+    return cells
+
+
+def request_of(cfg, model, tcfg, language, rung):
+    """(prompt, request body, the settings a stored program must share to be reused)."""
+    prompt = P.build_prompt(tcfg, rung, language)
+    body = C.build_body(model, prompt["prompt"], cfg.max_tokens, cfg.seed_base + 1, cfg.temperature,
+                        provider=cfg.pins.get(model))
+    settings = {k: v for k, v in body.items() if k != "messages"}
+    settings.update(url=cfg.base_url.rstrip("/"), prompt_sha256=prompt["prompt_sha256"])
+    return prompt["prompt"], body, settings
+
+
+def load_records(cfg):
+    """{path: record} of every request recorded under --out, of any model."""
+    out = {}
+    for path in sorted(glob.glob(os.path.join(glob.escape(cfg.out), "*", "*", "*", "r*_try*.json"))):
+        try:
+            out[path] = A.load_verified(path)
+        except (OSError, ValueError):
+            raise Refusal("corrupt record %s (move it aside)" % path) from None
+    return out
+
+
+def tries(cfg, records, model, task, language, rung):
+    """{try number: record} of one program."""
+    folder, found = A.attempt_dir(cfg.out, model, task, language), {}
+    for path, rec in records.items():
+        m = re.fullmatch(r"r%d_try(\d+)\.json" % rung, os.path.basename(path))
+        if m and os.path.dirname(path) == folder:
+            found[int(m.group(1))] = rec
+    return found
+
+
+def usable(record):
+    return record["outcome"] == "ok" and record["code"] is not None and record["finish_reason"] != "length"
+
+
+def stored_program(cfg, records, model, task, language, rung, settings):
+    found = tries(cfg, records, model, task, language, rung)
+    for n in sorted(found, reverse=True):
+        if found[n]["settings"] == settings and usable(found[n]):
+            return found[n]["code"]
+    return None
+
+
+def ask(cfg, model, task, language, rung, prompt, body, settings):
+    res = C.stream_chat(cfg.base_url, body, cfg.cap_s, cfg.api_key, extra_headers=R.extra_headers(cfg))
+    cost = R.request_cost(cfg, res)
+    ex = {"status": "no-code", "code": None} if res["error"] else X.extract(res["content"], language)
+    record = {"kind": KIND, "model": model, "task": task, "language": language, "rung": rung, "settings": settings,
+              "prompt": prompt, "outcome": "endpoint-error" if res["error"] else ("capped" if res["capped"] else "ok"),
+              "error": res["error"], "finish_reason": res["finish_reason"], "raw_answer": res["content"],
+              "extraction": ex["status"], "code": ex["code"], "usage": res["usage"], "billing": cfg.billing,
+              "cost": cost, "provider": R.provider_record(cfg, model, res),
+              "utc": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds")}
+    if "redactions" in res:
+        record["redactions"] = res["redactions"]
+    return record
+
+
+def recorded_spend(cfg, money, records):
+    """Count what is recorded under --out. Returns False, after saying why, if a cost cannot be found."""
+    for path, rec in records.items():
+        if rec["billing"] != "per-request":
+            continue
+        usd = rec["cost"]["usd"]
+        if usd is None:
+            gen_id = rec["provider"]["response_id"]
+            found = R.looked_up_cost(cfg, gen_id)[0] if cfg.kind == "openrouter" and gen_id else None
+            if found is None:
+                money.unknown = path
+                return False
+            usd = found["usd"]
+        money.costs.append(usd)
+    return True
+
+
+def collect(cfg, cells, records, money, say):
+    """{(task, language, rung, model): program} and whether a request was held back by the cost cap."""
+    programs, held = {}, False
+    for task, language, rung, tcfg, _ in cells:
+        for model in cfg.models:
+            what = "%s level %d %s, %s" % (task, rung, language, model)
+            prompt, body, settings = request_of(cfg, model, tcfg, language, rung)
+            code = stored_program(cfg, records, model, task, language, rung, settings)
+            if code is not None:
+                say("%s: program already collected" % what)
+            elif money.unknown or not money.may_send():
+                held = True
+                say("%s: not asked (cost cap)" % what)
+                continue
+            else:
+                rec = ask(cfg, model, task, language, rung, prompt, body, settings)
+                n = max(tries(cfg, records, model, task, language, rung), default=0) + 1
+                path = os.path.join(A.attempt_dir(cfg.out, model, task, language), "r%d_try%d.json" % (rung, n))
+                A.write_record(path, rec)
+                records[path] = rec
+                money.add(rec["cost"], path)
+                if usable(rec):
+                    code = rec["code"]
+                    say("%s: program received" % what)
+                else:
+                    say("%s: no program (%s, finish %s)" % (what, rec["error"] or rec["outcome"], rec["finish_reason"]))
+                if money.unknown:
+                    say("cost unknown for %s: check it on the provider's account, then move the record out of --out" % path)
+            if code is not None:
+                programs[task, language, rung, model] = code
+    return programs, held
+
+
+def run_program(cfg, language, code, folder, tests_dir, names):
+    """Compile and run one program. None if it does not compile, else {test: (status, output, detail)}."""
+    shutil.rmtree(folder, ignore_errors=True)
+    src, build = (os.path.join(folder, d) for d in ("src", "build"))
+    for d in (src, build):
+        os.makedirs(d, exist_ok=True)
+    with open(os.path.join(src, P.load_languages()[language]["entry_file"]), "w", encoding="utf-8", newline="") as fh:
+        fh.write(code)
+    if G.run_compile(language, src, build, cfg.compile_timeout_s)[0] != "ok":
+        return None
+    results = {}
+    for name in names:
+        with open(os.path.join(tests_dir, name + ".out"), "rb") as fh:
+            expected = fh.read()
+        status, _, _, got, detail = G.run_one(language, src, build, os.path.join(tests_dir, name + ".in"), expected,
+                                              cfg.limit_s)
+        results[name] = (status, got, detail)
+    return results
+
+
+def group_results(results, name):
+    """[(description, [models])] of what the programs did on one test. One group "expected" means agreement."""
+    groups, outputs = {}, []
+    for model, per_test in results.items():
+        status, got, detail = per_test[name]
+        if status in AGREES:
+            key, text = "expected", "the expected output"
+        elif status == "wrong-answer" and detail != "output too large":
+            if got not in outputs:
+                outputs.append(got)
+            key = got
+            text = "other output %d (first difference: %s)" % (outputs.index(got) + 1, detail)
+        else:
+            key = text = "no output to compare: %s%s" % (status, " (%s)" % detail if detail else "")
+        groups.setdefault(key, (text, []))[1].append(model)
+    return list(groups.values())
+
+
+def check_cell(cfg, cell, programs, say):
+    """Run the programs of one (task, language, level) and report. Returns (disagreements, programs missing)."""
+    task, language, rung, tcfg, names = cell
+    where = "%s level %d %s" % (task, rung, language)
+    results, bad, missing = {}, 0, 0
+    for model in cfg.models:
+        code = programs.get((task, language, rung, model))
+        if code is None:
+            missing += 1
+            say("%s: MISSING: no program from %s" % (where, model))
+            continue
+        folder = os.path.join(A.attempt_dir(cfg.out, model, task, language), "r%d" % rung)
+        found = run_program(cfg, language, code, folder, tcfg["tests_dir"], names)
+        if found is None:
+            bad += 1
+            say("%s: DISAGREEMENT: the program of %s does not compile" % (where, model))
+        else:
+            results[model] = found
+    if not results:
+        return bad, missing
+    suspect = 0
+    differing = 0
+    for name in names:
+        groups = group_results(results, name)
+        if len(groups) == 1 and groups[0][0] == "the expected output":
+            continue
+        differing += 1
+        say("%s: DISAGREEMENT on test %s" % (where, name))
+        for text, models in groups:
+            say("    %s: %s" % (", ".join(models), text))
+        if len(results) > 1 and len(groups) == 1 and groups[0][0].startswith("other output"):
+            suspect += 1
+            say("    the programs agree with each other, not with the expected output: check the test")
+    say("%s: %d programs run on %d tests, %d with a disagreement%s"
+        % (where, len(results), len(names), differing,
+           " (%d where only the expected output differs)" % suspect if suspect else ""))
+    return bad + differing, missing
+
+
+def dry_run(cfg, cells, records, money, say):
+    for task, language, rung, tcfg, names in cells:
+        for model in cfg.models:
+            _, _, settings = request_of(cfg, model, tcfg, language, rung)
+            have = stored_program(cfg, records, model, task, language, rung, settings) is not None
+            say("%s level %d %s, %s: prompt=%s tests=%d collected=%s"
+                % (task, rung, language, model, settings["prompt_sha256"][:12], len(names), have))
+    if cfg.billing == "per-request":
+        costs = [r["cost"]["usd"] for r in records.values() if r["billing"] == "per-request"]
+        cap = "cap not set" if cfg.budget_usd is None else "cap %.6g USD" % cfg.budget_usd
+        unknown = costs.count(None)
+        say("budget: %s, recorded spend: %.6g USD%s" % (cap, sum(c for c in costs if c is not None),
+                                                      " known, plus %d of unknown cost" % unknown if unknown else ""))
+    else:
+        say("budget: none (billing %s)" % cfg.billing)
+
+
+def check(cfg, say):
+    check_models(cfg.models)
+    if in_repo(cfg.out):
+        raise Refusal("--out must be outside this repository: the programs must not get into it")
+    cfg.out = os.path.abspath(cfg.out)
+    cells = load_cells(cfg)
+    records = load_records(cfg)
+    money = R.Money(cfg)
+    if cfg.dry_run:
+        dry_run(cfg, cells, records, money, say)
+        return 0
+    version = timing.container_version()
+    for language in cfg.languages:
+        timing.require_image(language, version)     # before money is spent: a missing image looks like a bad program
+    os.makedirs(cfg.out, exist_ok=True)
+    if money.counts and not recorded_spend(cfg, money, records):
+        say("cost unknown for %s: check it on the provider's account, then move the record out of --out" % money.unknown)
+        return 6
+    programs, held = collect(cfg, cells, records, money, say)
+    disagreements = missing = 0
+    for cell in cells:
+        bad, gone = check_cell(cfg, cell, programs, say)
+        disagreements += bad
+        missing += gone
+    if money.counts:
+        say("recorded spend under --out: %.6g USD of %.6g" % (money.spent(), money.cap))
+    if held or money.unknown:
+        say("NOT PASSED: stopped by the cost cap")
+        return 6
+    if missing:
+        say("NOT PASSED: %d programs missing (run again to ask for them), %d disagreements" % (missing, disagreements))
+        return 5
+    if disagreements:
+        say("NOT PASSED: %d disagreements" % disagreements)
+        return 1
+    say("PASSED: all three programs give the expected output on every test")
+    return 0
+
+
+def main(argv=None):
+    lines = []
+
+    def say(line):
+        lines.append(line)
+        print(line, flush=True)
+
+    try:
+        cfg = parse_args(sys.argv[1:] if argv is None else argv)
+        if cfg.languages is None:
+            named = CF.load_run_file(cfg.run_file).get("languages")
+            cfg.languages = named or ["python"]
+        R.configure(cfg)
+        C.check_endpoint(cfg.base_url, cfg.api_key)
+        code = check(cfg, say)
+    except R.UsageError as exc:
+        print("usage: %s" % exc, file=sys.stderr)
+        return 2
+    except CF.ConfigError as exc:
+        print("config: %s" % exc, file=sys.stderr)
+        return 2
+    except (Refusal, ValueError, OSError, timing.MeasureError) as exc:
+        print("refused: %s" % exc, file=sys.stderr)
+        return 2
+    if not cfg.dry_run and os.path.isdir(cfg.out):
+        stamp = datetime.datetime.now().strftime("%Y%m%dT%H%M%S.%f")
+        with open(os.path.join(cfg.out, "report-%s.txt" % stamp), "w", encoding="utf-8") as fh:
+            fh.write("\n".join(lines + ["exit %d" % code]) + "\n")
+    return code
+
+
+if __name__ == "__main__":
+    sys.exit(main())
