@@ -5,6 +5,7 @@
     python3 -I harness/run.py --base-url http://HOST:PORT/v1 --billing free --model NAME \
         --tasks recurrence,graph --languages python,go --rungs 0,1,2 --repeats 3 \
         [--archive DIR] [--gate-cmd CMD] [--max-tokens N] [--temperature T] [--cap-s 1200] [--budget-usd X] [--dry-run]
+        [--tasks-file FILE] [--report-style NAME]
 
 The endpoint comes from the catalogue (endpoints.json) through a run file, or from --base-url. A key is read from a key
 file, never from the command line. One model at a time, one attempt at a time, no concurrency. Nothing is retried: an
@@ -88,6 +89,47 @@ def select_test_names(tests_dir, rung, policy):
             if os.path.exists(os.path.join(tests_dir, f[:-3] + ".out")):
                 names.append(f[:-3])
     return names
+
+
+def check_fails(cfg, tasks):
+    """ValueError unless every selected task with starting code lists, for each selected language, the tests that its
+    starting program fails ("fails"): tests of the task, none twice, and for each selected level that the task has at
+    least one of those the level is marked on."""
+    for name in cfg.tasks:
+        tcfg = tasks[name]
+        if tcfg.get("start") is None:
+            continue
+        try:
+            marked = {r: set(select_test_names(tcfg["tests_dir"], r, tcfg["rung_policy"])) for r in tcfg["rungs"]}
+        except OSError:
+            raise ValueError("task %s: its tests folder cannot be read" % name) from None
+        every = set().union(*marked.values())
+        fails = tcfg["start"].get("fails")
+        for language in cfg.languages:
+            listed = fails.get(language) if isinstance(fails, dict) else None
+            where = "task %s: the list of failing tests (start, fails) for %s" % (name, language)
+            if not isinstance(listed, list) or not all(isinstance(n, str) for n in listed):
+                raise ValueError("%s is missing or is not a list of test names" % where)
+            if len(set(listed)) != len(listed):
+                raise ValueError("%s names a test twice" % where)
+            unknown = sorted(set(listed) - every)
+            if unknown:
+                raise ValueError("%s names what is not a test of the task: %s" % (where, ", ".join(unknown[:5])))
+            for rung in cfg.rungs:
+                if rung in marked and not marked[rung].intersection(listed):
+                    raise ValueError("%s has no test that level %d is marked on" % (where, rung))
+
+
+def start_grade(tcfg, language, rung, code, tests):
+    """The "start" block of the grade of a task with starting code: the tests of the level and how many passed, those
+    of them that the starting program fails and how many of these pass now, and whether `code` is the starting program,
+    trailing white space aside. `tests` are the grade's; an answer with no program has none, and `code` None."""
+    names = select_test_names(tcfg["tests_dir"], rung, tcfg["rung_policy"])
+    passed = {t["test"] for t in tests if t["status"] == "pass"}
+    listed = set(tcfg["start"]["fails"][language])
+    fails = [n for n in names if n in listed]
+    return {"tests": len(names), "passed": len(passed), "fails": fails, "fixed": len(passed.intersection(fails)),
+            "unchanged": code is not None and code.rstrip() == P.start_file(tcfg, language).decode("utf-8").rstrip()}
 
 
 def grade_attempt(cfg, task, task_cfg, language, rung, code, work_dir):
@@ -215,7 +257,7 @@ def attempt_request(cfg, tcfg, model, language, rung, repeat, versions):
     Without a task (tcfg None) there is no prompt (None) and no test version; the rest is as it would be sent.
     """
     seed = cfg.seed_base + repeat
-    pr = P.build_prompt(tcfg["spec"], rung, language) if tcfg else None
+    pr = P.build_prompt(tcfg, rung, language) if tcfg else None
     body = C.build_body(model, pr["prompt"] if pr else "", cfg.max_tokens, seed, cfg.temperature,
                         provider=cfg.pins.get(model))
     fp = fingerprint(cfg, model, seed, pr and pr["prompt_sha256"], tcfg and tcfg.get("tests_version"), versions, body)
@@ -250,7 +292,7 @@ def preflight(cfg, models, tasks, versions):
             if old is None:
                 missing += 1
                 continue
-            tcfg = tasks.get(rec["task"])
+            tcfg = P.recorded_start(tasks.get(rec["task"]), rec["task"], cfg.tasks, rec)
             where = (model, rec["language"], rec["rung"], rec["repeat"], versions)
             try:
                 new = attempt_request(cfg, tcfg, *where)[3]
@@ -477,6 +519,8 @@ def build_record(cfg, tcfg, model, task, language, rung, repeat, versions, trust
         "billing": cfg.billing, "cost": cost, "provider": provider_record(cfg, model, res),
         "started_utc": started, "finished_utc": finished,
     }
+    if "start" in pr:                       # tasks with starting code only
+        record["start"] = pr["start"]
     if "redactions" in res:                 # the server sent the key back, even if what held it was not kept
         record["redactions"] = res["redactions"]
     return record
@@ -539,6 +583,8 @@ def parse_args(argv):
     ap.add_argument("--archive", default=DEFAULT_ARCHIVE,
                     help="archive root (default results/ in the repository)")
     ap.add_argument("--tasks-file", default=P.TASKS_PATH)
+    ap.add_argument("--report-style", default=None,
+                    help="for tasks with starting code: which of their requests to send; one --archive per style")
     ap.add_argument("--max-tokens", type=int, default=None, help="default 32768")
     ap.add_argument("--temperature", type=float, default=None, help="default: not sent (server preset)")
     ap.add_argument("--cap-s", type=float, default=None, help="wall-clock cap per attempt, seconds (default 1200)")
@@ -611,6 +657,11 @@ def main(argv=None):
             print("unknown language %s" % l, file=sys.stderr)
             return 2
     try:
+        P.choose_start(tasks, cfg.tasks, cfg.languages, cfg.report_style)
+    except ValueError as exc:
+        print("starting code: %s" % exc, file=sys.stderr)
+        return 2
+    try:
         trusted_table = TR.load(cfg.trusted_json)
     except (OSError, ValueError) as exc:
         print("trusted table: %s" % exc, file=sys.stderr)
@@ -625,6 +676,12 @@ def main(argv=None):
                 testfiles.verify(listing, root, folders)
         except (OSError, ValueError) as exc:
             print("test files: %s (download them with harness/tools/fetch_tests)" % exc, file=sys.stderr)
+            return 2
+    if not cfg.dry_run and not cfg.no_grade:        # apart from the test files: a private tasks file may have no list
+        try:
+            check_fails(cfg, tasks)
+        except ValueError as exc:
+            print("starting code: %s" % exc, file=sys.stderr)
             return 2
     cfg.archive = os.path.abspath(cfg.archive)
     if cfg.dry_run:
@@ -656,7 +713,7 @@ def dry_run(cfg, tasks):
     for model in cfg.models:
         new = 0
         for task, language, rung, repeat in matrix(cfg, tasks):
-            pr = P.build_prompt(tasks[task]["spec"], rung, language)
+            pr = P.build_prompt(tasks[task], rung, language)
             exists = os.path.exists(A.record_path(cfg.archive, model, task, language, rung, repeat))
             print("%s prompt=%s exists=%s" % (A.attempt_id(model, task, language, rung, repeat), pr["prompt_sha256"][:12], exists))
             attempts += 1
@@ -765,11 +822,17 @@ def run_model(cfg, model, tasks, versions, trusted_table, money):
 
 def grade_one(cfg, task, tcfg, rec, rec_path, language, rung):
     if rec["extraction"]["status"] != "ok" or rec.get("code") is None:
-        return write_grade(rec_path, rec, not_graded("extraction-" + rec["extraction"]["status"]))
+        g = not_graded("extraction-" + rec["extraction"]["status"])
+        # an endpoint error is graded again here when its grade was moved aside, and looks like an answer with no program
+        if tcfg.get("start") is not None and rec["outcome"] != ENDPOINT_ERROR:
+            g["start"] = start_grade(tcfg, language, rung, None, [])
+        return write_grade(rec_path, rec, g)
     work = os.path.join(cfg.archive, ".work", rec["attempt_id"])
     g = grade_attempt(cfg, task, tcfg, language, rung, rec["code"], work)
     # the build dir is disposable; the source stays next to the record
     subprocess.run(["rm", "-rf", os.path.join(work, "build")], check=False)
+    if tcfg.get("start") is not None and g["status"] == "graded":
+        g["start"] = start_grade(tcfg, language, rung, rec["code"], g["tests"])
     return write_grade(rec_path, rec, g)
 
 

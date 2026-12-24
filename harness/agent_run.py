@@ -84,6 +84,7 @@ EVENT_LINE = 32 << 20           # longest event line read from Pi; a longer one 
 MAX_TOOL_LOG = 2000
 MAX_TEXT = 100000               # of the final text kept
 MAX_PLAN_BYTES = 64 << 10       # of a plan put in a prompt, which is one argument: Linux takes at most 128 KiB in one
+MAX_ARG_BYTES = 128 << 10       # that limit, the argument's closing NUL included
 STDERR_TAIL = 4000
 KEY_MARGIN = 128                # least read before the record's tail, so that no part of a key is left at its start
 POLL_S = 0.1
@@ -187,11 +188,13 @@ def build_prompt(tcfg, rung, language, command_s, role=ROLE, plan=None):
     if plan:
         with open(PLAN_TEMPLATE_PATH, encoding="utf-8") as fh:
             plan_block = fh.read().format(plan=plan) + "\n"
-    task_text = P.spec_part_a(tcfg["spec"], rung)
+    task_text = P.task_text(tcfg, rung, L["entry_file"])
     also = ""
     if L.get("also_installed"):
         also = "Also present as dependencies of the above: %s.\n" % ", ".join(L["also_installed"])
     files = ["- `TASK.md`: the task above."]
+    if tcfg.get("start") is not None:
+        files.append("- `%s`: the program to change." % L["entry_file"])
     files += ["- `examples/%s`: a worked example." % name for name, _ in example_files(tcfg, rung)]
     files += ["- `%s`: a build file as the marker uses it." % os.path.basename(f) for f in BUILD_FILES.get(language, ())]
     if language == "typescript":
@@ -201,9 +204,25 @@ def build_prompt(tcfg, rung, language, command_s, role=ROLE, plan=None):
         packages=", ".join(L["packages"]), also_installed=also, entry_file=L["entry_file"], command_s=command_s,
         build_command=BUILD_COMMANDS[language].format(entry_file=L["entry_file"]), files="\n".join(files) + "\n",
         plan_block=plan_block)
-    return {"prompt": prompt, "prompt_sha256": P.sha256_text(prompt), "template": ROLES[role]["template"],
-            "template_sha256": P.sha256_file(template_path(role)), "languages_sha256": P.sha256_file(P.LANGUAGES_PATH),
-            "spec_sha256": P.sha256_file(tcfg["spec"]), "task_text": task_text, "entry_file": L["entry_file"]}
+    out = {"prompt": prompt, "prompt_sha256": P.sha256_text(prompt), "template": ROLES[role]["template"],
+           "template_sha256": P.sha256_file(template_path(role)), "languages_sha256": P.sha256_file(P.LANGUAGES_PATH),
+           "spec_sha256": P.sha256_file(tcfg["spec"]), "task_text": task_text, "entry_file": L["entry_file"]}
+    if tcfg.get("start") is not None:
+        out["start"] = P.start_info(tcfg, language)
+    return out
+
+
+def check_prompt_sizes(cfg, tasks):
+    """ValueError if the prompt of a selected task with starting code does not fit in one argument of a command, with
+    the longest plan if there is a planner: the run would otherwise fail only after the planner had been paid for."""
+    plan = None if cfg.planner is None else "x" * MAX_PLAN_BYTES
+    for task, language, rung, _ in R.matrix(cfg, tasks):
+        if tasks[task].get("start") is None:
+            continue
+        pr = build_prompt(tasks[task], rung, language, cfg.agent["command_s"], cfg.role, plan)
+        if len(pr["prompt"].encode("utf-8")) >= MAX_ARG_BYTES:
+            raise ValueError("task %s, level %d, %s: the prompt%s does not fit in one argument of a command (128 KiB)"
+                             % (task, rung, language, "" if plan is None else " with the longest plan"))
 
 
 # -- files ----------------------------------------------------------------------------------------------------------------
@@ -356,6 +375,8 @@ def workspace_files(tcfg, rung, language, task_text):
     files.update((os.path.basename(f), read(os.path.join(SANDBOX_IMAGES, f))) for f in BUILD_FILES.get(language, ()))
     if language == "typescript":
         files["tsconfig.json"] = (json.dumps(TSCONFIG, indent=1) + "\n").encode("utf-8")
+    if tcfg.get("start") is not None:           # the program to change, where the answer is taken from
+        files[P.load_languages()[language]["entry_file"]] = P.start_file(tcfg, language)
     return files
 
 
@@ -1000,6 +1021,8 @@ def run_attempt(cfg, tcfg, model, task, language, rung, repeat, versions, truste
         "extraction": extraction,
         "code": code, "started_utc": started, "finished_utc": finished,
     }
+    if "start" in pr:                       # tasks with starting code only
+        record["start"] = pr["start"]
     if plan_record is not None:
         record.update(planner=planner, plan=plan, plan_chars=len(plan), plan_truncated=cut,
                       planner_record_id=plan_record["attempt_id"],
@@ -1045,11 +1068,16 @@ def grade_one(cfg, tcfg, rec, rec_path):
     if rec["outcome"] == R.ENDPOINT_ERROR:
         return R.write_grade(rec_path, rec, R.not_graded(R.ENDPOINT_ERROR))
     if rec["extraction"]["status"] != "ok" or rec.get("code") is None:
-        return R.write_grade(rec_path, rec, R.not_graded("extraction-" + rec["extraction"]["status"]))
+        grade = R.not_graded("extraction-" + rec["extraction"]["status"])
+        if tcfg.get("start") is not None:
+            grade["start"] = R.start_grade(tcfg, rec["language"], rec["rung"], None, [])
+        return R.write_grade(rec_path, rec, grade)
     work = os.path.join(cfg.archive, ".work", rec["attempt_id"], "grade")     # not the folder the agent wrote in
     remove_tree(work)
     grade = R.grade_attempt(cfg, rec["task"], tcfg, rec["language"], rec["rung"], rec["code"], work)
     remove_tree(os.path.join(work, "build"))
+    if tcfg.get("start") is not None and grade["status"] == "graded":
+        grade["start"] = R.start_grade(tcfg, rec["language"], rec["rung"], rec["code"], grade["tests"])
     return R.write_grade(rec_path, rec, well_formed(grade))
 
 
@@ -1091,8 +1119,9 @@ def preflight(cfg, tasks, versions):
             try:
                 rec = A.load_verified(path)
                 old, task = rec["fingerprint"], rec["task"]
+                tcfg = P.recorded_start(tasks.get(task), task, cfg.tasks, rec)
                 where = (rec["language"], rec["rung"], rec["repeat"], versions)
-                differing = differences(cfg, tasks.get(task), old, model, *where, role, planner) - ignored
+                differing = differences(cfg, tcfg, old, model, *where, role, planner) - ignored
             except (ValueError, KeyError, TypeError, AttributeError, RecursionError):
                 print("ABORT: corrupt record %s (it is never overwritten; move it aside)" % path, file=sys.stderr)
                 return False
@@ -1291,6 +1320,7 @@ def parse_args(argv):
         ap.add_argument(name, type=kind, default=None)
     ap.add_argument("--archive", default=DEFAULT_ARCHIVE, help="archive root (default results-agent/)")
     ap.add_argument("--tasks-file", default=P.TASKS_PATH)
+    ap.add_argument("--report-style", default=None)
     ap.add_argument("--no-grade", action="store_true")
     ap.add_argument("--limits-json", default=R.DEFAULT_LIMITS)
     ap.add_argument("--machine-factor", type=float, default=1.0)
@@ -1383,6 +1413,12 @@ def main(argv=None):
             print("unknown language %s" % l, file=sys.stderr)
             return 2
     try:
+        P.choose_start(tasks, cfg.tasks, cfg.languages, cfg.report_style)
+        check_prompt_sizes(cfg, tasks)
+    except (OSError, ValueError) as exc:
+        print("starting code: %s" % exc, file=sys.stderr)
+        return 2
+    try:
         trusted_table = TR.load(cfg.trusted_json)
     except (OSError, ValueError) as exc:
         print("trusted table: %s" % exc, file=sys.stderr)
@@ -1397,6 +1433,12 @@ def main(argv=None):
                 testfiles.verify(listing, root, folders)
         except (OSError, ValueError) as exc:
             print("test files: %s (download them with harness/tools/fetch_tests)" % exc, file=sys.stderr)
+            return 2
+    if not cfg.dry_run and not cfg.no_grade and ROLES[cfg.role]["graded"]:
+        try:
+            R.check_fails(cfg, tasks)
+        except ValueError as exc:
+            print("starting code: %s" % exc, file=sys.stderr)
             return 2
     cfg.archive = os.path.abspath(cfg.archive)
     if cfg.dry_run:

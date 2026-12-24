@@ -32,7 +32,7 @@ A run file says what to run. Pass it with `--run-file`; its name must end `.loca
 
     {"endpoint": "local", "models": ["NAME"], "tasks": ["recurrence"], "languages": ["python"], "rungs": [0], "repeats": 1}
 
-Its fields, all optional except as said below: `endpoint`, `models` (a list), `tasks`, `languages`, `rungs` (lists), `repeats`, `max_tokens`, `temperature`, `seed_base`, `cap_s`, `provider`, `budget_usd`, `agent` (an object, read by [agent runs](#agent-runs) only). A model is a name, or `{"model": "a/b", "provider": "slug"}` to override the top-level `provider`. Both files are strict JSON: unknown, repeated or wrongly typed fields, `NaN` and `Infinity` are refused. `max_tokens` and `repeats` are at least 1, rungs and `seed_base` at least 0, `cap_s` above 0 and at most 86400, `temperature` from 0 to 2, `budget_usd` above 0. The command line options get the same checks.
+Its fields, all optional except as said below: `endpoint`, `models` (a list), `tasks`, `languages`, `rungs` (lists), `repeats`, `max_tokens`, `temperature`, `seed_base`, `cap_s`, `provider`, `budget_usd`, `report_style` (for [starting code](#starting-code)), `agent` (an object, read by [agent runs](#agent-runs) only). A model is a name, or `{"model": "a/b", "provider": "slug"}` to override the top-level `provider`. Both files are strict JSON: unknown, repeated or wrongly typed fields, `NaN` and `Infinity` are refused. `max_tokens` and `repeats` are at least 1, rungs and `seed_base` at least 0, `cap_s` above 0 and at most 86400, `temperature` from 0 to 2, `budget_usd` above 0. The command line options get the same checks.
 
 `endpoint` is a catalogue name, or an object for a server of your own that needs a key:
 
@@ -50,7 +50,7 @@ Every endpoint declares `billing`: `per-request`, `time` or `free`. There is no 
 
 ### Precedence
 
-The command line wins over the run file, which wins over the default. The catalogue holds only the endpoint. `--base-url` replaces the whole endpoint, including the run file's: no key is sent and no provider is pinned. `--model` replaces the run file's model list, with any `provider` given inside it; the top-level `provider` still applies. `--tasks`, `--languages`, `--rungs`, `--repeats`, `--max-tokens`, `--temperature`, `--seed-base`, `--cap-s` and `--budget-usd` replace the field of the same name; all other options exist only on the command line. Options may not be abbreviated.
+The command line wins over the run file, which wins over the default. The catalogue holds only the endpoint. `--base-url` replaces the whole endpoint, including the run file's: no key is sent and no provider is pinned. `--model` replaces the run file's model list, with any `provider` given inside it; the top-level `provider` still applies. `--tasks`, `--languages`, `--rungs`, `--repeats`, `--max-tokens`, `--temperature`, `--seed-base`, `--cap-s`, `--budget-usd` and `--report-style` replace the field of the same name (`_` for `-`); all other options exist only on the command line. Options may not be abbreviated.
 
 Several models run one after another, each with its own records, warm-up, error count and summary. Two models that would share a record folder are refused. `--dry-run` ends with a line giving the number of models, attempts (recorded and to request), warm-ups and the budget.
 
@@ -103,7 +103,7 @@ Endpoint, models, keys and run size are those of `run.py`, with the same options
 
 `context_window` is what Pi is told about the model, `command_s` the limit of one shell command, `disk_mb` the most the work folder may hold (a work folder whose size cannot be counted, because a folder cannot be read or there are more than 100000 entries or more than 64 levels, stops the run as `tree`), `turns` and `wall_s` the limits of one run of a [role](#roles). The requests of one run are capped at twice `turns`. Run one `agent_run.py` at a time on a machine: it refuses to start an attempt while an agent container is running. `max_tokens` applies to each request.
 
-The agent starts with the task text (`TASK.md`), the worked example of the level and the build files that marking uses; it never sees the tests. Only the file a worker is told to write is marked: it is copied out (a regular file of at most 1 MiB of UTF-8, links not followed) and marked as any other program.
+The agent starts with the task text (`TASK.md`), the worked example of the level and the build files that marking uses, and for a task with [starting code](#starting-code) the program to change; it never sees the tests. Only the file a worker is told to write is marked: it is copied out (a regular file of at most 1 MiB of UTF-8, links not followed) and marked as any other program.
 
 ### Roles
 
@@ -142,7 +142,7 @@ Every worker run but a void one is marked; without a usable file it is marked as
 
 ### Records, resume and cost
 
-Each run has a record, `results-agent/<role>__<model>/<task>/<language>/r<rung>_rep<repeat>.json` (`worker__<model>__plan__<planner model>` for a worker with a plan), its marking if it is a worker's, and a ledger (`.ledger.jsonl`) with one line before each request and one after. As for `run.py`, an existing record is skipped, a missing marking is made, and records made with other settings are refused. The record of a worker with a plan also holds the plan, its length and the planner record's id and checksum. The fingerprint of an agent record also holds `files_sha256`, a hash of the files the agent starts with: a resume refuses a record whose files differ. `--rerun-void` runs the void runs again; the old record, marking and ledger are renamed to `.void-<n>`.
+Each run has a record, `results-agent/<role>__<model>/<task>/<language>/r<rung>_rep<repeat>.json` (`worker__<model>__plan__<planner model>` for a worker with a plan), its marking if it is a worker's, and a ledger (`.ledger.jsonl`) with one line before each request and one after. As for `run.py`, an existing record is skipped, a missing marking is made, and records made with other settings are refused. The record of a worker with a plan also holds the plan, its length and the planner record's id and checksum. The fingerprint of an agent record also holds `files_sha256`, a hash of the files the agent starts with: a resume refuses a record whose files differ. A record of a task with [starting code](#starting-code) also holds `start`. `--rerun-void` runs the void runs again; the old record, marking and ledger are renamed to `.void-<n>`.
 
 The cost already spent is the sum over **every** ledger under the archive, of any model, void and cut-off runs included. A request with an unknown cost stops the run (exit 6) until the cost has been added to the ledger or the ledger moved out of the archive. A request with no closing line is one of these.
 
@@ -175,6 +175,26 @@ Exit codes: 0 done, 2 usage, configuration, corrupt record or other settings, 3 
 
 A prompt is a line naming the language, the task text (the common block and the block for the level), a short description of the environment (toolchain, how a program is built and run, the libraries on offer) and the form of the answer, filled into the template. The text of each task is in `../tasks/T<n>/SPEC.md`; only the marked blocks are read. The request asks for one source file in a single code block.
 
+## Starting code
+
+A task may hand the model an existing program to change. Its entry in the tasks file then has `start`; paths are relative to the tasks file, as for `spec`:
+
+    "start": {
+      "files":    {"python": "start/solution.py", "go": "start/solution.go"},
+      "requests": {"symptoms": "symptoms.md", "inputs": "inputs.md"},
+      "fails":    {"python": ["r0_small_03"], "go": ["r0_small_03"]}
+    }
+
+- `files` has one program for each language the task is run in: UTF-8, not blank, no NUL byte, at most 1 MiB.
+- `requests` says what is wrong or wanted, one file for each report style: UTF-8, not blank, no NUL byte. The style names are your own.
+- `fails` names, for each language, the tests that the starting program does not pass. It is used in [marking](#tests-that-failed-before), not sent to the model. To make it, mark the starting program [by hand](#marking-one-program-by-hand) and take the tests whose status is not `pass`. Unless `--dry-run` or `--no-grade` is given, or the role is not marked, a run is refused at start-up if a selected task has no such list for a selected language, if the list names a test twice or one the task does not have, or if a selected level of the task is marked on none of the tests listed.
+- The model gets the task text, the chosen request and a sentence naming the program file (`solution.py`, `Main.java` and so on) as the program to change. In a `run.py` prompt the program follows, in a code block. An agent of any [role](#roles) finds it in its folder under that name; a worker's answer is taken from that file, so an agent that changes nothing answers with the starting program.
+- `--report-style NAME` (or `report_style` in the run file) picks the request. The rule for each task is: the style given if the task has it, else the task's only style, else none. A run is refused (exit 2, nothing written or sent) if a task it selects ends with no style, if no task of the tasks file has the style given, or if a starting file or request it needs is missing or not as above.
+- Use one `--archive` for each style. A record of such a task holds the style and the hashes of the file and the request (`start`). A resume refuses a task it selects whose style, request or program has changed. For records of tasks it does not select, it takes the style stored in each record.
+- `agent_run.py` also refuses at start-up, dry run included, a task whose prompt would not fit in one argument of a command (128 KiB), counting the longest plan if there is a planner.
+
+A tasks file of your own (`--tasks-file`) does not come with a test list or limits. Without `--tests-list` its test files are **not** checked before a run; the list names each file `<tests folder name>/<file>` and has the task's `tests_version`. It also needs its own `--limits-json` with a limit for each task, level and language. Name its tasks with `--tasks`: the default is the four shipped names.
+
 ## Marking
 
 Statuses of a test: `pass`, `wrong-answer`, `over-limit`, `timeout`, `crash`, `oom`, `no-result`, `compile-error`. Only a program that exits with status 0, prints exactly the expected bytes and finishes within the limit passes. A wrong answer whose output is right apart from formatting is flagged `format_only`, and still fails.
@@ -182,6 +202,25 @@ Statuses of a test: `pass`, `wrong-answer`, `over-limit`, `timeout`, `crash`, `o
 Levels nest or not by task (`rung_policy` in `tasks.json`): with `own`, a program for level r is marked on the files of level r; with `nested`, on the files of levels 0 to r. Each file keeps the limit of its own level. Test files are named `r<level>_<group>_<number>`, where the group is edge, small, medium or large, and the marking records the share passed in each group.
 
 A run that stops half way is safe to start again with the same settings (see [Records](#records)). If an attempt has a record but no marking, only the marking is redone.
+
+### Tests that failed before
+
+A program that changes nothing already passes some tests, so "tests passed out of total" flatters it. The marking of a task with [starting code](#starting-code) therefore also holds `start`:
+
+- `tests` and `passed`: the tests of the level, and how many of them passed;
+- `fails`: the tests of the level that are listed in the task's `fails`;
+- `fixed`: how many of those pass now. The share `fixed` of `fails` is the share of the originally failing tests that now pass: a run that changes nothing scores 0 on it, if the list is right;
+- `unchanged`: the answer is the starting program, trailing white space aside.
+
+An answer with no usable program has 0 passed and 0 fixed. An endpoint error and a `grade-error` have no `start`. A test that passed before and fails now does not lower `fixed`; it shows in `passed`.
+
+The list is kept in the marking, not in the record or its fingerprint, so a wrong `fails` can be corrected without asking the model again:
+
+1. Correct `fails` in the tasks file.
+2. Move the `.grade.json` files of the task out of the way. Do not delete them: you may need to put them back.
+3. Run again with the same options. Each record without a marking is marked again from its stored program; the records do not change and no request is sent for them.
+
+This works only while the kernel, the WSL version, the machine factor and the limits file are as they were: otherwise the run is refused as one with [other settings](#records), and the markings must be moved back. A run that still has attempts without a record sends requests for those.
 
 ## Marking one program by hand
 
@@ -217,6 +256,7 @@ The archive of [agent runs](#agent-runs) (`results-agent`) is read the same way,
 - Not counted, shown in the coverage table: no record (`missing`), an endpoint error, and no grade, a `grade-error` or the grade of another record (`not graded`).
 - Cost is the sum of the known costs. An unknown one is counted, as `>=$x (n unknown)` or `unknown (n)`; `free` and `time-billed` endpoints show as such. `other spend` is the warm-ups and the attempts that are not counted. A cost that a later resume looked up is not stored, so it stays unknown here.
 - A setting that differs between or within models is named in the header. The model and the provider pin are not compared. A differing URL is shown as a short hash, never as the URL, which may name a private host.
+- If a counted attempt is of a task with [starting code](#starting-code), a last section, `Tasks with starting code`, names the report style of each such task and shows, by task and level and by language, for those tasks only: attempts that passed every test out of those counted (`*` as above), tests passed `k/n` and originally failing tests that now pass `k/f`, both as counts summed over the runs with their percentage, and the number of runs whose program is [unchanged](#tests-that-failed-before). The other tables count these attempts like any other. Report styles of a task, or lists of failing tests for a task, level and language, that differ are named in the header as other settings are, a list as a short hash.
 
 Exit codes: 0 report printed, 2 a bad folder, no attempt records or a corrupt record.
 

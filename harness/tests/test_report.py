@@ -34,7 +34,7 @@ class Base(unittest.TestCase):
         return A.record_path(self.dir, model, task, language, level, repeat)
 
     def attempt(self, model="alder", task="graph", level=0, language="go", repeat=1, passed=4, grade="graded",
-                wall_s=10, billing="per-request", usd=0.01, fingerprint=(), grader="3", folder=None, **more):
+                wall_s=10, billing="per-request", usd=0.01, fingerprint=(), grader="3", folder=None, block=None, **more):
         """A record and its grade. passed is out of 4 tests; grade is a status, a not-graded reason or None."""
         cost = {"usd": usd, "source": "usage" if usd is not None else "unknown"}
         if billing != "per-request":
@@ -59,8 +59,17 @@ class Base(unittest.TestCase):
             made.update(status="grade-error", reason="x")
         else:
             made.update(status="not-graded", reason=grade)
+        if block is not None:
+            made["start"] = block
         A.write_record(A.grade_path(path), made)
         return path
+
+    def starting(self, model="alder", style="symptoms", task="fix", passed=4, fixed=0, fails=("r0_a", "r0_b"),
+                 unchanged=False, **kw):
+        """An attempt on a task with starting code: its record and the "start" block of its grade."""
+        block = {"tests": 4, "passed": passed, "fails": list(fails), "fixed": fixed, "unchanged": unchanged}
+        return self.attempt(model, task, passed=passed, block=block,
+                            start={"style": style, "file_sha256": "a" * 64, "request_sha256": "b" * 64}, **kw)
 
     def agent(self, model="alder", role="worker", task="graph", level=0, language="go", repeat=1, folder=None, **kw):
         """A record of agent_run.py and its grade, in the folder of its role and model."""
@@ -319,6 +328,77 @@ class Settings(Base):
             "Settings differ: harness_version (alder: 1, 2)",
             "Settings differ: seed_base (alder: 1000, 9000)",
             "No fingerprint, so settings not compared (alder: 1 records)"])
+
+
+class StartingCode(Base):
+    TITLE = "Tasks with starting code"
+
+    def results(self):
+        self.starting("alder", fixed=2)
+        self.starting("alder", repeat=2, passed=2, unchanged=True)
+        self.starting("alder", level=1, passed=3, fixed=1, fails=("r0_a", "r0_b", "r1_a"))
+        self.starting("alder", language="rust", passed=0, grade="extraction-no-code")
+        self.starting("birch", passed=3, fixed=1)
+        self.attempt("alder", "graph")
+
+    def test_hand_worked_figures_after_the_other_tables(self):
+        self.results()
+        out = self.report()
+        head = "passed | tests passed | failing now passing | unchanged |"
+        self.assertIn("## %s\n\nReport style: fix: symptoms.\n\n### By task and level\n" % self.TITLE, out)
+        self.assertGreater(out.index("## " + self.TITLE), out.index("## By language"))
+
+        def section(title):
+            body = out.split("### %s\n\n" % title)[1].split("\n\n")[0].strip().split("\n")
+            return [body[0]] + body[2:]
+
+        self.assertEqual(section("By task and level"), [
+            "| task, level | model | " + head,
+            "| fix 0 | alder | 1/3* 33.3% | 6/12 50.0% | 2/6 33.3% | 1 |",
+            "| fix 0 | birch | 0/1* 0.0% | 3/4 75.0% | 1/2 50.0% | 0 |",
+            "| fix 1 | alder | 0/1* 0.0% | 3/4 75.0% | 1/3 33.3% | 0 |",
+            "| fix 1 | birch | 0/0* | - | - | - |"])
+        self.assertEqual(section("By language"), [
+            "| language | model | " + head,
+            "| go | alder | 1/3* 33.3% | 9/12 75.0% | 3/7 42.9% | 1 |",
+            "| go | birch | 0/1* 0.0% | 3/4 75.0% | 1/2 50.0% | 0 |",
+            "| rust | alder | 0/1* 0.0% | 0/4 0.0% | 0/2 0.0% | 0 |",
+            "| rust | birch | 0/0* | - | - | - |"])
+
+    def test_the_rest_of_the_report_is_as_without_the_blocks(self):
+        self.results()
+        with_blocks = self.report()
+        for root, _, files in os.walk(self.dir):
+            for name in files:
+                if name.endswith(".grade.json"):
+                    grade = A.load_verified(os.path.join(root, name))
+                    grade.pop("start", None)
+                    grade.pop(A.CHECKSUM_FIELD)
+                    A.write_record(os.path.join(root, name), grade)
+        without = self.report()
+        self.assertNotIn(self.TITLE, without)
+        self.assertEqual(with_blocks.split("\n\n## " + self.TITLE)[0] + "\n", without)
+
+    def lines(self):
+        return [line for line in self.report().split("\n") if line.startswith("Settings differ")]
+
+    def test_differing_lists_and_styles_are_named(self):
+        self.starting("alder")
+        self.starting("birch")
+        self.assertEqual(self.lines(), [])
+        self.starting("birch", "inputs", fails=("r0_a",))
+        hashes = [hashlib.sha256(json.dumps(f).encode()).hexdigest()[:12] for f in (["r0_a", "r0_b"], ["r0_a"])]
+        self.assertEqual(self.lines(), ["Settings differ: fails_sha256 for fix 0 go (alder: %s; birch: %s)" % tuple(hashes),
+                                        "Settings differ: report_style for fix (alder: symptoms; birch: inputs)"])
+        self.assertIn("Report style: fix: inputs, symptoms.", self.report())
+
+    def test_an_attempt_without_a_block_gives_no_false_line(self):
+        start = {"style": "symptoms", "file_sha256": "a" * 64, "request_sha256": "b" * 64}
+        self.starting("alder")
+        self.attempt("birch", "fix", outcome="endpoint-error", grade="endpoint-error", start=start)
+        self.attempt("birch", "fix", repeat=2, grade=None, start=start)
+        self.attempt("birch", "fix", repeat=3, grade="grade-error", start=start)
+        self.assertEqual(self.lines(), [])
 
 
 class Refusals(Base):
