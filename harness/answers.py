@@ -5,8 +5,8 @@ The expected answers are tests_dir/expected.json, checked against the tests list
 
     {"questions": [{"n": 1, "id": "r0_<kind>_NN", "type": "int", "answer": "7"}, ...]}
 
-`type` is int, string, stem (a file name, with or without its source-file extension) or set (a comma list, in any
-order). Other keys are ignored. No message of this module holds an expected answer.
+`type` is int, string, stem (a file name, with or without its folder and source-file extension) or set (a comma list,
+in any order). Other keys are ignored. No message of this module holds an expected answer.
 """
 import hashlib
 import json
@@ -47,7 +47,7 @@ def normalise(kind, text):
         return frozenset(items) if all(items) else None
     value = word(text)
     if kind == "stem":
-        value = EXTENSION.sub("", value)
+        value = EXTENSION.sub("", value.rsplit("/", 1)[-1])
     return value if value and not any(c.isspace() or c == "," for c in value) else None
 
 

@@ -87,7 +87,6 @@ def run_grade(work, path, seconds, **kw):
     return [json.loads(x) for x in lines[1:-1]], summary
 
 
-@unittest.skipUnless(have_sandbox(), "needs podman and the python image of the current container version")
 class AnswerTests(unittest.TestCase):
     """The checker of a task that asks questions (answers.py), on made-up questions. No sandbox."""
 
@@ -115,6 +114,14 @@ class AnswerTests(unittest.TestCase):
         reply = ("I think:\r\n  1 : `4`\r\n2: \"Po_T.py\"\n3: Rooibos , 'ASSAM',assam\n4: \u201cAssam\u201d\n"
                  "9: nothing asks this\n- 1: 5\n1) 6\n")
         self.assertEqual(self.statuses(reply), ["pass"] * 4)
+
+    def test_a_file_given_as_a_path_is_taken_by_its_name(self):
+        for given in ("shop/pot.py", "`./shop/pot`", "a/b/Po_T.go"):
+            with self.subTest(given):
+                self.assertEqual(self.statuses("2: %s\n" % given)[1], "pass")
+        self.assertEqual(self.statuses("2: pot/main.py\n")[1], "wrong-answer")
+        self.assertEqual(self.statuses("2: shop/\n")[1], "format")
+        self.assertEqual(AN.normalise("string", "a/b"), "a/b")          # a word that is no file keeps its slash
 
     def test_what_cannot_be_read_is_a_format_failure(self):
         cases = ["", "1: four\n2: the pot\n3: assam,,rooibos\n4: a,b\n", "1: 4.0\n2:\n3: ,\n4: `'`\n",
@@ -148,6 +155,7 @@ class AnswerTests(unittest.TestCase):
         self.assertEqual(AN.grade(work, self.RIGHT)["status"], "grade-error")
 
 
+@unittest.skipUnless(have_sandbox(), "needs podman and the python image of the current container version")
 class GraderTests(unittest.TestCase):
     def test_correct_solution_passes(self):
         path = tiny_tests(fresh("good"), ["r0_a", "r0_b", "r1_a"])

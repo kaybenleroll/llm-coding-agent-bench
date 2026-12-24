@@ -231,7 +231,7 @@ It is run single-reply by `run.py`, whose prompt holds every file under a headin
 |---|---|
 | `int` | A whole number: an optional minus sign and digits |
 | `string` | A word without a space or comma |
-| `stem` | As `string`, with a source-file extension (`.py .ts .go .rs .cpp .hpp .h .java`) left off |
+| `stem` | As `string`, with everything up to the last `/` and a source-file extension (`.py .ts .go .rs .cpp .hpp .h .java`) left off |
 | `set` | A comma list, in any order; no item may be empty |
 
 Only the lines of a reply of the form `number: answer` are read. Spaces, quotes and backticks around a value, letter case and underscores are ignored. A question with no line, with lines that differ, or with a value that cannot be read is wrong and is a format failure.
