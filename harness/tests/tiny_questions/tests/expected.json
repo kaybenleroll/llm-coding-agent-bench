@@ -1,0 +1,6 @@
+{"questions": [
+ {"n": 1, "id": "r0_count_00", "kind": "count", "type": "int", "answer": "4"},
+ {"n": 2, "id": "r0_where_00", "kind": "where", "type": "stem", "answer": "pot"},
+ {"n": 3, "id": "r0_names_00", "kind": "names", "type": "set", "answer": "assam,rooibos"},
+ {"n": 4, "id": "r0_names_01", "kind": "names", "type": "string", "answer": "assam"}
+]}

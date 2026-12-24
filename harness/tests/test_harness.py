@@ -34,6 +34,8 @@ from mock_server import MockServer, make_certs   # noqa: E402
 
 WORK = os.path.join(P.REPO, ".scratch", "harness-tests")
 TINY = os.path.join(HERE, "tiny_task")
+ASKS = os.path.join(HERE, "tiny_questions")      # a made-up task that asks questions
+ANSWERS = "1: 4\n2: pot\n3: rooibos, assam\n4: assam\n"
 TINY_PROMPT = {"spec": os.path.join(TINY, "SPEC.md")}     # a task config, as far as a prompt needs one
 GOOD = "import sys\nprint(sum(int(x) for x in sys.stdin.read().split()))\n"
 WRONG = "print(0)\n"
@@ -1751,6 +1753,140 @@ class StartingGradeTests(ConfigBase):
         self.assertEqual(self.graded()["start"], self.block(2, 2, ["r0_a"], 1, False))
         with open(self.path(), "rb") as fh:
             self.assertEqual(fh.read(), record)
+
+
+class QuestionTests(ConfigBase):
+    """A task of kind "questions" in single-reply runs: several files in the prompt, the reply marked as text."""
+
+    def setUp(self):
+        super().setUp()
+        self.private = os.path.join(self.side_dir(), "private")
+        shutil.copytree(ASKS, self.private)
+        self.tasks = os.path.join(self.private, "tasks.json")
+
+    def argv(self, s, *extra, lang="python"):
+        return ["--base-url", s.base_url, "--billing", "free", "--model", "mock/model:1", "--tasks", "tiny_questions",
+                "--tasks-file", self.tasks, "--tests-list", os.path.join(self.private, "tests.json"), "--languages", lang,
+                "--repeats", "1", "--archive", self.dir, "--cap-s", "30", "--no-warmup",
+                "--limits-json", os.path.join(self.private, "no-such-limits.json"), *extra]
+
+    def ran(self, s, *extra, **kw):
+        rc, out, err = self.main(self.argv(s, *extra, **kw))
+        self.assertEqual(rc, 0, out + err)
+        return out
+
+    def record(self, lang="python"):
+        return self.rec(task="tiny_questions", lang=lang)
+
+    def graded(self, lang="python"):
+        return A.load_verified(A.grade_path(A.record_path(self.dir, "mock/model:1", "tiny_questions", lang, 0, 1)))
+
+    def put(self, path, content):
+        with open(os.path.join(self.private, path), "w", encoding="utf-8") as fh:
+            fh.write(content)
+
+    def test_every_file_is_in_the_prompt_and_the_reply_is_marked_with_nothing_run(self):
+        with MockServer() as s, mock.patch.object(R, "grade_attempt", side_effect=AssertionError("a program was run")):
+            s.default = {"content": ANSWERS}
+            out = self.ran(s, "--machine-factor", "3", lang="python,go")
+            self.assertEqual(len(s.requests), 2)            # level 0 alone, of the default levels
+            sent = s.requests[0]["messages"][0]["content"]
+            self.assertNotIn("tools", s.requests[0])
+            self.assertIn("skip (record exists)", self.ran(s, lang="python,go"))     # another factor changes nothing
+            self.assertEqual(len(s.requests), 2)
+        self.assertIn("grade graded pass", out)
+        rec = self.record()
+        self.assertEqual(rec["prompt"], sent)
+        places = [sent.index(part) for part in ("How many cups", "### `main.py`\n\n```python\nfrom shop.pot",
+                                                "### `shop/pot.py`\n\n```python\nCUPS = 4\n```", "## Your reply")]
+        self.assertEqual(places, sorted(places))
+        for word in ("program", "single code block", "Toolchain", "expected", "r0_count"):
+            self.assertNotIn(word, sent)
+        self.assertEqual((rec["task_kind"], rec["template"], rec["code"], rec["extraction"]["branch"], rec["trusted"]),
+                         ("questions", "single_shot_questions_v1", None, "questions", "yes"))
+        files = {name: P.sha256_file(os.path.join(ASKS, "code", "python", name)) for name in ("main.py", "shop/pot.py")}
+        self.assertEqual(rec["code_files"], files)
+        self.assertEqual([rec["fingerprint"][k] for k in R.CONTAINER_FIELDS], [None] * 3)
+        self.assertEqual([rec["versions"][k] for k in R.CONTAINER_FIELDS], [None] * 3)
+        for language in ("python", "go"):
+            grade = self.graded(language)
+            self.assertEqual((grade["status"], grade["correct"], grade["total"], grade["passed"]), ("graded", 4, 4, True))
+
+    def test_a_tool_call_in_the_reply_is_an_attempt_and_an_endpoint_error_is_not_marked(self):
+        with MockServer() as s:
+            s.script = [{"content": ANSWERS, "tool_calls": [{"name": "bash", "arguments": {"command": "ls"}},
+                                                            {"name": "read", "arguments": {}}]}]
+            self.assertIn("grade graded fail", self.ran(s))
+            s.script = [{"status": 500}]
+            self.ran(s, "--archive", os.path.join(self.dir, "other"), "--languages", "go")
+        self.assertEqual(self.record()["forbidden_tool_calls"], 2)
+        grade = self.graded()
+        self.assertEqual((grade["correct"], grade["forbidden_attempts"], grade["passed"]), (4, 2, False))
+        path = A.record_path(os.path.join(self.dir, "other"), "mock/model:1", "tiny_questions", "go", 0, 1)
+        self.assertEqual(A.load_verified(A.grade_path(path))["status"], "not-graded")
+
+    def test_a_changed_expected_file_stops_the_run_and_a_resume_over_its_marks(self):
+        with MockServer() as s:
+            s.default = {"content": ANSWERS}
+            self.ran(s)
+            with open(os.path.join(self.private, "tests", "expected.json"), "a", encoding="utf-8") as fh:
+                fh.write("\n")
+            for extra, message in (((), "do not match the list"),
+                                   (("--tests-list", self.fresh_list()), "made on other test files")):
+                with self.subTest(message):
+                    rc, _, err = self.main(self.argv(s, *extra))
+                    self.assertEqual(rc, 2, err)
+                    self.assertIn(message, err)
+            self.assertEqual(len(s.requests), 1)
+
+    def fresh_list(self):
+        digest = P.sha256_file(os.path.join(self.private, "tests", "expected.json"))
+        return self.write("fresh.json", {"tests_version": "tiny-q1", "files": {"tests/expected.json": digest}})
+
+    def test_what_cannot_be_asked_is_refused_before_anything_is_written_or_sent(self):
+        code = os.path.join(self.private, "code", "python")
+        with open(self.tasks, encoding="utf-8") as fh:
+            task = json.load(fh)["tiny_questions"]
+
+        def undo(path):
+            return lambda: os.unlink(path)
+
+        def linked():
+            os.symlink(os.path.join(self.private, "SPEC.md"), os.path.join(code, "link.py"))
+            return undo(os.path.join(code, "link.py"))
+
+        def added(name, data):
+            def add():
+                with open(os.path.join(code, name), "wb") as fh:
+                    fh.write(data)
+                return undo(os.path.join(code, name))
+            return add
+
+        def changed(**fields):
+            def change():
+                self.put("tasks.json", json.dumps({"tiny_questions": dict(task, **fields)}))
+                return lambda: self.put("tasks.json", json.dumps({"tiny_questions": task}))
+            return change
+
+        cases = [("a link", linked, "holds a link"),
+                 ("too big", added("big.py", b"#" * P.MAX_START_BYTES), "bytes in all"),
+                 ("not text", added("x.bin", b"\xff\xfe"), "is not UTF-8"),
+                 ("task file", added("TASK.md", b"x"), "the name of the task text"),
+                 ("tests inside", changed(code={"python": "."}), "must not hold one another"),
+                 ("code inside tests", changed(code={"python": "tests"}), "must not hold one another"),
+                 ("no language", changed(code={"go": "code/go"}), "missing or is not a folder"),
+                 ("levels", changed(rungs=[0, 1]), "rungs [0]"),
+                 ("kind", changed(kind="riddles"), "kind is not one")]
+        with MockServer() as s:
+            for label, make, message in cases:
+                with self.subTest(label):
+                    restore = make()
+                    self.assertIn(message, self.refused(s, self.argv(s)))
+                    restore()
+            os.unlink(os.path.join(self.private, "tests", "expected.json"))
+            argv = self.argv(s)                             # without a tests list, the expected file is still needed
+            at = argv.index("--tests-list")
+            self.assertIn("the expected answers cannot be read", self.refused(s, argv[:at] + argv[at + 2:]))
 
 
 class HostVersionTests(unittest.TestCase):

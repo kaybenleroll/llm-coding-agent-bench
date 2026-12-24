@@ -1,0 +1,3 @@
+{
+  "tiny_questions": {"kind": "questions", "spec": "SPEC.md", "tests_dir": "tests", "tests_version": "tiny-q1", "rungs": [0], "code": {"python": "code/python", "go": "code/go"}}
+}

@@ -3,6 +3,9 @@
 The prompt is: header line, the task's COMMON block, the block for the rung, then the environment and answer-form
 text from templates/single_shot_v2.txt filled from languages.json. Only the marked blocks of a SPEC.md are read.
 
+A task of kind "questions" asks about code of several files and has no program (see README.md, "Code questions"): its
+prompt has its own template and holds every file.
+
 A task with "start" hands the model an existing program to change: after the blocks come the request in the chosen
 report style, a sentence naming the program file and, in a single-shot prompt, the program. A task without "start"
 gives the same prompt as if none of this existed.
@@ -16,6 +19,9 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.abspath(os.path.join(HERE, ".."))
 TEMPLATE_NAME = "single_shot_v2"
 TEMPLATE_PATH = os.path.join(HERE, "templates", TEMPLATE_NAME + ".txt")
+QUESTIONS = "questions"         # the "kind" of a task that asks questions; a task without a kind wants a program
+QUESTIONS_TEMPLATE_NAME = "single_shot_questions_v1"
+TASK_FILE = "TASK.md"           # the task text in an agent's folder, so no code file may have the name
 LANGUAGES_PATH = os.path.join(HERE, "languages.json")
 TASKS_PATH = os.path.join(HERE, "tasks.json")
 MAX_START_BYTES = 1 << 20       # longest starting file
@@ -51,6 +57,8 @@ def load_tasks(path=TASKS_PATH):
         for key in ("spec", "tests_dir"):
             if t.get(key) and not os.path.isabs(t[key]):
                 t[key] = os.path.join(base, t[key])
+        if isinstance(t.get("code"), dict):
+            t["code"] = {k: os.path.join(base, v) if isinstance(v, str) else v for k, v in t["code"].items()}
         start = t.get("start")          # its shape is checked by choose_start, for the selected tasks
         if isinstance(start, dict):
             for part in ("files", "requests"):
@@ -168,6 +176,77 @@ def recorded_start(tcfg, name, selected, record):
     return dict(tcfg, start=dict(tcfg["start"], style=style if isinstance(style, str) else None))
 
 
+def is_questions(tcfg):
+    return tcfg is not None and tcfg.get("kind") == QUESTIONS
+
+
+def code_files(tcfg, language):
+    """{relative path, with "/": bytes} of the code a task that asks questions hands out in this language: every file
+    under its folder, sorted by path. ValueError on a link, on anything that is not a file of UTF-8 text without a NUL
+    byte, on more than MAX_START_BYTES in all, or if the folder and the tests folder hold one another."""
+    folders = tcfg.get("code")
+    folder = folders.get(language) if isinstance(folders, dict) else None
+    what = "the code folder for %s" % language
+    if not isinstance(folder, str) or os.path.islink(folder) or not os.path.isdir(folder):
+        raise ValueError("%s is missing or is not a folder" % what)
+    here, tests = os.path.realpath(folder), os.path.realpath(tcfg["tests_dir"])
+    if os.path.commonpath([here, tests]) in (here, tests):
+        raise ValueError("%s and the tests folder must not hold one another" % what)
+
+    def refuse(exc):
+        raise ValueError("%s cannot be read" % what)
+
+    found, total = {}, 0
+    for root, dirs, names in os.walk(folder, onerror=refuse):
+        for name in dirs + names:
+            path = os.path.join(root, name)
+            if os.path.islink(path) or not (os.path.isdir(path) or os.path.isfile(path)) or not name.isprintable():
+                raise ValueError("%s holds a link, something that is not a file, or an unprintable name" % what)
+        for name in names:
+            path = os.path.join(root, name)
+            relative = os.path.relpath(path, folder).replace(os.sep, "/")
+            if relative.split("/")[0] == TASK_FILE:
+                raise ValueError("%s holds %s, the name of the task text" % (what, TASK_FILE))
+            with open(path, "rb") as fh:
+                data = fh.read(MAX_START_BYTES + 1 - total)
+            total += len(data)
+            if total > MAX_START_BYTES:
+                raise ValueError("the files of %s are over %d bytes in all" % (what, MAX_START_BYTES))
+            try:
+                text = data.decode("utf-8")
+            except UnicodeDecodeError:
+                raise ValueError("%s: %s is not UTF-8" % (what, relative)) from None
+            if "\0" in text:
+                raise ValueError("%s: %s holds a NUL byte" % (what, relative))
+            found[relative] = data
+    if not found:
+        raise ValueError("%s is empty" % what)
+    return dict(sorted(found.items()))
+
+
+def code_hashes(tcfg, language):
+    """What the record of a task that asks questions says about what was handed out."""
+    return {name: sha256_bytes(data) for name, data in code_files(tcfg, language).items()}
+
+
+def check_questions(tasks, names, languages):
+    """ValueError unless each selected task has a known kind and, if it asks questions, has level 0 only, no starting
+    program and code that can be handed out in every selected language."""
+    for name in names:
+        tcfg = tasks[name]
+        if tcfg.get("kind") is None:
+            continue
+        try:
+            if tcfg["kind"] != QUESTIONS:
+                raise ValueError("its kind is not one the harness knows (%s)" % QUESTIONS)
+            if tcfg.get("start") is not None or tcfg.get("rungs") != [0] or not tcfg.get("tests_dir"):
+                raise ValueError("a task that asks questions has rungs [0], a tests_dir and no start")
+            for language in languages:
+                code_files(tcfg, language)
+        except (OSError, ValueError) as exc:
+            raise ValueError("task %s: %s" % (name, exc)) from None
+
+
 def task_text(tcfg, rung, entry_file):
     """What the model is told about the task. With starting code: the spec blocks, the request and a sentence, the same
     for every role, that names `entry_file` as the program to change."""
@@ -190,7 +269,10 @@ def build_prompt(tcfg, rung, language, languages=None):
     if language not in languages:
         raise ValueError("unknown language %r (known: %s)" % (language, ", ".join(sorted(languages))))
     L = languages[language]
-    with open(TEMPLATE_PATH, encoding="utf-8") as fh:
+    asks = is_questions(tcfg)
+    template_name = QUESTIONS_TEMPLATE_NAME if asks else TEMPLATE_NAME
+    template_path = os.path.join(HERE, "templates", template_name + ".txt")
+    with open(template_path, encoding="utf-8") as fh:
         template = fh.read()
     text = task_text(tcfg, rung, L["entry_file"])
     if tcfg.get("start") is not None:
@@ -198,14 +280,18 @@ def build_prompt(tcfg, rung, language, languages=None):
     also = ""
     if L.get("also_installed"):
         also = "Also present as dependencies of the above: %s.\n" % ", ".join(L["also_installed"])
+    code = ""
+    if asks:
+        code = "\n\n".join("### `%s`\n\n%s" % (name, _fenced(data.decode("utf-8"), L["fence"]))
+                           for name, data in code_files(tcfg, language).items())
     prompt = template.format(
         language_name=L["name"], task_text=text, toolchain=L["toolchain"], build_run=L["build_run"],
-        packages=", ".join(L["packages"]), also_installed=also, fence=L["fence"], entry_file=L["entry_file"])
+        packages=", ".join(L["packages"]), also_installed=also, fence=L["fence"], entry_file=L["entry_file"], code=code)
     out = {
         "prompt": prompt,
         "prompt_sha256": sha256_text(prompt),
-        "template": TEMPLATE_NAME,
-        "template_sha256": sha256_file(TEMPLATE_PATH),
+        "template": template_name,
+        "template_sha256": sha256_file(template_path),
         "languages_sha256": sha256_file(LANGUAGES_PATH),
         "spec_sha256": sha256_file(tcfg["spec"]),
         "language": language,
@@ -213,4 +299,6 @@ def build_prompt(tcfg, rung, language, languages=None):
     }
     if tcfg.get("start") is not None:
         out["start"] = start_info(tcfg, language)
+    if asks:
+        out["code_files"] = code_hashes(tcfg, language)
     return out

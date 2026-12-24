@@ -222,7 +222,8 @@ def stream_chat(base_url, body, cap_s, api_key=None, now=time.perf_counter, conn
     except a URL or key refused by check_endpoint, which raises ValueError before any connection.
 
     `sent` says whether the request went out (a failure while sending counts). `id`, `response_model` and `router`
-    (openrouter_metadata) are what the server says about the reply, when it says anything.
+    (openrouter_metadata) are what the server says about the reply, when it says anything. `tool_calls` counts the
+    tool calls in the reply: no tool is ever offered here.
 
     An API key the server sends back is replaced by [api-key] throughout, and `redactions` (present only then) counts
     the replacements.
@@ -231,7 +232,8 @@ def stream_chat(base_url, body, cap_s, api_key=None, now=time.perf_counter, conn
     redact = _Redactor(api_key)
     out = {"http_status": None, "error": None, "capped": False, "content": "", "reasoning": "", "finish_reason": None,
            "usage": None, "timings": None, "ttft_s": None, "ttft_content_s": None, "wall_s": None, "n_chunks": 0,
-           "done_marker": False, "sent": False, "id": None, "response_model": None, "router": None}
+           "done_marker": False, "sent": False, "id": None, "response_model": None, "router": None, "tool_calls": 0}
+    calls = set()
     u = urllib.parse.urlparse(base_url.rstrip("/") + "/chat/completions")
     headers = {"Content-Type": "application/json", "Accept": "text/event-stream"}
     if api_key:
@@ -289,6 +291,7 @@ def stream_chat(base_url, body, cap_s, api_key=None, now=time.perf_counter, conn
                             out["ttft_content_s"] = round(now() - t0, 4)
                         out["content"] += cont
                         out["reasoning"] += reas
+                        _note_calls(calls, c.get("index"), d)
                         if c.get("finish_reason"):
                             out["finish_reason"] = c["finish_reason"]
                 if out["error"] is None and not state["capped"] and not out["done_marker"] and out["finish_reason"] is None:
@@ -303,6 +306,8 @@ def stream_chat(base_url, body, cap_s, api_key=None, now=time.perf_counter, conn
         except OSError:
             pass
     out["sent"] = state["sent"]
+    # a reply that stopped to call a tool made at least one attempt, however it was written
+    out["tool_calls"] = len(calls) or int(out["finish_reason"] in ("tool_calls", "function_call"))
     out["capped"] = state["capped"] and state["sent"]
     if state["capped"] and not state["sent"]:
         out["error"] = UNSENT          # the model was never asked, so this is not a capped answer
@@ -314,6 +319,16 @@ def stream_chat(base_url, body, cap_s, api_key=None, now=time.perf_counter, conn
     if redact.count:
         out["redactions"] = redact.count
     return out
+
+
+def _note_calls(calls, choice, delta):
+    """Adds to `calls` one key for each tool call that this delta starts or goes on with."""
+    given = delta.get("tool_calls")
+    for call in given if isinstance(given, list) else [given] if given else []:
+        index = call.get("index", call.get("id")) if isinstance(call, dict) else None
+        calls.add((str(choice), str(index)))
+    if delta.get("function_call"):
+        calls.add((str(choice), "function_call"))
 
 
 def _object(value):

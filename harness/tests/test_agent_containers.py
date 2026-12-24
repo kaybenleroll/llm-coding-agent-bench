@@ -400,6 +400,34 @@ class LimitTests(Images):
         self.assertLess(time.monotonic() - began, 30)
 
 
+class QuestionTests(Images):
+    """harness/agent_run.py on the made-up task that asks questions, in the real image. It needs no test files."""
+
+    def test_a_tool_that_was_not_offered_is_seen_and_fails_the_scout_run(self):
+        base, asks = folder(self), HERE / "tiny_questions"
+        answers = "1: 4\n2: pot\n3: rooibos, assam\n4: assam\n"
+        with MockServer() as mock:
+            mock.turns = [call("delete_all", path="."), call("bash", command="id"), call("ls", path="shop"),
+                          call("grep", pattern="CUPS"), call("read", path="/no/such/file"), {"content": answers}]
+            done = subprocess.run(
+                [sys.executable, "-I", str(REPO / "harness" / "agent_run.py"), "--base-url", mock.base_url,
+                 "--billing", "free", "--model", "m/1", "--role", "scout", "--tasks", "tiny_questions",
+                 "--tasks-file", str(asks / "tasks.json"), "--tests-list", str(asks / "tests.json"),
+                 "--languages", "python", "--repeats", "1", "--archive", str(base / "a")],
+                capture_output=True, text=True, timeout=600, stdin=subprocess.DEVNULL)
+            self.assertEqual(done.returncode, 0, done.stdout[-4000:] + done.stderr[-4000:])
+            results = self.results(mock.requests[-1:])
+        self.assertIn("pot.py", results[2])
+        self.assertIn("CUPS = 4", results[3])
+        cell = base / "a" / "scout__m_1" / "tiny_questions" / "python"
+        rec = A.load_verified(str(cell / "r0_rep1.json"))
+        self.assertEqual((rec["outcome"], rec["forbidden_tool_calls"]), ("ok", 2), rec["tool_log"])
+        self.assertEqual([t["name"] for t in rec["tool_log"]], ["delete_all", "bash", "ls", "grep", "read"])
+        self.assertEqual([t["is_error"] for t in rec["tool_log"]], [True, True, False, False, True])
+        grade = A.load_verified(str(cell / "r0_rep1.grade.json"))
+        self.assertEqual((grade["correct"], grade["forbidden_attempts"], grade["passed"]), (4, 2, False))
+
+
 class EndToEndTests(Images):
     """harness/agent_run.py against the fake model: relay, container, grading, records, resume and the report. The
     programs are the smoke programs, so the marking of task T1 runs and fails them."""

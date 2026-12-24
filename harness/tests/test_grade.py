@@ -21,6 +21,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 HARNESS = os.path.dirname(HERE)
 REPO = os.path.dirname(HARNESS)
 sys.path.insert(0, HARNESS)
+import answers as AN  # noqa: E402
 import grade  # noqa: E402
 import limits  # noqa: E402
 
@@ -84,6 +85,74 @@ def run_grade(work, path, seconds, **kw):
     summary = grade.grade_dir("python", work[0], work[1], path, {n: (seconds, None) for n in names},
                               emit=lines.append, **kw)
     return [json.loads(x) for x in lines[1:-1]], summary
+
+
+class AnswerTests(unittest.TestCase):
+    """The checker of a task that asks questions (answers.py), on made-up questions. No sandbox."""
+
+    TESTS = os.path.join(HERE, "tiny_questions", "tests")
+    RIGHT = "1: 4\n2: pot\n3: assam, rooibos\n4: assam\n"
+
+    def marks(self, reply, **kw):
+        got = AN.grade(self.TESTS, reply, **kw)
+        self.assertEqual(got["status"], "graded", got)
+        return got
+
+    def statuses(self, reply):
+        return ["format" if t.get("format_failure") else t["status"] for t in self.marks(reply)["tests"]]
+
+    def test_the_record_of_a_right_reply(self):
+        got = self.marks(self.RIGHT)
+        self.assertEqual((got["correct"], got["total"], got["format_failures"], got["forbidden_attempts"], got["passed"]),
+                         (4, 4, 0, 0, True))
+        self.assertEqual([t["test"] for t in got["tests"]], ["r0_count_00", "r0_where_00", "r0_names_00", "r0_names_01"])
+        self.assertEqual(got["group_shares"]["names"], {"pass": 2, "total": 2, "share": 1.0})
+        self.assertEqual(got["summary"], {"pass": 4, "total": 4, "grader_version": AN.GRADER_VERSION})
+        self.assertNotIn("rooibos", json.dumps(got))                # no answer is in the grade
+
+    def test_quotes_case_underscores_extensions_and_order_are_ignored(self):
+        reply = ("I think:\r\n  1 : `4`\r\n2: \"Po_T.py\"\n3: Rooibos , 'ASSAM',assam\n4: \u201cAssam\u201d\n"
+                 "9: nothing asks this\n- 1: 5\n1) 6\n")
+        self.assertEqual(self.statuses(reply), ["pass"] * 4)
+
+    def test_a_file_given_as_a_path_is_taken_by_its_name(self):
+        for given in ("shop/pot.py", "`./shop/pot`", "a/b/Po_T.go"):
+            with self.subTest(given):
+                self.assertEqual(self.statuses("2: %s\n" % given)[1], "pass")
+        self.assertEqual(self.statuses("2: pot/main.py\n")[1], "wrong-answer")
+        self.assertEqual(self.statuses("2: shop/\n")[1], "format")
+        self.assertEqual(AN.normalise("string", "a/b"), "a/b")          # a word that is no file keeps its slash
+
+    def test_what_cannot_be_read_is_a_format_failure(self):
+        cases = ["", "1: four\n2: the pot\n3: assam,,rooibos\n4: a,b\n", "1: 4.0\n2:\n3: ,\n4: `'`\n",
+                 "1: 4\n1: 5\n2: pot\n2: main\n3: assam\n3: rooibos\n4: assam\n4: \n"]
+        for reply in cases:
+            with self.subTest(reply):
+                self.assertEqual(self.statuses(reply), ["format"] * 4)
+        self.assertEqual(self.statuses("1: 4\n1: 04\n2: main\n3: assam\n4: assam.py\n"),
+                         ["pass", "wrong-answer", "wrong-answer", "wrong-answer"])
+
+    def test_half_right_passes_and_any_forbidden_attempt_fails(self):
+        for reply, passed in (("1: 4\n2: pot\n", True), ("1: 4\n", False)):
+            with self.subTest(reply):
+                self.assertIs(self.marks(reply)["passed"], passed)
+        got = self.marks(self.RIGHT, forbidden=1)
+        self.assertEqual((got["correct"], got["forbidden_attempts"], got["passed"]), (4, 1, False))
+
+    def test_a_bad_expected_file_is_a_grade_error_that_holds_no_answer(self):
+        work = fresh("answers")
+        good = {"n": 1, "id": "r0_x_00", "type": "int", "answer": "3"}
+        bad = [{}, {"questions": []}, {"questions": [good, good]}, {"questions": [dict(good, type="float")]},
+               {"questions": [dict(good, answer="secretanswer")]}, {"questions": [dict(good, n=True)]}, "not json"]
+        for data in bad:
+            with self.subTest(data=data):
+                with open(os.path.join(work, AN.EXPECTED_NAME), "w", encoding="utf-8") as fh:
+                    fh.write(data if isinstance(data, str) else json.dumps(data))
+                got = AN.grade(work, self.RIGHT)
+                self.assertEqual(got["status"], "grade-error")
+                self.assertNotIn("secretanswer", got["reason"])
+        os.unlink(os.path.join(work, AN.EXPECTED_NAME))
+        self.assertEqual(AN.grade(work, self.RIGHT)["status"], "grade-error")
 
 
 @unittest.skipUnless(have_sandbox(), "needs podman and the python image of the current container version")

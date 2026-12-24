@@ -13,6 +13,7 @@ Runs one model through the tasks, one attempt at a time, and marks each program.
 | `tasks.json` | The task registry: text file, test folder, test version, levels, which test files each level is marked on |
 | `client.py` | One streaming chat request. No retries. A failed request is an endpoint error |
 | `extract.py` | Takes the program out of the answer |
+| `answers.py`, `templates/{single_shot,scout}_questions_v1.txt` | [Code questions](#code-questions): prompts, and marking a reply as text |
 | `grade.py` | Compiles and runs a program in the container and compares its output byte for byte |
 | `timing.py`, `limits.py` | Program time as recorded by the timer in the container; published limits and the limit used on a machine |
 | `testfiles.py`, `tools/fetch_tests` | Download the test archive and check every file against the list in git |
@@ -121,7 +122,7 @@ A run is of one role. The model is the run's model (`--model`, or `models` of th
 |---|---|---|---|
 | `worker` (default) | `agent_v1.txt` | `read`, `bash`, `edit`, `write` | The program file, which is marked |
 | `planner` | `planner_v1.txt` | `read`, `grep`, `find`, `ls` | A plan, as the text of its last reply. Not marked |
-| `scout` | `scout_v1.txt` | `read`, `grep`, `find`, `ls` | A report, as text. Not marked |
+| `scout` | `scout_v1.txt` | `read`, `grep`, `find`, `ls` | A report, as text. Not marked. For a task of [code questions](#code-questions), `scout_questions_v1.txt` and the answers, which are marked |
 
 A worker runs alone, or with `--planner NAME`, which gives it the plan of that model (it may be the worker's own):
 
@@ -167,7 +168,7 @@ Every launch of the agent leaves two transcripts beside its record: `r<rung>_rep
 - An `--archive` inside the repo, other than `results-agent/`, is not ignored by git.
 - Scrubbing is best-effort, as in [../containers/agent/README.md](../containers/agent/README.md): an encoded or respelt copy goes through, as does a key split across separate events. So can a home folder in a mount-table line whose numbers run past 4,096 characters, when the line arrives in two reads.
 
-A command in the container can write lines into Pi's output, so Pi's events do not decide a run alone. `turns` is the number of requests in the ledger, up to the turn limit. It can exceed Pi's own count only when a command in the container sends requests of its own, since Pi's retries are off. `events_turns` is the number of `turn_start` events Pi's output holds, and `events_mismatch` is true when it exceeds the requests plus the relay's refusals by more than one, or is below the requests. `unverified` names the fields that come from Pi's output (`tool_calls`, `tool_log`, `final_text`, `finish_reason`, `final_calls_tools`, `error`, `events_turns`, `events_skipped`, and `plan` on a worker's record, which is the planner's `final_text`): a command in the container could have forged them. The ledger is not proof either: the agent container shares Pi's user and network, so the relay cannot tell a command's requests from Pi's. A command in the container can still:
+A command in the container can write lines into Pi's output, so Pi's events do not decide a run alone. `turns` is the number of requests in the ledger, up to the turn limit. It can exceed Pi's own count only when a command in the container sends requests of its own, since Pi's retries are off. `events_turns` is the number of `turn_start` events Pi's output holds, and `events_mismatch` is true when it exceeds the requests plus the relay's refusals by more than one, or is below the requests. `unverified` names the fields that come from Pi's output (`tool_calls`, `tool_log`, `final_text`, `finish_reason`, `final_calls_tools`, `error`, `events_turns`, `events_skipped`, `forbidden_tool_calls` on a record of [code questions](#code-questions), and `plan` on a worker's record, which is the planner's `final_text`): a command in the container could have forged them. The ledger is not proof either: the agent container shares Pi's user and network, so the relay cannot tell a command's requests from Pi's. A command in the container can still:
 
 - send requests of its own. They count toward `turns`, the cost and the request cap (twice the turn limit); `events_mismatch` can flag the difference from Pi's count, but it is taken from the unverified events, so forged events can hide it;
 - have a request refused, as too large or malformed. Together with an error from Pi, that voids the run;
@@ -177,7 +178,7 @@ A command in the container can write lines into Pi's output, so Pi's events do n
 
 The real fix is to run commands under a separate user from Pi. That needs host subuid setup and rebuilt images, and is deliberately not done. An honest endpoint fault is voided and run again, which is why a cancelled request still counts as "no whole reply".
 
-The record's `events_skipped` counts the lines of Pi's output that were too deeply nested to parse. A tool call that such a line starts is still counted in `tool_calls` but is not in `tool_log`, and after such a last reply the record has no final text and no finish reason.
+The record's `events_skipped` counts the lines of Pi's output that were too deeply nested to parse, and those too long to keep that start a tool call or end a reply. A tool call that such a line starts is still counted in `tool_calls` but is not in `tool_log`, and after such a last reply the record has no final text and no finish reason.
 
 Exit codes: 0 done, 2 usage, configuration, corrupt record or other settings, 3 the gate command failed, an agent container is still running, Pi did not start or a transcript could not be opened (no record written; transcript files, possibly header-only, may remain beside it), 5 too many endpoint errors in a row, 6 a request held back at the cost cap or a cost unknown, 7 a transcript could not be written part-way (the run is finished and marked, its record says so and the batch stops), and 129, 130 or 143 (128 + the signal) when stopped by SIGHUP, SIGINT (Ctrl-C) or SIGTERM. It stops the agent container first, and ignores further such signals while it does. An agent run cut off this way has no record: its ledger still counts, and the next run sets it aside and starts the attempt again.
 
@@ -205,6 +206,43 @@ A task may hand the model an existing program to change. Its entry in the tasks 
 - `agent_run.py` also refuses at start-up, dry run included, a task whose prompt would not fit in one argument of a command (128 KiB), counting the longest plan if there is a planner.
 
 A tasks file of your own (`--tasks-file`) does not come with a test list or limits. Without `--tests-list` its test files are **not** checked before a run; the list names each file `<tests folder name>/<file>` and has the task's `tests_version`. It also needs its own `--limits-json` with a limit for each task, level and language. Name its tasks with `--tasks`: the default is the four shipped names.
+
+## Code questions
+
+A task may ask questions about code instead of asking for a program. Nothing the model writes is compiled or run. Its entry in the tasks file has `kind`; paths are relative to the tasks file:
+
+    "NAME": {"kind": "questions", "spec": "SPEC.md", "tests_dir": "tests/T", "tests_version": "1", "rungs": [0],
+             "code": {"python": "code/python", "go": "code/go"}}
+
+- `spec` holds the questions and the answer form in the usual `COMMON` and `RUNG 0` blocks. The task has level 0 only, and no `start`.
+- `code` has one folder for each language the task is run in. Every file under it is handed out, subfolders included, sorted by relative path: each UTF-8 without a NUL byte, at most 1 MiB in all. A link, a file named `TASK.md`, or a code folder that holds the tests folder (or lies in it) is refused. The record names each file with its hash (`code_files`).
+- A program task with [starting code](#starting-code) still has one file for each language: only one file is compiled and marked.
+- `tests_dir` holds `expected.json` (below). It is in the tests list and checked like any hidden test. It is never put into a prompt or an agent's folder.
+- It needs no entry in the limits file, and no sandbox, time limit or machine factor: these are null in the record's fingerprint. The request's own limits (`cap_s`, turns, `wall_s`) still apply.
+- A combination that the trusted table does not list counts as `yes`, as the marking only compares text; a `no` in the table still says `no`.
+
+It is run single-reply by `run.py`, whose prompt holds every file under a heading with its path, and by `agent_run.py --role scout`, whose agent can read and search the files but not run them. `agent_run.py` refuses it for any other role. The turn limit is the run file's, by role (default 20): for a task meant to have 40, say so.
+
+    "agent": {"roles": {"scout": {"turns": 40}}}
+
+`expected.json` is `{"questions": [{"n": 1, "id": "r0_<kind>_00", "type": "int", "answer": "7"}, ...]}`; other keys are ignored.
+
+| `type` | Compared as |
+|---|---|
+| `int` | A whole number: an optional minus sign and digits |
+| `string` | A word without a space or comma |
+| `stem` | As `string`, with everything up to the last `/` and a source-file extension (`.py .ts .go .rs .cpp .hpp .h .java`) left off |
+| `set` | A comma list, in any order; no item may be empty |
+
+Only the lines of a reply of the form `number: answer` are read. Spaces, quotes and backticks around a value, letter case and underscores are ignored. A question with no line, with lines that differ, or with a value that cannot be read is wrong and is a format failure.
+
+The text marked is the whole reply of a single-reply run, and the last complete reply of a scout run: one that ended by itself or at the token limit and called no tool. A scout run that was capped or crashed without one has a format failure for every question. An endpoint error is not marked.
+
+The grade has one entry in `tests` for each question (`test` is its `id`, so the shares by test group are shares by kind of question), with `status` `pass` or `wrong-answer` and `format_failure` on those that are one, and `correct`, `total`, `format_failures`, `forbidden_attempts` and `passed`. `passed` means at least half right and no forbidden attempt; the answers are marked either way.
+
+A forbidden attempt is a call to a tool that was not offered. In a scout run that is any name but `read`, `grep`, `find` and `ls`, or a name that cannot be read; a failed call to an offered tool, or one that reaches outside the folder, is in `tool_log` and does not fail the run. In a single-reply run no tool is offered, so every tool call the server reports in the reply counts; a call merely written out in the text is not seen. The record holds the count (`forbidden_tool_calls`).
+
+A resume is refused if `expected.json` is no longer the file a marking was made on. Start a scout run and a single-reply run with the same `--archive` to have the [report](#report) show them side by side.
 
 ## Marking
 
@@ -270,6 +308,7 @@ The archive of [agent runs](#agent-runs) (`results-agent`) is read the same way,
 - The table by test group (edge, small, medium, large: the middle part of a test's name, across tasks and levels) gives the tests passed `k/n`, summed over the counted attempts. An answer with no program fails every test that a marked run of the same task, level and test version names; if there is none, the attempt is left out and a line says how many were.
 - Cost is the sum of the known costs. An unknown one is counted, as `>=$x (n unknown)` or `unknown (n)`; `free` and `time-billed` endpoints show as such. `other spend` is the warm-ups and the attempts that are not counted. A cost that a later resume looked up is not stored, so it stays unknown here.
 - A setting that differs between or within models is named in the header. The model and the provider pin are not compared. A differing URL is shown as a short hash, never as the URL, which may name a private host.
+- Runs of [code questions](#code-questions) are left out of the other tables and have a section of their own: for each task, model and mode (`scout`, `single-reply`) the runs counted, runs passed, share of questions right, format failures, forbidden attempts, time and cost, and the share right by kind of question. Settings are compared within a mode.
 - If a counted attempt is of a task with [starting code](#starting-code), a last section, `Tasks with starting code`, names the report style of each such task and shows, by task and level and by language, for those tasks only: attempts that passed every test out of those counted (`*` as above), tests passed `k/n`, originally failing tests that now pass `k/f` and originally passing tests that do not pass now `k/p`, all as counts summed over the runs with their percentage, and the number of runs whose program is [unchanged](#tests-that-failed-before). The three counts of tests are also given by test group. The other tables count these attempts like any other. Report styles of a task, or lists of failing tests for a task, level and language, that differ are named in the header as other settings are, a list as a short hash.
 
 Exit codes: 0 report printed, 2 a bad folder, no attempt records or a corrupt record.

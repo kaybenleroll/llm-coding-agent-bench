@@ -8,7 +8,8 @@
     python3 -I harness/agent_run.py --run-file run.local.json --planner NAME
 
 A run is one role: the worker (the default) writes the program, which is marked; the planner writes a plan and the
-scout a report, both as text, and neither is marked. With --planner a worker is given the plan of that model: the
+scout a report, both as text, and neither is marked. A task that asks questions is run by the scout only, and its last
+reply is marked (README.md, "Code questions"). With --planner a worker is given the plan of that model: the
 planner's record of the same task, language, level and repeat, which is made first if it is missing.
 
 Endpoint, models, keys and run size are those of run.py; the "agent" object of the run file holds the limits. One
@@ -47,6 +48,7 @@ import threading
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import answers as AN     # noqa: E402
 import archive as A      # noqa: E402
 import client as C       # noqa: E402
 import config as CF      # noqa: E402
@@ -70,11 +72,12 @@ TEMPLATES = os.path.join(HERE, "templates")
 PLAN_TEMPLATE_PATH = os.path.join(TEMPLATES, "worker_plan_v1.txt")    # what stands around a plan in a worker's prompt
 
 # A role is its name, its instructions (templates/<template>.txt), its allowed tools and whether its work is marked;
-# its model is given by the invocation and its limits by the run file.
+# its model is given by the invocation and its limits by the run file. "questions" is the instructions for a task that
+# asks questions: only a role that has them takes such a task, and its last reply is then marked.
 READ_ONLY = ("read", "grep", "find", "ls")
 ROLES = {"worker": {"template": "agent_v1", "tools": ("read", "bash", "edit", "write"), "graded": True},
          "planner": {"template": "planner_v1", "tools": READ_ONLY, "graded": False},
-         "scout": {"template": "scout_v1", "tools": READ_ONLY, "graded": False}}
+         "scout": {"template": "scout_v1", "tools": READ_ONLY, "graded": False, "questions": "scout_questions_v1"}}
 ROLE = "worker"
 PI = "/opt/pi/pi"
 EXTENSIONS = ("/opt/agent/command_timeout.ts",)
@@ -84,6 +87,8 @@ MAX_PROGRAM = 1 << 20           # longest program file taken from the agent's fo
 EVENT_LINE = 32 << 20           # longest event line read from Pi; a longer one is skipped
 MAX_TOOL_LOG = 2000
 MAX_TEXT = 100000               # of the final text kept
+MAX_ANSWER_TEXT = 1 << 20       # of the final text kept of a task that asks questions, whose answers may be at its end
+LINE_HEAD = 256                 # bytes kept of an event line too long to read, to tell what it was
 MAX_PLAN_BYTES = 64 << 10       # of a plan put in a prompt, which is one argument: Linux takes at most 128 KiB in one
 MAX_ARG_BYTES = 128 << 10       # that limit, the argument's closing NUL included
 STDERR_TAIL = 4000
@@ -159,8 +164,17 @@ def pi_config(cfg):
     return models, settings
 
 
-def template_path(role):
-    return os.path.join(TEMPLATES, ROLES[role]["template"] + ".txt")
+def template_name(role, tcfg=None):
+    return ROLES[role]["questions" if P.is_questions(tcfg) else "template"]
+
+
+def template_path(role, tcfg=None):
+    return os.path.join(TEMPLATES, template_name(role, tcfg) + ".txt")
+
+
+def marked(role, tcfg):
+    """Whether a run of this role on this task (None: a task that has left the tasks file) is marked."""
+    return ROLES[role]["graded"] or (P.is_questions(tcfg) and "questions" in ROLES[role])
 
 
 def pi_command(prompt, role=ROLE):
@@ -183,7 +197,7 @@ def build_prompt(tcfg, rung, language, command_s, role=ROLE, plan=None):
     """The prompt and its provenance, as prompt.build_prompt gives it. A plan (worker only) goes where the template
     marks it; an empty one adds nothing. The plan is only ever a value that is formatted in, never a format."""
     L = P.load_languages()[language]
-    with open(template_path(role), encoding="utf-8") as fh:
+    with open(template_path(role, tcfg), encoding="utf-8") as fh:
         template = fh.read()
     plan_block = ""
     if plan:
@@ -194,22 +208,29 @@ def build_prompt(tcfg, rung, language, command_s, role=ROLE, plan=None):
     if L.get("also_installed"):
         also = "Also present as dependencies of the above: %s.\n" % ", ".join(L["also_installed"])
     files = ["- `TASK.md`: the task above."]
-    if tcfg.get("start") is not None:
-        files.append("- `%s`: the program to change." % L["entry_file"])
-    files += ["- `examples/%s`: a worked example." % name for name, _ in example_files(tcfg, rung)]
-    files += ["- `%s`: a build file as the marker uses it." % os.path.basename(f) for f in BUILD_FILES.get(language, ())]
-    if language == "typescript":
-        files.append("- `tsconfig.json`: the compiler settings the marker uses.")
+    if P.is_questions(tcfg):
+        files += ["- `%s`" % name for name in P.code_files(tcfg, language)]
+    else:
+        if tcfg.get("start") is not None:
+            files.append("- `%s`: the program to change." % L["entry_file"])
+        files += ["- `examples/%s`: a worked example." % name for name, _ in example_files(tcfg, rung)]
+        files += ["- `%s`: a build file as the marker uses it." % os.path.basename(f)
+                  for f in BUILD_FILES.get(language, ())]
+        if language == "typescript":
+            files.append("- `tsconfig.json`: the compiler settings the marker uses.")
     prompt = template.format(
         language_name=L["name"], task_text=task_text, toolchain=L["toolchain"], build_run=L["build_run"],
         packages=", ".join(L["packages"]), also_installed=also, entry_file=L["entry_file"], command_s=command_s,
         build_command=BUILD_COMMANDS[language].format(entry_file=L["entry_file"]), files="\n".join(files) + "\n",
         plan_block=plan_block)
-    out = {"prompt": prompt, "prompt_sha256": P.sha256_text(prompt), "template": ROLES[role]["template"],
-           "template_sha256": P.sha256_file(template_path(role)), "languages_sha256": P.sha256_file(P.LANGUAGES_PATH),
+    out = {"prompt": prompt, "prompt_sha256": P.sha256_text(prompt), "template": template_name(role, tcfg),
+           "template_sha256": P.sha256_file(template_path(role, tcfg)),
+           "languages_sha256": P.sha256_file(P.LANGUAGES_PATH),
            "spec_sha256": P.sha256_file(tcfg["spec"]), "task_text": task_text, "entry_file": L["entry_file"]}
     if tcfg.get("start") is not None:
         out["start"] = P.start_info(tcfg, language)
+    if P.is_questions(tcfg):
+        out["code_files"] = P.code_hashes(tcfg, language)
     return out
 
 
@@ -372,6 +393,9 @@ def workspace_files(tcfg, rung, language, task_text):
             return fh.read()
 
     files = {"TASK.md": (task_text + "\n").encode("utf-8")}
+    if P.is_questions(tcfg):                    # the code asked about, and nothing that is for building it
+        files.update(P.code_files(tcfg, language))
+        return files
     files.update(("examples/" + name, read(path)) for name, path in example_files(tcfg, rung))
     files.update((os.path.basename(f), read(os.path.join(SANDBOX_IMAGES, f))) for f in BUILD_FILES.get(language, ()))
     if language == "typescript":
@@ -440,12 +464,21 @@ def parse_int(text):
     return int(text) if len(text) <= MAX_INT_CHARS else TOO_LONG
 
 
+class _Overlong(bytes):
+    """The first LINE_HEAD bytes of an event line of more than EVENT_LINE bytes."""
+
+
 class Events:
     """What the record needs from Pi's JSON event stream (docs/json.md of Pi). A line that is not an event is left.
-    A line too deep to parse is counted in events_skipped: a tool call it starts is still counted, and a reply it ends
-    leaves no earlier one standing as the last."""
+    A line too deep or too long to parse is counted in events_skipped: a tool call it starts is still counted, and a
+    reply it ends leaves no earlier one standing as the last.
 
-    def __init__(self):
+    `offered` names the tools of the run. `forbidden` counts the calls to any other, or to one whose name cannot be
+    read: those the replies ask for and those Pi starts are counted apart, and the larger count is taken."""
+
+    def __init__(self, offered=(), max_text=MAX_TEXT):
+        self.offered, self.max_text = frozenset(offered), max_text
+        self.asked_forbidden, self.started_forbidden = 0, 0
         self.turns, self.tool_calls, self.settled = 0, 0, False
         self.events_skipped = 0
         self.started = False        # Pi printed at least one event: the container was launched and Pi ran
@@ -453,12 +486,26 @@ class Events:
         self.final_calls_tools = False      # the last reply asked for a tool, whatever its stop reason says
         self._open = {}
 
+    @property
+    def forbidden(self):
+        return max(self.asked_forbidden, self.started_forbidden)
+
+    def _not_offered(self, name):
+        return not (isinstance(name, str) and name in self.offered)
+
     def feed(self, line):
+        if isinstance(line, _Overlong):
+            self._skip(line)
+            return
         try:
             try:        # nothing of an event is used before this
                 event = bounded(json.loads(line, parse_int=parse_int))
             except RecursionError:          # too deep even to parse
                 self._skip(line)
+                return
+            except ValueError:
+                if TOOL_START_LINE.match(line):         # a tool call all the same, of a name that cannot be read
+                    self._skip(line)
                 return
             kind = event.get("type")
             self.started = self.started or isinstance(kind, str)
@@ -466,6 +513,7 @@ class Events:
                 self.turns += 1
             elif kind == "tool_execution_start":
                 self.tool_calls += 1
+                self.started_forbidden += self._not_offered(event.get("toolName"))
                 if len(self.tool_log) < MAX_TOOL_LOG:
                     entry = {"turn": self.turns, "name": str(event.get("toolName"))[:100],
                              "args": summary(event.get("args")), "duration_ms": None, "is_error": None}
@@ -482,9 +530,11 @@ class Events:
                 content = message.get("content")
                 text = "".join(p.get("text", "") for p in content if isinstance(p, dict) and p.get("type") == "text") \
                     if isinstance(content, list) else ""
-                self.final_text = text[:MAX_TEXT]
-                self.final_calls_tools = isinstance(content, list) and any(
-                    isinstance(p, dict) and p.get("type") == "toolCall" for p in content)
+                self.final_text = text[:self.max_text]
+                calls = [p for p in content if isinstance(p, dict) and p.get("type") == "toolCall"] \
+                    if isinstance(content, list) else []
+                self.final_calls_tools = bool(calls)
+                self.asked_forbidden += sum(self._not_offered(p.get("name")) for p in calls)
             elif kind == "agent_settled":
                 self.settled = True
         except (ValueError, TypeError, KeyError, AttributeError):
@@ -494,15 +544,24 @@ class Events:
         self.events_skipped += 1
         if TOOL_START_LINE.match(line):
             self.tool_calls += 1
+            self.started_forbidden += 1
         elif MESSAGE_END_LINE.match(line) and ASSISTANT_ROLE.search(line):
             self.stop_reason, self.error_message, self.final_text, self.final_calls_tools = None, None, "", False
 
 
+def _overlong(head):
+    """What is put for a line too long to keep: nothing, unless its start says that it matters (Events._skip)."""
+    if TOOL_START_LINE.match(head) or (MESSAGE_END_LINE.match(head) and ASSISTANT_ROLE.search(head)):
+        return [_Overlong(head)]
+    return []
+
+
 def _read_lines(stream, out, tee=None, gone=None):
     """Puts each LF-terminated line of `stream` on the queue, then None. A line of more than EVENT_LINE bytes is dropped
-    whole. `tee` is given all that is read, as it arrives: a last line with no end too, while the stream is still open.
+    whole, but for the first LINE_HEAD bytes of one that starts a tool call or ends a reply (_Overlong). `tee` is given
+    all that is read, as it arrives: a last line with no end too, while the stream is still open.
     Once the event `gone` is set nobody takes lines: the stream is read on for `tee`, and no more are put."""
-    parts, size = [], 0                 # of the line being read; no parts are kept of one too long
+    parts, size, head = [], 0, b""      # of the line being read; no parts are kept of one too long
     try:
         while True:
             data = stream.read1(1 << 16)
@@ -511,24 +570,27 @@ def _read_lines(stream, out, tee=None, gone=None):
             if tee is not None:
                 tee(data)
             if gone is not None and gone.is_set():
-                parts, size = [], 0
+                parts, size, head = [], 0, b""
                 continue
             at = 0
             while at < len(data):
                 end = data.find(b"\n", at) + 1
                 stop = end or len(data)
                 size += stop - at
+                head += data[at:min(stop, at + LINE_HEAD - len(head))]
                 if size <= EVENT_LINE:
                     parts.append(data[at:stop])
                 else:
                     parts = []
                 if end:
-                    if parts and not (gone is not None and gone.is_set()):
-                        out.put(b"".join(parts))
-                    parts, size = [], 0
+                    if not (gone is not None and gone.is_set()):
+                        for line in [b"".join(parts)] if size <= EVENT_LINE else _overlong(head):
+                            out.put(line)
+                    parts, size, head = [], 0, b""
                 at = stop
-        if parts and size < EVENT_LINE:
-            out.put(b"".join(parts))
+        if size:
+            for line in [b"".join(parts)] if size < EVENT_LINE else _overlong(head):
+                out.put(line)
     except (OSError, ValueError):
         pass
     out.put(None)
@@ -593,14 +655,14 @@ def stop_container(proc, name, relay):
     aborting.join()
 
 
-def drive(command, name, events_t, err_t, relay, work, limits, keep):
+def drive(command, name, events_t, err_t, relay, work, limits, keep, events=None):
     """Runs the agent to its end or to a limit. Returns (events, limit that stopped it or None, exit status, seconds,
     StderrLog.tail() of its last `keep` bytes of stderr).
 
     The seconds are the harness's own, without the time the agent waited for cost lookups. All of stdout goes to the
     transcript writer `events_t` and all of stderr to `err_t`, also after a limit or a signal; both are closed here.
     """
-    events, killed = Events(), None
+    events, killed = events or Events(), None
     began = time.monotonic()
     proc = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                             start_new_session=True)
@@ -868,17 +930,26 @@ def role_slug(model, role=ROLE, planner=None):
     return slug if planner is None else "%s__plan__%s" % (slug, A.slug(planner))
 
 
-def plan_of(rec, redact):
-    """(the plan a worker is given from a planner's record, whether it was cut). The record holds untrusted model text.
-
-    Only a last reply that ended by itself or at the token limit is a plan: not the words beside a tool call, nor what
-    came before an error. A planner that was capped or crashed may so leave none. Returned without NUL or surrogates,
-    which an argument or a file cannot hold, without the key and this machine's home folder, and of at most
-    MAX_PLAN_BYTES of UTF-8.
-    """
+def last_reply(rec):
+    """(the last complete reply of a record, whether there is one). Only a last reply that ended by itself or at the
+    token limit is one: not the words beside a tool call, nor what came before an error. A run that was capped or
+    crashed may so have none, and the text is then empty."""
     text = rec.get("final_text")
     if (rec.get("finish_reason") not in ("stop", "length") or rec.get("final_calls_tools") is not False
             or not isinstance(text, str)):
+        return "", False
+    return text, True
+
+
+def plan_of(rec, redact):
+    """(the plan a worker is given from a planner's record, whether it was cut). The record holds untrusted model text.
+
+    Only the last complete reply (last_reply) is a plan; a planner may leave none. Returned without NUL or surrogates,
+    which an argument or a file cannot hold, without the key and this machine's home folder, and of at most
+    MAX_PLAN_BYTES of UTF-8.
+    """
+    text, found = last_reply(rec)
+    if not found:
         return "", False
     text = SURROGATES.sub("\ufffd", text).replace("\x00", "\ufffd")
     data = RL._host_scrubber()(redact(text)).strip().encode("utf-8")
@@ -894,7 +965,8 @@ def agent_limits(cfg, role=ROLE):
 def fingerprint(cfg, model, tcfg, language, rung, repeat, versions, role=ROLE, planner=None):
     """What has to be the same for two records to stand side by side. A resume compares it (preflight). Without a
     task (tcfg None) there is no prompt and no test version. What only marking uses is None for a role that is not
-    marked. The prompt of a worker with a plan is hashed without it: each plan is in its own record."""
+    marked, and what only running a program uses for a role that writes none. The prompt of a worker with a plan is
+    hashed without it: each plan is in its own record."""
     limits, graded = agent_limits(cfg, role), ROLES[role]["graded"]
     pr = build_prompt(tcfg, rung, language, limits["command_s"], role) if tcfg else None
     models, settings = pi_config(cfg)
@@ -905,8 +977,8 @@ def fingerprint(cfg, model, tcfg, language, rung, repeat, versions, role=ROLE, p
           "disk_mb": limits["disk_mb"], "context_window": cfg.agent["context_window"],
           "tools": list(ROLES[role]["tools"]), "pi_settings_sha256": P.sha256_text(pi),
           "agent_version": versions["agent_version"], "prompt_sha256": pr and pr["prompt_sha256"],
-          "template_sha256": P.sha256_file(template_path(role)),
-          "test_version": tcfg.get("tests_version") if tcfg and graded else None,
+          "template_sha256": P.sha256_file(template_path(role, tcfg)),
+          "test_version": tcfg.get("tests_version") if tcfg and marked(role, tcfg) else None,
           "limits_sha256": versions["limits_sha256"] if graded else None,
           "container_version": versions["container_version"],
           "machine_factor": versions["machine_factor"] if graded else None,
@@ -968,8 +1040,9 @@ def run_attempt(cfg, tcfg, model, task, language, rung, repeat, versions, truste
             "--tag", versions["agent_version"][:12], "--command-s", str(limits["command_s"]),
             "--backstop-s", str(backstop), language, "--"] + pi_command(pr["prompt"], role)
         with RL.Relay(cfg, money, relayed, socket_path, ledger) as relay:
-            events, killed, status, wall_s, errors = drive(command, name, events_t, err_t, relay, work, limits,
-                                                          STDERR_TAIL + margin)
+            events, killed, status, wall_s, errors = drive(
+                command, name, events_t, err_t, relay, work, limits, STDERR_TAIL + margin,
+                Events(ROLES[role]["tools"], MAX_ANSWER_TEXT if P.is_questions(tcfg) else MAX_TEXT))
         finished = R.utc_now()
         lookup_s = relay.lookup_wait_s()
     finally:
@@ -998,7 +1071,8 @@ def run_attempt(cfg, tcfg, model, task, language, rung, repeat, versions, truste
     record = {
         "kind": "agent-attempt", "record_schema": A.AGENT_RECORD_SCHEMA, "harness_version": A.HARNESS_VERSION,
         "attempt_id": attempt_id, "role": role, "role_slug": slug, "model": model, "task": task, "language": language,
-        "rung": rung, "repeat": repeat, "seed": seed, "trusted": TR.flag(trusted_table, task, rung, language),
+        "rung": rung, "repeat": repeat, "seed": seed,
+        "trusted": TR.flag(trusted_table, task, rung, language, TR.YES if P.is_questions(tcfg) else TR.NO),
         "endpoint": cfg.base_url.rstrip("/") + "/chat/completions", "pin": cfg.pins.get(model),
         "limits": limits, "tools": list(ROLES[role]["tools"]), "extensions": list(EXTENSIONS),
         "pi_version": pi_version(),
@@ -1034,6 +1108,9 @@ def run_attempt(cfg, tcfg, model, task, language, rung, repeat, versions, truste
     }
     if "start" in pr:                       # tasks with starting code only
         record["start"] = pr["start"]
+    if P.is_questions(tcfg):
+        record.update(task_kind=P.QUESTIONS, code_files=pr["code_files"], forbidden_tool_calls=events.forbidden,
+                      unverified=record["unverified"] + ["forbidden_tool_calls"])
     if plan_record is not None:
         record.update(planner=planner, plan=plan, plan_chars=len(plan), plan_truncated=cut,
                       planner_record_id=plan_record["attempt_id"],
@@ -1078,6 +1155,9 @@ def grade_one(cfg, tcfg, rec, rec_path):
     """Grade the copied program in a fresh no-network container (run.py's grade_attempt)."""
     if rec["outcome"] == R.ENDPOINT_ERROR:
         return R.write_grade(rec_path, rec, R.not_graded(R.ENDPOINT_ERROR))
+    if P.is_questions(tcfg):
+        reply, _ = last_reply(rec)
+        return R.write_grade(rec_path, rec, AN.grade(tcfg["tests_dir"], reply, rec["forbidden_tool_calls"]))
     if rec["extraction"]["status"] != "ok" or rec.get("code") is None:
         grade = R.not_graded("extraction-" + rec["extraction"]["status"])
         if tcfg.get("start") is not None:
@@ -1102,7 +1182,7 @@ def differences(cfg, tcfg, old, model, language, rung, repeat, versions, role, p
     except (OSError, ValueError, KeyError):         # the prompt can no longer be built, so it is not the same
         new = fingerprint(cfg, model, None, *where)
         del new["files_sha256"]                     # prompt_sha256 already says that these are not the same settings
-        if tcfg is not None and ROLES[role]["graded"]:
+        if tcfg is not None and marked(role, tcfg):
             new["test_version"] = tcfg.get("tests_version")
     if tcfg is None:                                # the task has left the tasks file: nothing to compare these with
         for name in ("prompt_sha256", "test_version", "planner_prompt_sha256", "files_sha256"):
@@ -1134,6 +1214,8 @@ def preflight(cfg, tasks, versions):
                 tcfg = P.recorded_start(tasks.get(task), task, cfg.tasks, rec)
                 where = (rec["language"], rec["rung"], rec["repeat"], versions)
                 differing = differences(cfg, tcfg, old, model, *where, role, planner) - ignored
+                if tcfg is None and rec.get("task_kind") == P.QUESTIONS:
+                    differing.discard("template_sha256")    # its instructions are of a kind of task no longer known
             except (ValueError, KeyError, TypeError, AttributeError, RecursionError):
                 print("ABORT: corrupt record %s (it is never overwritten; move it aside)" % path, file=sys.stderr)
                 return False
@@ -1144,7 +1226,7 @@ def preflight(cfg, tasks, versions):
                     factors.add(str(old.get("machine_factor")))
                 causes |= {R.host_cause(differing, old, versions)} - {None}
                 continue                    # the test version says enough about the tests of such a record
-            if not ROLES[role]["graded"]:
+            if not marked(role, tasks.get(task)):
                 continue
             try:
                 changed = R.changed_tests(cfg, tasks.get(task), path, rec, hashes)
@@ -1188,7 +1270,6 @@ def run_model(cfg, model, tasks, versions, trusted_table, money, tried):
     """All attempts of one model. Returns the exit code. `tried` holds the planner records made by this invocation,
     which --rerun-void does not run a second time."""
     slug = role_slug(model, cfg.role, cfg.planner)
-    graded = ROLES[cfg.role]["graded"]
     done, skipped, regraded, unplanned, errors = [], [], [], [], 0
     consecutive = dict.fromkeys(ROLES, 0)       # per role: a planner that answers must not hide a worker that does not
     capped_out = False
@@ -1237,6 +1318,7 @@ def run_model(cfg, model, tasks, versions, trusted_table, money, tried):
             return None, finish(3)
         A.write_record(rec_path, rec)
         rec = A.load_verified(rec_path)
+        graded = marked(role, tcfg)
         said = (" program=%s" % rec["extraction"]["branch"] if ROLES[role]["graded"]
                 else " chars=%d" % len(rec["final_text"]))
         print("%s %s%s turns=%d wall=%ss%s" % (aid, rec["outcome"], "/" + rec["cap_limit"] if rec["capped"] else "",
@@ -1245,14 +1327,14 @@ def run_model(cfg, model, tasks, versions, trusted_table, money, tried):
         if rec["outcome"] == R.ENDPOINT_ERROR:
             errors += 1
             consecutive[role] += 1
-            if ROLES[role]["graded"]:
+            if graded:
                 grade_one(cfg, tcfg, rec, rec_path)
         else:
             consecutive[role] = 0
-            if ROLES[role]["graded"] and not cfg.no_grade:
+            if graded and not cfg.no_grade:
                 g = grade_one(cfg, tcfg, rec, rec_path)
                 print("%s grade %s%s" % (aid, g.get("status"),
-                                         "" if g.get("status") != "graded" else (" pass" if g["all_pass"] else " fail")))
+                                         "" if g.get("status") != "graded" else (" pass" if R.passed(g) else " fail")))
         if rec["transcript_error"]:         # before the other stops: it always ends the batch
             print("ABORT: a transcript of %s was not written in full (%s)" % (aid, rec["transcript_error"]),
                   file=sys.stderr)
@@ -1283,7 +1365,7 @@ def run_model(cfg, model, tasks, versions, trusted_table, money, tried):
                 return 2
             rerun = cfg.rerun_void and rec["outcome"] == R.ENDPOINT_ERROR
             if not rerun:
-                if graded and not os.path.exists(A.grade_path(rec_path)) and (rec["outcome"] == R.ENDPOINT_ERROR
+                if marked(cfg.role, tcfg) and not os.path.exists(A.grade_path(rec_path)) and (rec["outcome"] == R.ENDPOINT_ERROR
                                                                               or not cfg.no_grade):
                     if not R.run_gate(cfg.gate_cmd):
                         print("ABORT: gate failed before grading %s" % aid, file=sys.stderr)
@@ -1439,6 +1521,15 @@ def main(argv=None):
         if l not in langs:
             print("unknown language %s" % l, file=sys.stderr)
             return 2
+    asking = [t for t in cfg.tasks if P.is_questions(tasks[t])]
+    if asking and "questions" not in ROLES[cfg.role]:
+        print("usage: task %s asks questions: run it with --role scout" % asking[0], file=sys.stderr)
+        return 2
+    try:
+        P.check_questions(tasks, cfg.tasks, cfg.languages)
+    except ValueError as exc:
+        print("questions: %s" % exc, file=sys.stderr)
+        return 2
     try:
         P.choose_start(tasks, cfg.tasks, cfg.languages, cfg.report_style)
         check_prompt_sizes(cfg, tasks)
@@ -1450,10 +1541,11 @@ def main(argv=None):
     except (OSError, ValueError) as exc:
         print("trusted table: %s" % exc, file=sys.stderr)
         return 2
-    if cfg.tests_list and not cfg.dry_run and not cfg.no_grade and ROLES[cfg.role]["graded"]:
+    checked = [t for t in cfg.tasks if marked(cfg.role, tasks[t])]
+    if cfg.tests_list and not cfg.dry_run and not cfg.no_grade and checked:
         try:
-            folders = {os.path.basename(tasks[t]["tests_dir"]) for t in cfg.tasks}
-            roots = {os.path.dirname(tasks[t]["tests_dir"]) for t in cfg.tasks}
+            folders = {os.path.basename(tasks[t]["tests_dir"]) for t in checked}
+            roots = {os.path.dirname(tasks[t]["tests_dir"]) for t in checked}
             listing = testfiles.load_list(cfg.tests_list)
             testfiles.check_versions(listing, {os.path.basename(t["tests_dir"]): t.get("tests_version") for t in tasks.values()})
             for root in roots:
@@ -1466,6 +1558,12 @@ def main(argv=None):
             R.check_fails(cfg, tasks)
         except ValueError as exc:
             print("starting code: %s" % exc, file=sys.stderr)
+            return 2
+    if not cfg.dry_run and not cfg.no_grade:
+        try:
+            R.check_expected(tasks, checked)
+        except ValueError as exc:
+            print("questions: %s" % exc, file=sys.stderr)
             return 2
     cfg.archive = os.path.abspath(cfg.archive)
     cfg.socket_dir = os.path.abspath(SOCKET_ROOT if cfg.socket_dir is None else cfg.socket_dir)
