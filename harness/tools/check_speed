@@ -1,0 +1,338 @@
+#!/usr/bin/env -S python3 -I
+"""Check the speed rule of a speed-fix exercise.
+
+    harness/tools/check_speed PLAN --limits-file FILE --task NAME --machine-factor F
+                              --work-dir DIR --out FILE [--languages python,go]
+
+PLAN is a JSON file that names the programs and the tests (see harness/README.md).
+The limit of a test is the published one of FILE (as harness/limits.py reads it) for
+NAME, the level of the test and the language, times F, and at least 2 s. In every
+language:
+
+    handed-out program   still running at 10 x the limit on every large test
+    handed-out program   right, within half the limit, on every other test
+    any other program    on the tests the plan lists for it, still running at the
+                         limit, or right within it
+
+Every program is compiled before the first timed run. The result is written to --out,
+which must not exist yet, after every run, so a run that is cut off keeps what it has.
+Run it on an idle machine. Needs podman and the images (containers/build).
+Exit status: 0 the rule holds, 1 it is missed, 2 it could not be checked in full
+(misses that were found are still listed), 130 interrupted.
+"""
+
+import argparse
+import fnmatch
+import hashlib
+import json
+import math
+import os
+import re
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import limits  # noqa: E402
+import timing  # noqa: E402
+
+HANDED_OUT = "handed-out"
+# What the limit is multiplied by to give the stop time of a run.
+HANDED_OUT_RUNNING, HANDED_OUT_WITHIN = 10.0, 0.5
+OTHER_RUNNING, OTHER_WITHIN = 1.0, 1.0
+# The two things a run can be wanted to do. A status equal to the wanted one is a pass.
+RUNNING, RIGHT = "still-running", "right"
+NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
+CANNOT = (OSError, ValueError, subprocess.SubprocessError, timing.MeasureError)
+
+
+class PlanError(ValueError):
+    pass
+
+
+def say(line, stream=None):
+    """Print at once. A reader that has gone away must not end a long check."""
+    stream = stream or sys.stdout
+    try:
+        print(line, file=stream, flush=True)
+    except (OSError, ValueError):
+        try:
+            os.dup2(os.open(os.devnull, os.O_WRONLY), stream.fileno())
+        except (OSError, ValueError):
+            pass
+
+
+# ---- the plan ----
+
+def _no_duplicates(pairs):
+    found = dict(pairs)
+    if len(found) != len(pairs):
+        raise PlanError("a name appears twice in the plan")
+    return found
+
+
+def _fields(value, what, required, optional=()):
+    if not isinstance(value, dict):
+        raise PlanError("%s must be an object" % what)
+    unknown = sorted(set(value) - set(required) - set(optional))
+    missing = sorted(set(required) - set(value))
+    if unknown or missing:
+        raise PlanError("%s: unknown fields %s, missing fields %s" % (what, unknown, missing))
+
+
+def _matching(patterns, what, names):
+    """The tests that match the list of patterns. A pattern that matches none is an error."""
+    if not isinstance(patterns, list) or not all(isinstance(p, str) for p in patterns):
+        raise PlanError("%s must be a list of patterns" % what)
+    found = set()
+    for pattern in patterns:
+        matched = [name for name in names if fnmatch.fnmatchcase(name, pattern)]
+        if not matched:
+            raise PlanError("%s: %r matches no test" % (what, pattern))
+        found.update(matched)
+    return found
+
+
+def _files(value, what, base, languages):
+    """{language: source file} for the languages to be checked."""
+    _fields(value, what, languages, timing.SUFFIX)
+    found = {}
+    for language in languages:
+        if not isinstance(value[language], str) or not (base / value[language]).is_file():
+            raise PlanError("%s, %s: no file %s" % (what, language, value[language]))
+        found[language] = base / value[language]
+    return found
+
+
+def test_names(folder):
+    """The tests in folder. Every <name>.in needs its <name>.out and the other way round."""
+    if not folder.is_dir():
+        raise PlanError("no tests folder %s" % folder)
+    inputs, outputs = ({f[:-len(end)] for f in os.listdir(folder) if f.endswith(end)}
+                       for end in (".in", ".out"))
+    if inputs != outputs:
+        raise PlanError("tests with only one of .in and .out: %s" % ", ".join(sorted(inputs ^ outputs)))
+    if not inputs:
+        raise PlanError("no tests in %s" % folder)
+    broken = sorted(name + end for name in inputs for end in (".in", ".out")
+                    if not (folder / (name + end)).is_file())
+    if broken:
+        raise PlanError("not a file (a broken link?): %s" % ", ".join(broken))
+    return sorted(inputs)
+
+
+def load_plan(path, languages):
+    """(tests folder, programs). A program is (name, {language: file}, [(test, wanted, multiple)])."""
+    with open(path, encoding="utf-8") as fh:
+        plan = json.load(fh, object_pairs_hook=_no_duplicates)
+    _fields(plan, "the plan", ("tests", "large", "handed_out"), ("others",))
+    base = Path(path).absolute().parent
+    if not isinstance(plan["tests"], str):
+        raise PlanError("tests must be a folder")
+    tests = base / plan["tests"]
+    names = test_names(tests)
+    large = _matching(plan["large"], "large", names)
+    if not large:
+        raise PlanError("no large test")
+    handed_out = [(name, RIGHT, HANDED_OUT_WITHIN) for name in names if name not in large]
+    handed_out += [(name, RUNNING, HANDED_OUT_RUNNING) for name in names if name in large]
+    programs = [(HANDED_OUT, _files(plan["handed_out"], "handed_out", base, languages), handed_out)]
+    others = plan.get("others", {})
+    if not isinstance(others, dict):
+        raise PlanError("others must be an object")
+    for name, other in others.items():
+        if not NAME.fullmatch(name) or name == HANDED_OUT:
+            raise PlanError("%r cannot be the name of another program" % name)
+        _fields(other, name, ("files",), ("still_running", "right_within"))
+        running = _matching(other.get("still_running", []), name + " still_running", names)
+        within = _matching(other.get("right_within", []), name + " right_within", names)
+        if running & within:
+            raise PlanError("%s: both still running and right within on %s"
+                            % (name, ", ".join(sorted(running & within))))
+        if not running | within:
+            raise PlanError("%s: no test to run it on" % name)
+        expected = [(test, RIGHT, OTHER_WITHIN) for test in sorted(within)]
+        expected += [(test, RUNNING, OTHER_RUNNING) for test in sorted(running)]
+        programs.append((name, _files(other["files"], name, base, languages), expected))
+    return tests, programs
+
+
+def plan_cases(programs, languages, data, task, factor):
+    """Every run to be made, with its stop time. A limit that is missing is found here, before any run."""
+    cases = []
+    for language in languages:
+        for name, _, expected in programs:
+            for test, wanted, multiple in expected:
+                published = limits.published(data, task, limits.level_of(test), language)
+                used = timing.limit_used(published, factor)
+                cases.append({"language": language, "program": name, "test": test, "wanted": wanted,
+                              "limit_s": used, "stop_s": multiple * used})
+    return cases
+
+
+# ---- running ----
+
+def compile_all(programs, languages, folder, version):
+    """{(language, program): (src, build)}. Every program that does not compile is named."""
+    built, failed = {}, []
+    for language in languages:
+        for name, files, _ in programs:
+            say("compiling %s %s" % (language, name))
+            where = folder / language / name
+            where.mkdir(parents=True)
+            try:
+                built[language, name] = timing.compile_source(language, files[language], where,
+                                                              str(folder), version)
+            except CANNOT as exc:
+                failed.append("%s %s: %s" % (language, name, exc))
+    if failed:
+        raise PlanError("could not compile:\n" + "\n".join(failed))
+    return built
+
+
+def run_case(case, src, build, tests, folder, version):
+    """(status, seconds, exit status) of one run."""
+    expected = (tests / (case["test"] + ".out")).read_bytes()
+    with open(tests / (case["test"] + ".in"), "rb") as stdin:
+        done = timing.run(case["language"], "run", src=src, build=build, stdin=stdin,
+                          stop_s=case["stop_s"], max_stdout=timing.output_cap(expected),
+                          work_dir=str(folder), version=version)
+    # Without the timer's word on the program, neither wanted thing is shown or ruled out.
+    if not done.over_output and (done.record is None
+                                 or done.record.state in ("interrupted", "not-started")):
+        raise timing.MeasureError("the run was not timed (exit status %d) %s"
+                                  % (done.returncode, done.stderr.decode("utf-8", "replace")[-500:]))
+    status = timing.verdict(done, case["stop_s"])
+    if status == "stopped":
+        status = RUNNING
+    elif status == "ok":
+        status = RIGHT if done.stdout == expected else "wrong-answer"
+    return status, done.time_s, done.returncode
+
+
+def line_of(case):
+    line = "%s %s %s: wanted %s at %.2f s" % (case["language"], case["program"], case["test"],
+                                              case["wanted"], case["stop_s"])
+    if "status" in case:
+        line += ", got %s" % case["status"]
+        if case["seconds"] is not None:
+            line += " after %.2f s" % case["seconds"]
+        if case["status"] == "crash":
+            line += " (exit status %d)" % case["returncode"]
+    return line
+
+
+def save(path, report):
+    """In one step, so that the file is never left half written."""
+    handle, part = tempfile.mkstemp(dir=path.parent, prefix=".check-speed-")
+    try:
+        with os.fdopen(handle, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(report, indent=2) + "\n")
+        os.chmod(part, 0o644)
+        os.replace(part, path)
+    finally:
+        if os.path.exists(part):
+            os.remove(part)
+
+
+def try_save(path, report):
+    try:
+        save(path, report)
+    except OSError as exc:
+        say("check_speed: cannot write %s: %s" % (path, exc), sys.stderr)
+        return False
+    return True
+
+
+def check(args, languages):
+    data = limits.load(args.limits_file)
+    limits_sha256 = limits.fingerprint(args.limits_file)
+    tests, programs = load_plan(args.plan, languages)
+    cases = plan_cases(programs, languages, data, args.task, args.machine_factor)
+    out = args.out.absolute()
+    # Found now, not after the runs. A result that is there already is never written over.
+    if os.path.lexists(out):
+        raise PlanError("%s exists: give another --out, or move it away" % out)
+    if not (out.parent.is_dir() and os.access(out.parent, os.W_OK)):
+        raise PlanError("cannot write %s: there is no folder %s that can be written to" % (out.name, out.parent))
+    version = timing.container_version()
+    for language in languages:
+        timing.require_image(language, version)
+    work = args.work_dir.resolve()      # podman takes a relative path for the name of a volume
+    work.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="speed-", dir=work, ignore_cleanup_errors=True) as name:
+        folder = Path(name)
+        built = compile_all(programs, languages, folder, version)
+        hashes = {}
+        for (language, program), (src, _) in built.items():
+            source = (src / timing.entry_file(language)).read_bytes()
+            hashes.setdefault(language, {})[program] = hashlib.sha256(source).hexdigest()
+        report = {"verdict": "incomplete", "task": args.task, "machine_factor": args.machine_factor,
+                  "limits_sha256": limits_sha256, "container_version": version,
+                  "languages": languages, "programs": hashes, "planned": len(cases), "runs": [],
+                  "misses": [], "errors": []}
+        with open(out, "x"):
+            pass
+        save(out, report)
+        for case in cases:
+            src, build = built[case["language"], case["program"]]
+            try:
+                status, seconds, code = run_case(case, src, build, tests, folder, version)
+            except CANNOT as exc:
+                report["errors"].append("%s: %s" % (line_of(case), exc))
+                say("NOT CHECKED " + report["errors"][-1])
+            else:
+                case.update(status=status, seconds=seconds, returncode=code)
+                report["runs"].append(case)
+                if status != case["wanted"]:
+                    report["misses"].append(line_of(case))
+                try_save(out, report)       # before the line is shown
+                say(line_of(case) + ("" if status == case["wanted"] else "   MISS"))
+                continue
+            try_save(out, report)
+    report["verdict"] = "could-not-check" if report["errors"] else "miss" if report["misses"] else "pass"
+    written = try_save(out, report)
+    if not written:
+        say(json.dumps(report, indent=2))   # a write that fails must not lose the runs
+    if report["misses"]:
+        say("MISSED:\n  " + "\n  ".join(report["misses"]))
+    if report["errors"]:
+        say("COULD NOT CHECK:\n  " + "\n  ".join(report["errors"]))
+    say("%s: the speed rule, %d of %d languages (%s)"
+        % (report["verdict"].upper(), len(languages), len(timing.SUFFIX), ", ".join(languages)))
+    if report["errors"] or not written:
+        return 2
+    return 1 if report["misses"] else 0
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__.split("\n", 1)[0])
+    parser.add_argument("plan", type=Path)
+    parser.add_argument("--limits-file", type=Path, required=True, help="the published limits")
+    parser.add_argument("--task", required=True, help="the exercise's name in the limits file")
+    parser.add_argument("--machine-factor", type=float, required=True, help="see harness/tools/time_machine")
+    parser.add_argument("--work-dir", type=Path, required=True, help="where to put temporary files")
+    parser.add_argument("--out", type=Path, required=True, help="the JSON result; must not exist")
+    parser.add_argument("--languages", default=",".join(timing.SUFFIX), help="default: all six")
+    args = parser.parse_args(argv)
+    if not (math.isfinite(args.machine_factor) and args.machine_factor > 0):
+        parser.error("--machine-factor must be above 0")
+    languages = args.languages.split(",")
+    if set(languages) - set(timing.SUFFIX) or len(set(languages)) != len(languages):
+        parser.error("--languages: a comma list of %s, each once" % ", ".join(timing.SUFFIX))
+    try:
+        return check(args, languages)
+    except KeyboardInterrupt:
+        say("check_speed: interrupted; any runs already made are in --out", sys.stderr)
+        return 130
+    except CANNOT as exc:
+        say("check_speed: %s" % exc, sys.stderr)
+    except Exception as exc:  # a fault here must not read as a missed rule (exit 1)
+        say("check_speed: failed (%s: %s)" % (type(exc).__name__, exc), sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())
