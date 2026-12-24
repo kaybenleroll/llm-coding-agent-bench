@@ -138,7 +138,9 @@ class Base(unittest.TestCase):
         self.graded.append(code)
         os.makedirs(os.path.join(work_dir, "build"))
         passed = "right" in code
-        return {"status": "graded", "all_pass": passed,
+        names = R.select_test_names(tcfg["tests_dir"], rung, tcfg["rung_policy"])
+        tests = [{"test": n, "status": "pass" if passed or n in code.split() else "wrong-answer"} for n in names]
+        return {"status": "graded", "all_pass": passed, "tests": tests,
                 "summary": {"pass": int(passed), "total": 1, "grader_version": "3"}}
 
     def run_main(self, *extra, agent=None, billing="free", repeats=1):
@@ -1161,8 +1163,8 @@ class StartingFilesTests(RoleBase):
         self.assertEqual(len(self.mock.requests), sent)
 
 
-class StartingCodeTests(RoleBase):
-    """A task with "start": the agent finds the program to change in its folder, where its answer is taken from."""
+class StartingCodeBase(RoleBase):
+    """A private tasks file with "tiny" (no starting code), "fix" (two styles) and "fix_one"."""
 
     CODE = b"# `{starting}` code\r\nimport sys\nprint('right')\n"
     PINNED_PROMPT = "872c81f915f195e2a2e4b46c12dd5939a405af28a766dd683bfd995316131d15"     # tiny, level 0, Python
@@ -1177,13 +1179,20 @@ class StartingCodeTests(RoleBase):
         self.put("symptoms.md", b"The totals are wrong.\n")
         self.put("inputs.md", b"One input gives a wrong sum.\n")
         task = {"spec": "SPEC.md", "tests_dir": "tests", "tests_version": "tiny-1", "rungs": [0, 1], "rung_policy": "nested"}
-        files = {"python": "start.py"}
+        self.task = task
         self.tasks = os.path.join(self.private, "tasks.json")
+        self.write_tasks({"python": ["r0_a"]})
+
+    def write_tasks(self, fails, rungs=(0, 1)):
+        """fails None leaves the list of failing tests out."""
+        start = {"files": {"python": "start.py"}}
+        if fails is not None:
+            start["fails"] = fails
+        task = dict(self.task, rungs=list(rungs))
         with open(self.tasks, "w", encoding="utf-8") as fh:
-            json.dump({"tiny": task,
-                       "fix": dict(task, start={"files": files,
-                                                "requests": {"symptoms": "symptoms.md", "inputs": "inputs.md"}}),
-                       "fix_one": dict(task, start={"files": files, "requests": {"recurrence": "symptoms.md"}})}, fh)
+            json.dump({"tiny": self.task,
+                       "fix": dict(task, start=dict(start, requests={"symptoms": "symptoms.md", "inputs": "inputs.md"})),
+                       "fix_one": dict(task, start=dict(start, requests={"recurrence": "symptoms.md"}))}, fh)
 
     def put(self, name, content):
         with open(os.path.join(self.private, name), "wb") as fh:
@@ -1194,6 +1203,10 @@ class StartingCodeTests(RoleBase):
 
     def rec(self, task="fix", slug="worker__m_1"):
         return A.load_verified(os.path.join(self.archive, slug, task, "python", "r0_rep1.json"))
+
+
+class StartingCodeTests(StartingCodeBase):
+    """A task with "start": the agent finds the program to change in its folder, where its answer is taken from."""
 
     def refused_before_anything(self, *extra):
         for dry in ([], ["--dry-run"]):
@@ -1287,6 +1300,98 @@ class StartingCodeTests(RoleBase):
         self.assertEqual((rec["prompt_sha256"], rec["fingerprint"]["files_sha256"]),
                          (self.PINNED_PROMPT, self.PINNED_FILES))
         self.assertNotIn("start", rec)
+
+
+class StartingGradeTests(StartingCodeBase):
+    """The "start" block of the grade. The fake marking passes the tests whose names are words of the program."""
+
+    START = b"# r0_b\nprint('the starting program')\n"
+    PARTLY = "# r0_a r0_b\n"
+
+    def setUp(self):
+        super().setUp()
+        self.put("start.py", self.START)
+        self.write_tasks({"python": ["r1_a", "r0_a"]})
+
+    def grade_path(self, task="fix", rung=0):
+        return os.path.join(self.archive, "worker__m_1", task, "python", "r%d_rep1.grade.json" % rung)
+
+    def graded_as(self, task="fix", rung=0):
+        return A.load_verified(self.grade_path(task, rung))
+
+    def block(self, tests, passed, fails, fixed, unchanged):
+        return {"tests": tests, "passed": passed, "fails": fails, "fixed": fixed, "unchanged": unchanged}
+
+    def test_the_block_for_unchanged_partly_fixed_fully_fixed_and_no_code_answers(self):
+        both = ["r0_a", "r1_a"]
+        cases = [
+            ("unchanged", [DONE], (1, ["r0_a"], 0, True), (1, both, 0, True)),
+            ("partly", [write(self.PARTLY), DONE], (2, ["r0_a"], 1, False), (2, both, 1, False)),
+            ("fully", [write("# r0_a r0_b r1_a\n"), DONE], (2, ["r0_a"], 1, False), (3, both, 2, False)),
+            ("no-code", [write("  \n"), DONE], (0, ["r0_a"], 0, False), (0, both, 0, False)),
+        ]
+        for label, turns, level0, level1 in cases:
+            with self.subTest(label):
+                self.mock.turns = turns
+                self.archive = os.path.join(self.dir, label)
+                self.go("--report-style", "symptoms", "--rungs", "0,1")
+                self.assertEqual(self.graded_as(rung=0)["start"], self.block(2, *level0))
+                self.assertEqual(self.graded_as(rung=1)["start"], self.block(3, *level1))
+        self.assertEqual(self.graded_as()["status"], "not-graded")
+
+    def test_no_block_without_starting_code(self):
+        self.mock.turns = [write(), DONE]
+        self.go("--report-style", "symptoms", tasks="tiny")
+        self.assertEqual(self.graded_as("tiny")["status"], "graded")
+        self.assertNotIn("start", self.graded_as("tiny"))
+
+    def test_no_block_for_an_endpoint_error_regraded_or_not(self):
+        self.mock.turns = [{"status": 500}]
+        self.go("--report-style", "symptoms")
+        for _ in range(2):
+            self.assertEqual(self.graded_as()["reason"], R.ENDPOINT_ERROR)
+            self.assertNotIn("start", self.graded_as())
+            os.rename(self.grade_path(), self.grade_path() + ".aside")
+            self.assertIn("grade-only not-graded", self.go("--report-style", "symptoms"))
+
+    def test_a_list_of_failing_tests_that_cannot_be_used_is_refused_at_start_up(self):
+        cases = [(None, "for python is missing"), ({"python": ["r0_a", "r0_a"]}, "names a test twice"),
+                 ({"python": ["r9_x"]}, "not a test of the task: r9_x"),
+                 ({"python": ["r1_a"]}, "no test that level 0 is marked on")]
+        for fails, message in cases:
+            with self.subTest(message):
+                self.write_tasks(fails)
+                for extra in ([], ["--planner", self.PLANNER]):
+                    out = self.go("--report-style", "symptoms", *extra, status=2)
+                    self.assertIn("starting code: task fix: ", out)
+                    self.assertIn(message, out)
+        self.assertEqual(self.mock.requests, [])
+        self.assertFalse(os.path.exists(self.archive))
+        self.assertFalse(os.path.exists(os.path.join(self.dir, "launches")))
+
+    def test_a_run_that_marks_nothing_needs_no_list(self):
+        self.write_tasks(None)
+        for extra in (["--dry-run"], ["--role", "planner"], ["--role", "scout"], ["--no-grade"]):
+            with self.subTest(extra):
+                self.go("--report-style", "symptoms", *extra)
+        self.assertEqual(self.graded, [])
+
+    def test_a_task_of_one_level_is_accepted_with_the_default_levels(self):
+        self.write_tasks({"python": ["r0_a"]}, rungs=(0,))
+        self.go("--report-style", "symptoms", "--rungs", "0,1,2")
+        self.assertEqual(self.graded_as()["start"], self.block(2, 1, ["r0_a"], 0, True))
+
+    def test_a_corrected_list_is_taken_by_a_regrade_that_sends_nothing(self):
+        self.mock.turns = [write(self.PARTLY), DONE]
+        self.go("--report-style", "symptoms")
+        path = self.grade_path().replace(".grade.json", ".json")
+        record, sent = read_bytes(path), len(self.mock.requests)
+        self.assertEqual(self.graded_as()["start"], self.block(2, 2, ["r0_a"], 1, False))
+        self.write_tasks({"python": ["r0_a", "r0_b", "r1_a"]})
+        os.rename(self.grade_path(), self.grade_path() + ".aside")
+        self.assertIn("grade-only graded", self.go("--report-style", "symptoms"))
+        self.assertEqual(self.graded_as()["start"], self.block(2, 2, ["r0_a", "r0_b"], 2, False))
+        self.assertEqual((read_bytes(path), len(self.mock.requests)), (record, sent))
 
 
 class DecideTests(unittest.TestCase):

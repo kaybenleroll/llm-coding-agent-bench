@@ -181,11 +181,13 @@ A task may hand the model an existing program to change. Its entry in the tasks 
 
     "start": {
       "files":    {"python": "start/solution.py", "go": "start/solution.go"},
-      "requests": {"symptoms": "symptoms.md", "inputs": "inputs.md"}
+      "requests": {"symptoms": "symptoms.md", "inputs": "inputs.md"},
+      "fails":    {"python": ["r0_small_03"], "go": ["r0_small_03"]}
     }
 
 - `files` has one program for each language the task is run in: UTF-8, not blank, no NUL byte, at most 1 MiB.
 - `requests` says what is wrong or wanted, one file for each report style: UTF-8, not blank, no NUL byte. The style names are your own.
+- `fails` names, for each language, the tests that the starting program does not pass. It is used in [marking](#tests-that-failed-before), not sent to the model. To make it, mark the starting program [by hand](#marking-one-program-by-hand) and take the tests whose status is not `pass`. Unless `--dry-run` or `--no-grade` is given, or the role is not marked, a run is refused at start-up if a selected task has no such list for a selected language, if the list names a test twice or one the task does not have, or if a selected level of the task is marked on none of the tests listed.
 - The model gets the task text, the chosen request and a sentence naming the program file (`solution.py`, `Main.java` and so on) as the program to change. In a `run.py` prompt the program follows, in a code block. An agent of any [role](#roles) finds it in its folder under that name; a worker's answer is taken from that file, so an agent that changes nothing answers with the starting program.
 - `--report-style NAME` (or `report_style` in the run file) picks the request. The rule for each task is: the style given if the task has it, else the task's only style, else none. A run is refused (exit 2, nothing written or sent) if a task it selects ends with no style, if no task of the tasks file has the style given, or if a starting file or request it needs is missing or not as above.
 - Use one `--archive` for each style. A record of such a task holds the style and the hashes of the file and the request (`start`). A resume refuses a task it selects whose style, request or program has changed. For records of tasks it does not select, it takes the style stored in each record.
@@ -200,6 +202,25 @@ Statuses of a test: `pass`, `wrong-answer`, `over-limit`, `timeout`, `crash`, `o
 Levels nest or not by task (`rung_policy` in `tasks.json`): with `own`, a program for level r is marked on the files of level r; with `nested`, on the files of levels 0 to r. Each file keeps the limit of its own level. Test files are named `r<level>_<group>_<number>`, where the group is edge, small, medium or large, and the marking records the share passed in each group.
 
 A run that stops half way is safe to start again with the same settings (see [Records](#records)). If an attempt has a record but no marking, only the marking is redone.
+
+### Tests that failed before
+
+A program that changes nothing already passes some tests, so "tests passed out of total" flatters it. The marking of a task with [starting code](#starting-code) therefore also holds `start`:
+
+- `tests` and `passed`: the tests of the level, and how many of them passed;
+- `fails`: the tests of the level that are listed in the task's `fails`;
+- `fixed`: how many of those pass now. The share `fixed` of `fails` is the share of the originally failing tests that now pass: a run that changes nothing scores 0 on it, if the list is right;
+- `unchanged`: the answer is the starting program, trailing white space aside.
+
+An answer with no usable program has 0 passed and 0 fixed. An endpoint error and a `grade-error` have no `start`. A test that passed before and fails now does not lower `fixed`; it shows in `passed`.
+
+The list is kept in the marking, not in the record or its fingerprint, so a wrong `fails` can be corrected without asking the model again:
+
+1. Correct `fails` in the tasks file.
+2. Move the `.grade.json` files of the task out of the way. Do not delete them: you may need to put them back.
+3. Run again with the same options. Each record without a marking is marked again from its stored program; the records do not change and no request is sent for them.
+
+This works only while the kernel, the WSL version, the machine factor and the limits file are as they were: otherwise the run is refused as one with [other settings](#records), and the markings must be moved back. A run that still has attempts without a record sends requests for those.
 
 ## Marking one program by hand
 
@@ -235,6 +256,7 @@ The archive of [agent runs](#agent-runs) (`results-agent`) is read the same way,
 - Not counted, shown in the coverage table: no record (`missing`), an endpoint error, and no grade, a `grade-error` or the grade of another record (`not graded`).
 - Cost is the sum of the known costs. An unknown one is counted, as `>=$x (n unknown)` or `unknown (n)`; `free` and `time-billed` endpoints show as such. `other spend` is the warm-ups and the attempts that are not counted. A cost that a later resume looked up is not stored, so it stays unknown here.
 - A setting that differs between or within models is named in the header. The model and the provider pin are not compared. A differing URL is shown as a short hash, never as the URL, which may name a private host.
+- If a counted attempt is of a task with [starting code](#starting-code), a last section, `Tasks with starting code`, names the report style of each such task and shows, by task and level and by language, for those tasks only: attempts that passed every test out of those counted (`*` as above), tests passed `k/n` and originally failing tests that now pass `k/f`, both as counts summed over the runs with their percentage, and the number of runs whose program is [unchanged](#tests-that-failed-before). The other tables count these attempts like any other. Report styles of a task, or lists of failing tests for a task, level and language, that differ are named in the header as other settings are, a list as a short hash.
 
 Exit codes: 0 report printed, 2 a bad folder, no attempt records or a corrupt record.
 

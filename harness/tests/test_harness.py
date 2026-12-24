@@ -1485,6 +1485,170 @@ class StartingCodeTests(ConfigBase):
                 CF.load_run_file(self.run_file("mock", report_style=bad))
 
 
+class StartingGradeTests(ConfigBase):
+    """The "start" block of the grade of a task with starting code, and the list of failing tests (fails) it needs.
+    No sandbox: a program passes the tests whose names are words of it."""
+
+    START = "# r0_b\nprint('the starting program')\n"
+    PARTLY = "# r0_a r0_b\n"
+    FULLY = "# r0_a r0_b r1_a\n"
+    FAILS = {"python": ["r1_a", "r0_a"]}
+
+    def setUp(self):
+        super().setUp()
+        self.private = os.path.join(self.side_dir(), "private")
+        shutil.copytree(TINY, self.private)
+        self.put("start.py", self.START)
+        self.put("symptoms.md", "The totals are wrong.\n")
+        self.tasks = os.path.join(self.private, "tasks.json")
+        self.limits = os.path.join(self.private, "limits.json")
+        self.write_limits("tiny", "fix")
+        self.write_tasks(self.FAILS)
+        patch = mock.patch.object(R.G, "grade_dir", self.grade_dir)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def put(self, name, content):
+        with open(os.path.join(self.private, name), "w", encoding="utf-8", newline="") as fh:
+            fh.write(content)
+
+    def write_limits(self, *tasks):
+        of = {str(rung): {"python": 5.0, "go": 5.0} for rung in (0, 1)}
+        self.put("limits.json", json.dumps({"timing_program_s": 0.5, "limits": {t: of for t in tasks}}))
+
+    def write_tasks(self, fails, rungs=(0, 1), policy="nested"):
+        """A tasks file with "tiny" (no starting code) and "fix"; fails None leaves the list out."""
+        task = {"spec": "SPEC.md", "tests_dir": "tests", "tests_version": "tiny-1", "rungs": [0, 1], "rung_policy": "nested"}
+        start = {"files": {"python": "start.py", "go": "start.py"}, "requests": {"symptoms": "symptoms.md"}}
+        if fails is not None:
+            start["fails"] = fails
+        fix = dict(task, rungs=list(rungs), rung_policy=policy, start=start)
+        self.put("tasks.json", json.dumps({"tiny": task, "fix": fix}))
+
+    def grade_dir(self, language, src, build, tests_dir, limits, emit=print, names=None, **kw):
+        with open(os.path.join(src, P.load_languages()[language]["entry_file"]), encoding="utf-8") as fh:
+            words = fh.read().split()
+        for name in names:
+            emit(json.dumps({"test": name, "status": "pass" if name in words else "wrong-answer"}))
+        passed = len(set(names).intersection(words))
+        return {"total": len(names), "pass": passed, "all_pass": passed == len(names), "grader_version": "3"}
+
+    def argv(self, s, *extra, tasks="fix", **kw):
+        argv = self.args(s, "--tasks-file", self.tasks, "--limits-json", self.limits, "--no-warmup", *extra,
+                         tasks=tasks, **kw)
+        return [a for a in argv if a != "--no-grade"] + (["--no-grade"] if "--no-grade" in extra else [])
+
+    def ran(self, s, *extra, **kw):
+        rc, out, err = self.main(self.argv(s, *extra, **kw))
+        self.assertEqual(rc, 0, err)
+        return out
+
+    def path(self, rung=0, task="fix", archive=None):
+        return A.record_path(archive or self.dir, "mock/model:1", task, "python", rung, 1)
+
+    def graded(self, rung=0, task="fix", archive=None):
+        return A.load_verified(A.grade_path(self.path(rung, task, archive)))
+
+    def block(self, tests, passed, fails, fixed, unchanged):
+        return {"tests": tests, "passed": passed, "fails": fails, "fixed": fixed, "unchanged": unchanged}
+
+    def test_the_block_for_unchanged_partly_fixed_fully_fixed_and_no_code_answers(self):
+        both = ["r0_a", "r1_a"]
+        cases = [
+            ("unchanged", fence(self.START + "  \n\n"), (1, ["r0_a"], 0, True), (1, both, 0, True)),
+            ("partly", fence(self.PARTLY), (2, ["r0_a"], 1, False), (2, both, 1, False)),
+            ("fully", fence(self.FULLY), (2, ["r0_a"], 1, False), (3, both, 2, False)),
+            ("no-code", "I cannot.", (0, ["r0_a"], 0, False), (0, both, 0, False)),
+        ]
+        with MockServer() as s:
+            for label, answer, level0, level1 in cases:
+                with self.subTest(label):
+                    s.default = {"content": answer}
+                    archive = os.path.join(self.dir, label)
+                    self.ran(s, "--archive", archive, rungs="0,1")
+                    self.assertEqual(self.graded(0, archive=archive)["start"], self.block(2, *level0))
+                    self.assertEqual(self.graded(1, archive=archive)["start"], self.block(3, *level1))
+        self.assertEqual(self.graded(archive=os.path.join(self.dir, "no-code"))["status"], "not-graded")
+
+    def test_no_block_without_starting_code_nor_for_a_grade_error(self):
+        with MockServer() as s:
+            s.default = {"content": fence(self.FULLY)}
+            self.ran(s, tasks="tiny")
+            self.assertEqual(self.graded(task="tiny")["status"], "graded")
+            self.assertNotIn("start", self.graded(task="tiny"))
+            self.write_limits("tiny")                   # none for "fix"
+            other = os.path.join(self.dir, "other")     # other limits, so another archive
+            self.ran(s, "--archive", other)
+        self.assertEqual(self.graded(archive=other)["status"], "grade-error")
+        self.assertNotIn("start", self.graded(archive=other))
+
+    def test_no_block_for_an_endpoint_error_regraded_or_not(self):
+        with MockServer() as s:
+            s.default = {"status": 500}
+            self.ran(s)
+            self.assertNotIn("start", self.graded())
+            os.rename(A.grade_path(self.path()), A.grade_path(self.path()) + ".aside")
+            self.assertIn("grade-only not-graded", self.ran(s))
+            self.assertEqual(len(s.requests), 1)
+        self.assertEqual(self.graded()["reason"], "extraction-no-code")     # as it looks to a regrade
+        self.assertNotIn("start", self.graded())
+
+    def test_a_list_of_failing_tests_that_cannot_be_used_is_refused_at_start_up(self):
+        cases = [
+            ("no fails", None, {}, "for python is missing"),
+            ("not an object", ["r0_a"], {}, "for python is missing"),
+            ("a language without a list", self.FAILS, {"lang": "python,go"}, "for go is missing"),
+            ("not a list", {"python": "r0_a"}, {}, "not a list of test names"),
+            ("not names", {"python": [1]}, {}, "not a list of test names"),
+            ("twice", {"python": ["r0_a", "r0_a"]}, {}, "names a test twice"),
+            ("not a test", {"python": ["r0_a", "r9_x"]}, {}, "not a test of the task: r9_x"),
+            ("empty", {"python": []}, {}, "no test that level 0 is marked on"),
+            ("no test of a level", {"python": ["r1_a"]}, {}, "no test that level 0 is marked on"),
+            ("no test of its own level", {"python": ["r0_a"]}, {"policy": "own"}, "no test that level 1 is marked on"),
+        ]
+        with MockServer() as s:
+            for label, fails, how, message in cases:
+                with self.subTest(label):
+                    self.write_tasks(fails, policy=how.get("policy", "nested"))
+                    argv = self.argv(s, rungs="0,1", lang=how.get("lang", "python"))
+                    self.assertNotIn("--tests-list", argv)
+                    err = self.refused(s, argv)
+                    self.assertIn("starting code: task fix: ", err)
+                    self.assertIn(message, err)
+
+    def test_a_dry_run_and_a_run_that_marks_nothing_need_no_list(self):
+        self.write_tasks(None)
+        with MockServer() as s:
+            self.ran(s, "--dry-run")
+            self.assertEqual(s.requests, [])
+            self.ran(s, "--no-grade")
+            self.assertEqual(len(s.requests), 1)
+        self.assertFalse(os.path.exists(A.grade_path(self.path())))
+
+    def test_a_task_of_one_level_is_accepted_with_the_default_levels(self):
+        self.write_tasks({"python": ["r0_a"]}, rungs=(0,))
+        with MockServer() as s:
+            s.default = {"content": fence(self.PARTLY)}
+            self.ran(s, rungs="0,1,2")
+            self.assertEqual(len(s.requests), 1)
+        self.assertEqual(self.graded()["start"], self.block(2, 2, ["r0_a"], 1, False))
+
+    def test_a_corrected_list_is_taken_by_a_regrade_that_sends_nothing(self):
+        with MockServer() as s:
+            s.default = {"content": fence(self.PARTLY)}
+            self.ran(s)
+            with open(self.path(), "rb") as fh:
+                record = fh.read()
+            self.assertEqual(self.graded()["start"], self.block(2, 2, ["r0_a"], 1, False))
+            self.write_tasks({"python": ["r0_a", "r0_b", "r1_a"]})
+            os.rename(A.grade_path(self.path()), A.grade_path(self.path()) + ".aside")
+            self.assertIn("grade-only graded", self.ran(s))
+            self.assertEqual(len(s.requests), 1)
+        self.assertEqual(self.graded()["start"], self.block(2, 2, ["r0_a", "r0_b"], 2, False))
+        with open(self.path(), "rb") as fh:
+            self.assertEqual(fh.read(), record)
+
+
 class HostVersionTests(unittest.TestCase):
     def versions(self, release="6.6.1-microsoft-standard-WSL2", out=b"2.0.0.0\n", status=0, error=None):
         uname = os.uname_result(("Linux", "secret-host", release, "v", "x86_64"))

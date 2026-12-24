@@ -1068,11 +1068,16 @@ def grade_one(cfg, tcfg, rec, rec_path):
     if rec["outcome"] == R.ENDPOINT_ERROR:
         return R.write_grade(rec_path, rec, R.not_graded(R.ENDPOINT_ERROR))
     if rec["extraction"]["status"] != "ok" or rec.get("code") is None:
-        return R.write_grade(rec_path, rec, R.not_graded("extraction-" + rec["extraction"]["status"]))
+        grade = R.not_graded("extraction-" + rec["extraction"]["status"])
+        if tcfg.get("start") is not None:
+            grade["start"] = R.start_grade(tcfg, rec["language"], rec["rung"], None, [])
+        return R.write_grade(rec_path, rec, grade)
     work = os.path.join(cfg.archive, ".work", rec["attempt_id"], "grade")     # not the folder the agent wrote in
     remove_tree(work)
     grade = R.grade_attempt(cfg, rec["task"], tcfg, rec["language"], rec["rung"], rec["code"], work)
     remove_tree(os.path.join(work, "build"))
+    if tcfg.get("start") is not None and grade["status"] == "graded":
+        grade["start"] = R.start_grade(tcfg, rec["language"], rec["rung"], rec["code"], grade["tests"])
     return R.write_grade(rec_path, rec, well_formed(grade))
 
 
@@ -1428,6 +1433,12 @@ def main(argv=None):
                 testfiles.verify(listing, root, folders)
         except (OSError, ValueError) as exc:
             print("test files: %s (download them with harness/tools/fetch_tests)" % exc, file=sys.stderr)
+            return 2
+    if not cfg.dry_run and not cfg.no_grade and ROLES[cfg.role]["graded"]:
+        try:
+            R.check_fails(cfg, tasks)
+        except ValueError as exc:
+            print("starting code: %s" % exc, file=sys.stderr)
             return 2
     cfg.archive = os.path.abspath(cfg.archive)
     if cfg.dry_run:
