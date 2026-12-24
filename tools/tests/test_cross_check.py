@@ -7,6 +7,7 @@ sandbox and is skipped without podman and the python image. Work files go to .sc
 --out is there too, so the refusal of a folder inside the repository is switched off except in its own test.
 """
 import contextlib
+import hashlib
 import importlib.machinery
 import importlib.util
 import io
@@ -15,6 +16,7 @@ import os
 import shutil
 import subprocess
 import sys
+import threading
 import unittest
 from unittest import mock
 
@@ -267,6 +269,135 @@ class SpendTests(Base):
         self.assertEqual(len(s.requests), 2)
 
 
+class CutOffTests(Base):
+    """A run that stops while a request is out."""
+
+    def cut_off_at(self, s, nth, billing):
+        sent = []
+        real = X.C.stream_chat
+
+        def stream_chat(*a, **kw):
+            sent.append(a)
+            if len(sent) == nth:
+                raise KeyboardInterrupt
+            return real(*a, **kw)
+
+        with mock.patch.object(X.C, "stream_chat", stream_chat), self.assertRaises(KeyboardInterrupt):
+            self.check(s, billing=billing, budget_usd=1.0)
+
+    def test_a_cut_off_request_stops_a_paid_rerun_until_its_record_is_moved(self):
+        s = self.server(*[reply(cost=0.1)] * 3)
+        self.cut_off_at(s, 2, "per-request")
+        self.assertEqual(len(s.requests), 1)
+        left = [p for p in self.records() if "birch_two" in p]
+        code, out, _ = self.check(s, billing="per-request", budget_usd=1.0)
+        self.assertEqual(code, 6, out)
+        self.assertEqual(len(s.requests), 1)
+        self.assertIn("cost unknown for %s" % left[0], out)
+        out = self.check(s, "--dry-run", billing="per-request", budget_usd=1.0)[1]
+        self.assertIn("recorded spend: 0.1 USD known, plus 1 of unknown cost", out)
+        self.assertEqual(out.count("collected=True"), 1)
+        os.rename(left[0], os.path.join(self.dir, "moved.json"))
+        code, out, _ = self.check(s, billing="per-request", budget_usd=1.0)
+        self.assertEqual(code, 0, out)
+        self.assertEqual([r["model"] for r in s.requests], MODELS)
+
+    def test_a_cut_off_request_that_costs_nothing_is_asked_again(self):
+        s = self.server(*[reply()] * 3)
+        self.cut_off_at(s, 2, "free")
+        code, out, _ = self.check(s)
+        self.assertEqual(code, 0, out)
+        self.assertEqual([r["model"] for r in s.requests], MODELS)
+        code, out, _ = self.check(s, billing="per-request", budget_usd=1.0)      # free requests are not spend
+        self.assertEqual(code, 0, out)
+
+
+class AnswerTests(Base):
+    """Which answers are kept, and how what a program did is read."""
+
+    def unused(self, s, step, *extra):
+        """`step` is the second model's answer: it holds a program, which must not be kept."""
+        s.script = [reply(), step, reply(), reply()]
+        code, out, _ = self.check(s, *extra)
+        self.assertEqual(code, 5, out)
+        self.assertIn("MISSING: no program from birch/two", out)
+        code, out, _ = self.check(s, *extra)
+        self.assertEqual(code, 0, out)
+        self.assertEqual(len(s.requests), 4)
+
+    def test_an_answer_stopped_at_the_token_limit_is_not_kept(self):
+        self.unused(self.server(), reply(finish="length"))
+
+    def test_an_answer_cut_off_by_the_wall_clock_is_not_kept(self):
+        never = threading.Event()
+        self.addCleanup(never.set)
+        self.unused(self.server(), reply(wait_midway=never), "--cap-s", "1")
+
+    def test_an_answer_from_a_broken_stream_is_not_kept(self):
+        self.unused(self.server(), {"content": reply()["content"], "drop": True})
+
+    def fake_run(self, status, detail=None, output=None):
+        seen = []
+
+        def run_one(language, src, build, in_path, expected, limit_s, *a, **kw):
+            seen.append(limit_s)
+            return status, 0.0, 0, expected if output == "expected" else output, detail
+
+        patch = mock.patch.object(X.G, "run_one", run_one)
+        patch.start()
+        self.addCleanup(patch.stop)
+        return seen
+
+    def test_a_right_output_over_the_time_limit_agrees(self):
+        seen = self.fake_run("over-limit", output="expected")
+        code, out, _ = self.check(self.server(*[reply()] * 3), "--limit-s", "7")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(set(seen), {7.0})
+
+    def test_outputs_too_large_to_keep_are_not_taken_to_be_the_same(self):
+        self.fake_run("wrong-answer", "output too large")
+        code, out, _ = self.check(self.server(*[reply()] * 3))
+        self.assertEqual(code, 1, out)
+        self.assertIn("no output to compare: wrong-answer (output too large)", out)
+        self.assertNotIn("check the test", out)
+
+    def test_one_program_alone_does_not_put_the_test_in_doubt(self):
+        code, out, _ = self.check(self.server(reply(BROKEN), reply(BROKEN), reply(ZERO)))
+        self.assertEqual(code, 1, out)
+        self.assertIn("1 programs run", out)
+        self.assertNotIn("check the test", out)
+
+
+class ReuseTests(Base):
+    def test_a_changed_description_or_address_asks_again(self):
+        spec = os.path.join(self.dir, "SPEC.md")
+        shutil.copy(os.path.join(TINY, "SPEC.md"), spec)
+        shutil.copytree(os.path.join(TINY, "tests"), os.path.join(self.dir, "tests"))
+        tasks = os.path.join(self.dir, "tasks.json")
+        with open(tasks, "w", encoding="utf-8") as fh:
+            json.dump({"tiny": {"spec": "SPEC.md", "tests_dir": "tests", "tests_version": "1", "rungs": [0],
+                                "rung_policy": "own"}}, fh)
+        first, other = self.server(*[reply()] * 6), self.server(*[reply()] * 3)
+        for _ in range(2):
+            self.assertEqual(self.check(first, tasks_file=tasks)[0], 0)
+        self.assertEqual(len(first.requests), 3)
+        self.assertEqual(self.check(other, tasks_file=tasks)[0], 0)
+        self.assertEqual(len(other.requests), 3)
+        with open(spec, encoding="utf-8") as fh:
+            text = fh.read()
+        with open(spec, "w", encoding="utf-8") as fh:
+            fh.write(text.replace("at most 100 integers", "at most 200 integers"))
+        self.assertEqual(self.check(first, tasks_file=tasks)[0], 0)
+        self.assertEqual(len(first.requests), 6)
+
+    def test_an_out_folder_with_pattern_characters_is_read_back(self):
+        s = self.server(*[reply()] * 3)
+        for _ in range(2):
+            code, out, _ = self.check(s, out=os.path.join(self.dir, "run[1]"))
+            self.assertEqual(code, 0, out)
+        self.assertEqual(len(s.requests), 3)
+
+
 class PaidEndpointTests(Base):
     """A run through a catalogue endpoint of kind openrouter with a key, as a real run is, but the endpoint is the fake
     server, the catalogue and the keys folder are made here and the key is not one."""
@@ -330,12 +461,78 @@ class PaidEndpointTests(Base):
         self.assertEqual(headers["Authorization"], "Bearer " + self.KEY)
 
 
+    def test_a_key_is_not_sent_over_plain_http_and_nothing_is_recorded(self):
+        with open(X.CF.CATALOGUE_PATH, "w", encoding="utf-8") as fh:
+            json.dump({"endpoints": {"paid": {"base_url": "http://host.invalid/v1", "kind": "openrouter",
+                                              "billing": "per-request", "key": "fake"}}}, fh)
+        code, _, err = self.paid()
+        self.assertEqual(code, 2)
+        self.assertIn("plain http", err)
+        self.assertNotIn(self.KEY, err)
+        self.assertFalse(os.path.exists(self.out))
+
+
 class RefusalTests(Base):
     def refused(self, s, expect, **kw):
         code, out, err = self.check(s, **kw)
         self.assertEqual(code, 2, out)
         self.assertIn(expect, err)
         self.assertEqual(s.requests, [])
+
+    def test_what_would_check_nothing_is_refused(self):
+        tasks = os.path.join(self.dir, "tasks.json")
+        with open(tasks, "w", encoding="utf-8") as fh:
+            json.dump({"bare": {"spec": os.path.join(TINY, "SPEC.md"), "tests_dir": os.path.join(TINY, "tests"),
+                                "tests_version": "1", "rungs": [0, 2], "rung_policy": "own"}}, fh)
+        s = self.server()
+        self.refused(s, "no selected task has a selected level", rungs="9")
+        self.refused(s, "no selected task has a selected level", tasks="")
+        self.refused(s, "no tests for level 2", tasks_file=tasks, tasks="bare", rungs="2")
+        self.refused(s, "unknown task", tasks="other")
+        code, _, err = self.check(s, "--languages", "cobol")
+        self.assertEqual((code, err), (2, "refused: unknown language\n"))
+
+    def test_bad_options_are_refused(self):
+        s = self.server()
+        self.refused(s, "bad value for --rungs", rungs="x")
+        for limit in ("0", "-1", "nan", "90000"):
+            with self.subTest(limit=limit):
+                code, _, err = self.check(s, "--limit-s", limit)
+                self.assertEqual((code, err), (2, "usage: bad value for --limit-s\n"))
+        for argv in (["--out", self.out], ["--run-file", self.run_file()]):
+            with self.subTest(argv=argv[0]):
+                code, _, err = self.main(argv)
+                self.assertEqual((code, err), (2, "usage: --run-file and --out are required\n"))
+
+    def test_the_languages_of_the_run_file_are_used(self):
+        code, out, err = self.check(self.server(), "--dry-run", languages=["go"])
+        self.assertEqual(code, 0, out + err)
+        self.assertIn("tiny level 0 go", out)
+        self.assertNotIn("python", out)
+
+    def test_the_shipped_tasks_have_their_test_files_checked(self):
+        listing = os.path.join(self.dir, "list.json")
+        with open(listing, "w", encoding="utf-8") as fh:
+            json.dump({"tests_version": "1", "files": {"T1/r0_no_such_test.in": "0" * 64}}, fh)
+        s = self.server()
+        with mock.patch.object(X.R, "DEFAULT_TESTS_LIST", listing):
+            self.refused(s, "do not match", tasks_file=X.P.TASKS_PATH, tasks="recurrence")
+
+    def test_a_list_of_another_test_version_is_refused(self):
+        listing = os.path.join(self.dir, "list.json")
+        with open(os.path.join(TINY, "tests", "r0_a.in"), "rb") as fh:
+            digest = hashlib.sha256(fh.read()).hexdigest()
+        with open(listing, "w", encoding="utf-8") as fh:
+            json.dump({"tests_version": "9", "files": {"tests/r0_a.in": digest}}, fh)
+        s = self.server()
+        code, _, err = self.check(s, "--tests-list", listing)
+        self.assertEqual(code, 2)
+        self.assertIn("the registry says tests_version", err)
+        self.assertEqual(s.requests, [])
+
+    def test_git_settings_of_the_caller_do_not_decide_where_a_folder_is(self):
+        with mock.patch.dict(os.environ, {"GIT_DIR": X.git_dir(REPO)}):
+            self.assertFalse(self.in_repo(os.sep))
 
     def test_three_models_from_different_providers(self):
         s = self.server()

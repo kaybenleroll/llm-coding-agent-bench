@@ -15,6 +15,10 @@ recorded under --out, and a run may overshoot it by one request.
 --out must be outside this repository. It holds the requests, answers and programs, and a copy of each report. Running
 again asks only for the programs that are missing: one already obtained with the same prompt and settings is reused.
 
+A request is recorded before it is sent. If a run is cut off, or a reply has no cost, the record's cost is unknown and
+an endpoint that bills per request is asked nothing more (exit 6): check the cost on the provider's account, then move
+that record out of --out. Run one at a time on an --out.
+
 Exit codes: 0 all three agree with the expected outputs; 1 a disagreement, or a program that does not compile;
 2 usage, configuration or refusal; 5 a model gave no program; 6 cost cap reached, or a cost not found.
 """
@@ -44,6 +48,8 @@ MODELS = 3
 MODEL_NAME = re.compile(r"[A-Za-z0-9][^/\s]*/\S+")
 KIND = "cross-check"
 AGREES = ("pass", "over-limit")     # the output is the expected one; time is not what this checks
+UNKNOWN_COST = ("cost unknown for %s: the request was cut off or gave no cost. Check it on the provider's account, then "
+                "move the record out of --out; that spend then drops out of the cap")
 
 
 class Refusal(Exception):
@@ -203,16 +209,28 @@ def utf8_safe(value):
     return value
 
 
-def ask(cfg, model, task, language, rung, prompt, body, settings):
+def utc_now():
+    return datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds")
+
+
+def unanswered(cfg, model, task, language, rung, prompt, settings):
+    """The record written before a request is sent. Its cost is unknown, so a run cut off before the reply is recorded
+    leaves a record that stops the next run, as any unknown cost does."""
+    return utf8_safe({"kind": KIND, "model": model, "task": task, "language": language, "rung": rung,
+                      "settings": settings, "prompt": prompt, "outcome": "unanswered", "finish_reason": None,
+                      "code": None, "billing": cfg.billing, "cost": {"usd": None, "source": "unknown", "lookups": 0},
+                      "provider": {"response_id": None}, "utc": utc_now()})
+
+
+def ask(cfg, sent, body):
+    """Send the request of the record `sent` and return the record that replaces it."""
     res = C.stream_chat(cfg.base_url, body, cfg.cap_s, cfg.api_key, extra_headers=R.extra_headers(cfg))
     cost = R.request_cost(cfg, res)
-    ex = {"status": "no-code", "code": None} if res["error"] else X.extract(res["content"], language)
-    record = {"kind": KIND, "model": model, "task": task, "language": language, "rung": rung, "settings": settings,
-              "prompt": prompt, "outcome": "endpoint-error" if res["error"] else ("capped" if res["capped"] else "ok"),
-              "error": res["error"], "finish_reason": res["finish_reason"], "raw_answer": res["content"],
-              "extraction": ex["status"], "code": ex["code"], "usage": res["usage"], "billing": cfg.billing,
-              "cost": cost, "provider": R.provider_record(cfg, model, res),
-              "utc": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds")}
+    ex = {"status": "no-code", "code": None} if res["error"] else X.extract(res["content"], sent["language"])
+    record = dict(sent, outcome="endpoint-error" if res["error"] else ("capped" if res["capped"] else "ok"),
+                  error=res["error"], finish_reason=res["finish_reason"], raw_answer=res["content"],
+                  extraction=ex["status"], code=ex["code"], usage=res["usage"], cost=cost,
+                  provider=R.provider_record(cfg, sent["model"], res), utc=utc_now())
     if "redactions" in res:
         record["redactions"] = res["redactions"]
     return utf8_safe(record)
@@ -250,9 +268,11 @@ def collect(cfg, cells, records, money, say):
                 say("%s: not asked (cost cap)" % what)
                 continue
             else:
-                rec = ask(cfg, model, task, language, rung, prompt, body, settings)
                 n = max(tries(cfg, records, model, task, language, rung), default=0) + 1
                 path = os.path.join(A.attempt_dir(cfg.out, model, task, language), "r%d_try%d.json" % (rung, n))
+                sent = unanswered(cfg, model, task, language, rung, prompt, settings)
+                A.write_record(path, sent)
+                rec = ask(cfg, sent, body)
                 A.write_record(path, rec)
                 records[path] = rec
                 money.add(rec["cost"], path)
@@ -262,7 +282,7 @@ def collect(cfg, cells, records, money, say):
                 else:
                     say("%s: no program (%s, finish %s)" % (what, rec["error"] or rec["outcome"], rec["finish_reason"]))
                 if money.unknown:
-                    say("cost unknown for %s: check it on the provider's account, then move the record out of --out" % path)
+                    say(UNKNOWN_COST % path)
             if code is not None:
                 programs[task, language, rung, model] = code
     return programs, held
@@ -379,7 +399,7 @@ def check(cfg, say):
         timing.require_image(language, version)     # before money is spent: a missing image looks like a bad program
     os.makedirs(cfg.out, exist_ok=True)
     if money.counts and not recorded_spend(cfg, money, records):
-        say("cost unknown for %s: check it on the provider's account, then move the record out of --out" % money.unknown)
+        say(UNKNOWN_COST % money.unknown)
         return 6
     programs, held = collect(cfg, cells, records, money, say)
     disagreements = missing = 0

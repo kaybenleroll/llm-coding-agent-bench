@@ -132,7 +132,9 @@ As written, every level of T1 to T4 is checked. `tasks` and `rungs` in the run f
 
 It reports every test on which the three do not all print the expected output, naming who printed what; where the three agree with each other and not with the expected output, look at the test. Exit status: 0 passed, 1 a disagreement or a program that does not compile, 2 usage, configuration or refusal, 5 a model gave no program, 6 cost cap reached or a cost not found.
 
-`--out` must be outside this repository. It holds the answers, programs and reports. Running again asks only for missing programs, so give changed settings (or `--seed-base N`) to ask again. The cap counts every request recorded under `--out` and may be overshot by one request; a new `--out` starts it from zero, so set a credit limit on the key too. After a cost that cannot be found, check it on the provider's account and move that record out of `--out`.
+`--out` must be outside this repository. It holds the answers, programs and reports. Running again asks only for missing programs, so give changed settings (or `--seed-base N`) to ask again. The cap counts every request recorded under `--out` and may be overshot by one request; a new `--out` starts it from zero, so set a credit limit on the key too.
+
+A request is recorded before it is sent. After Ctrl-C or a closed terminal during a request, or a reply whose cost cannot be found, the next run stops with exit 6 and names the record. Check on the provider's account what the request cost, move that record out of `--out` and run again. Its spend then drops out of the cap, so lower `budget_usd` by that much. A request still in progress looks the same, so run one at a time on an `--out`.
 
 Its tests use a fake model only and are not part of `pre_merge_check`:
 
