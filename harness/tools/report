@@ -34,7 +34,8 @@ AGENT_FINGERPRINT_FIELDS = ("turns", "command_s", "disk_mb", "context_window", "
 AGENT_KIND = "agent-attempt"
 UNMARKED_ROLES = ("planner", "scout")       # their runs have no marking: time and cost only
 FIGURES = ["passed", "tests", "median s", "total s", "cost"]
-START_FIGURES = ["passed", "tests passed", "failing now passing", "unchanged"]     # of tasks with starting code
+# of tasks with starting code
+START_FIGURES = ["passed", "tests passed", "failing now passing", "passing now failing", "unchanged"]
 
 
 class ReportError(Exception):
@@ -60,7 +61,8 @@ def read_attempt(path):
     grade = load(grade_path) if os.path.exists(grade_path) else {}
     try:
         a = {"rec": rec, "name": row_name(rec), "cell": (rec["task"], rec["rung"], rec["language"], rec["repeat"]),
-             "status": "not graded", "passed": False, "share": 0.0, "no_code": False, "grader_version": None}
+             "status": "not graded", "passed": False, "share": 0.0, "no_code": False, "grader_version": None,
+             "tests": None}
         if rec["outcome"] == R.ENDPOINT_ERROR:
             a["status"] = "endpoint error"
         elif grade.get("attempt_record_sha256") != rec[A.CHECKSUM_FIELD]:
@@ -69,6 +71,8 @@ def read_attempt(path):
             summary = grade["summary"]
             a.update(status="counted", passed=bool(grade["all_pass"]), share=summary["pass"] / summary["total"],
                      grader_version=summary["grader_version"])
+            if "tests" in grade:
+                a["tests"] = {t["test"]: t["status"] == "pass" for t in grade["tests"]}
         elif grade["status"] == "not-graded" and grade["reason"].startswith("extraction-"):
             a.update(status="counted", no_code=True)
         if a["status"] == "counted" and "start" in rec and "start" in grade:     # a task with starting code
@@ -205,10 +209,77 @@ def start_figures(attempts, expected):
     n = len(attempts)
     full = sum(a["passed"] for a in attempts)
     got = [a["start"] for a in attempts]
+    before = [s["tests"] - len(s["fails"]) for s in got]        # passed on the starting program
+    broken = sum(was - (s["passed"] - s["fixed"]) for was, s in zip(before, got))
     return ["%d/%s" % (full, fraction(n, expected)) + (" %.1f%%" % (100 * full / n) if n else ""),
             of_total(sum(s["passed"] for s in got), sum(s["tests"] for s in got)),
             of_total(sum(s["fixed"] for s in got), sum(len(s["fails"]) for s in got)),
+            of_total(broken, sum(before)),
             str(sum(bool(s["unchanged"]) for s in got)) if n else "-"]
+
+
+def tests_key(a):
+    """What has the same tests: the task, the level and the test version."""
+    return a["cell"][:2] + (str((a["rec"].get("fingerprint") or {}).get("test_version")),)
+
+
+def test_results(models):
+    """(per counted attempt, {(model, cell): {test: passed}}; the number of counted attempts whose tests are unknown).
+
+    An answer with no program was not marked: it failed every test that a marked run of the same task, level and test
+    version names.
+    """
+    names = {}
+    for m in models.values():
+        for a in m["attempts"].values():
+            if a["tests"] is not None:
+                names.setdefault(tests_key(a), set()).update(a["tests"])
+    found, unknown = {}, 0
+    for name, m in models.items():
+        for cell, a in m["attempts"].items():
+            if a["status"] != "counted":
+                continue
+            results = a["tests"]
+            if results is None and a["no_code"]:
+                of_cell = names.get(tests_key(a), set())
+                if of_cell and ("start" not in a or a["start"]["tests"] == len(of_cell)):
+                    results = dict.fromkeys(of_cell, False)
+            if results is None:
+                unknown += 1
+            else:
+                found[name, cell] = results
+    return found, unknown
+
+
+def groups_of(results):
+    return sorted({R.G.group_of(test) for tests in results.values() for test in tests})
+
+
+def by_test_group(models):
+    """The tests passed in each group of tests; no line if no marking names its tests."""
+    results, unknown = test_results(models)
+    if not results:
+        return []
+    rows = []
+    for group in groups_of(results):
+        for name in sorted(models):
+            got = [passed for (model, _), tests in results.items() if model == name
+                   for test, passed in tests.items() if R.G.group_of(test) == group]
+            rows.append([group, name, of_total(sum(got), len(got))])
+    lines = table("By test group", ["test group", "model", "tests passed"], rows)
+    if unknown:
+        lines += ["", "%d counted attempts are not in the tables by test group: their tests are not known." % unknown]
+    return lines
+
+
+def starting_group_figures(group, mine):
+    """Tests passed, failing now passing and passing now failing in one group. mine: [(attempt, {test: passed})]."""
+    got = [(passed, test in a["start"]["fails"]) for a, tests in mine for test, passed in tests.items()
+           if R.G.group_of(test) == group]
+    failing = [passed for passed, failed_before in got if failed_before]
+    passing = [passed for passed, failed_before in got if not failed_before]
+    return [of_total(sum(passed for passed, _ in got), len(got)), of_total(sum(failing), len(failing)),
+            of_total(len(passing) - sum(passing), len(passing))]
 
 
 def starting_code(models, grid):
@@ -233,6 +304,15 @@ def starting_code(models, grid):
                 these = [a for cell, a in attempts.items() if key(cell) == group]
                 rows.append([label_of(group), name] + start_figures(these, expected))
         lines += table(title, [column, "model"] + START_FIGURES, rows, "###")
+    results = test_results(models)[0]
+    results = {(name, cell): tests for (name, cell), tests in results.items() if cell in mine.get(name, {})}
+    if results:
+        rows = []
+        for group in groups_of(results):
+            for name, attempts in mine.items():
+                these = [(a, results[name, cell]) for cell, a in attempts.items() if (name, cell) in results]
+                rows.append([group, name] + starting_group_figures(group, these))
+        lines += table("By test group", ["test group", "model"] + START_FIGURES[1:4], rows, "###")
     return lines
 
 
@@ -345,6 +425,7 @@ def report(label, rows):
 
     lines += grouped("By task and level", "task, level", lambda cell: cell[:2], lambda g: "%s %s" % g)
     lines += grouped("By language", "language", lambda cell: cell[2], str)
+    lines += by_test_group(models)
     return "\n".join(lines + tail + starting_code(models, grid))
 
 

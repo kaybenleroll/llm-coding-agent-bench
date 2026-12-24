@@ -27,6 +27,7 @@ from unittest import mock
 
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / "harness"))
+import limits  # noqa: E402
 import timing  # noqa: E402
 
 WORK = REPO / ".scratch" / "timing-tests"
@@ -821,6 +822,58 @@ class MeasureTests(Timed):
         self.assertGreater(result["timing_program"]["result_s"], 0.1)
         self.assertEqual(result["container_version"], timing.container_version())
         self.assertNotIn(str(REPO), out.read_text())
+
+    def test_a_limit_is_put_in_a_limits_file_with_the_machine_factor_applied(self):
+        folder, tests = self.task()
+        path = folder / "published.json"
+        done = self.tool("python", folder / "slow.py", tests, "--repeats", 1, "--machine-factor", 2,
+                         "--limits-file", path, "--task", "add")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        result = json.loads(done.stdout)
+        self.assertEqual(result["machine_factor"], 2.0)
+        self.assertEqual(result["limit_s"], round(max(2.0, 10 * result["program"]["slowest_s"] / 2), 3))
+        written = limits.load(str(path))
+        self.assertEqual(written["limits"], {"add": {"0": {"python": result["limit_s"]}}})
+        self.assertEqual(written["timing_program_s"],
+                         limits.load(str(REPO / "tasks" / "limits.json"))["timing_program_s"])
+
+        written = {"timing_program_s": 9.5, "limits": {"other": {"1": {"go": 3.0}}, "add": {"0": {"go": 4.0}}}}
+        path.write_text(json.dumps(written))
+        done = self.tool("python", folder / "fast.py", tests, "--repeats", 1, "--machine-factor", 1,
+                         "--limits-file", path, "--task", "add")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        written["limits"]["add"]["0"]["python"] = 2.0
+        self.assertEqual(limits.load(str(path)), written)           # the other entries are kept
+
+        before = path.read_bytes()                                  # a pair with no usable limit writes nothing
+        done = self.tool("python", folder / "fast.py", tests, "--slow", folder / "slow.py", "--repeats", 1,
+                         "--only", "r0_small", "--machine-factor", 1, "--limits-file", path, "--task", "add")
+        self.assertEqual(done.returncode, 1, done.stderr)
+        self.assertEqual(path.read_bytes(), before)
+
+    def test_what_cannot_go_in_a_limits_file_is_refused_before_anything_is_measured(self):
+        folder, tests = self.task()
+        path = folder / "published.json"
+        to_file = ["--limits-file", path, "--task", "add"]
+        (folder / "bad.json").write_text("{}")
+        cases = [
+            (to_file, "needs --machine-factor"),
+            (["--limits-file", path, "--machine-factor", 1], "go together"),
+            (["--machine-factor", 0], "must be above 0"),
+            (["--limits-file", folder / "bad.json", "--task", "add", "--machine-factor", 1], "no limits"),
+            ([*to_file, "--machine-factor", 1, "--only", "none*"], "of one level"),
+        ]
+        for extra, message in cases:
+            with self.subTest(message):
+                done = self.tool("python", folder / "fast.py", tests, *extra)
+                self.assertEqual(done.returncode, 2, done.stderr)
+                self.assertIn(message, done.stderr)
+                self.assertNotIn("== timing program", done.stderr)
+        (tests / "r1_small.in").write_text("1\n")
+        done = self.tool("python", folder / "fast.py", tests, *to_file, "--machine-factor", 1)
+        self.assertEqual(done.returncode, 2, done.stderr)
+        self.assertIn("are of 0, 1", done.stderr)
+        self.assertFalse(path.exists())
 
     def test_a_pair_with_too_small_a_limit_is_reported_as_unusable(self):
         folder, tests = self.task()

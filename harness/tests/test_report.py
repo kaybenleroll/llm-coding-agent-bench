@@ -34,7 +34,8 @@ class Base(unittest.TestCase):
         return A.record_path(self.dir, model, task, language, level, repeat)
 
     def attempt(self, model="alder", task="graph", level=0, language="go", repeat=1, passed=4, grade="graded",
-                wall_s=10, billing="per-request", usd=0.01, fingerprint=(), grader="3", folder=None, block=None, **more):
+                wall_s=10, billing="per-request", usd=0.01, fingerprint=(), grader="3", folder=None, block=None,
+                tests=None, **more):
         """A record and its grade. passed is out of 4 tests; grade is a status, a not-graded reason or None."""
         cost = {"usd": usd, "source": "usage" if usd is not None else "unknown"}
         if billing != "per-request":
@@ -61,6 +62,8 @@ class Base(unittest.TestCase):
             made.update(status="not-graded", reason=grade)
         if block is not None:
             made["start"] = block
+        if tests is not None:       # {test name: whether it passed}
+            made["tests"] = [{"test": n, "status": "pass" if ok else "wrong-answer"} for n, ok in tests.items()]
         A.write_record(A.grade_path(path), made)
         return path
 
@@ -336,7 +339,7 @@ class StartingCode(Base):
     def results(self):
         self.starting("alder", fixed=2)
         self.starting("alder", repeat=2, passed=2, unchanged=True)
-        self.starting("alder", level=1, passed=3, fixed=1, fails=("r0_a", "r0_b", "r1_a"))
+        self.starting("alder", level=1, passed=3, fixed=2, fails=("r0_a", "r0_b", "r1_a"))
         self.starting("alder", language="rust", passed=0, grade="extraction-no-code")
         self.starting("birch", passed=3, fixed=1)
         self.attempt("alder", "graph")
@@ -344,7 +347,7 @@ class StartingCode(Base):
     def test_hand_worked_figures_after_the_other_tables(self):
         self.results()
         out = self.report()
-        head = "passed | tests passed | failing now passing | unchanged |"
+        head = "passed | tests passed | failing now passing | passing now failing | unchanged |"
         self.assertIn("## %s\n\nReport style: fix: symptoms.\n\n### By task and level\n" % self.TITLE, out)
         self.assertGreater(out.index("## " + self.TITLE), out.index("## By language"))
 
@@ -354,16 +357,16 @@ class StartingCode(Base):
 
         self.assertEqual(section("By task and level"), [
             "| task, level | model | " + head,
-            "| fix 0 | alder | 1/3* 33.3% | 6/12 50.0% | 2/6 33.3% | 1 |",
-            "| fix 0 | birch | 0/1* 0.0% | 3/4 75.0% | 1/2 50.0% | 0 |",
-            "| fix 1 | alder | 0/1* 0.0% | 3/4 75.0% | 1/3 33.3% | 0 |",
-            "| fix 1 | birch | 0/0* | - | - | - |"])
+            "| fix 0 | alder | 1/3* 33.3% | 6/12 50.0% | 2/6 33.3% | 2/6 33.3% | 1 |",
+            "| fix 0 | birch | 0/1* 0.0% | 3/4 75.0% | 1/2 50.0% | 0/2 0.0% | 0 |",
+            "| fix 1 | alder | 0/1* 0.0% | 3/4 75.0% | 2/3 66.7% | 0/1 0.0% | 0 |",
+            "| fix 1 | birch | 0/0* | - | - | - | - |"])
         self.assertEqual(section("By language"), [
             "| language | model | " + head,
-            "| go | alder | 1/3* 33.3% | 9/12 75.0% | 3/7 42.9% | 1 |",
-            "| go | birch | 0/1* 0.0% | 3/4 75.0% | 1/2 50.0% | 0 |",
-            "| rust | alder | 0/1* 0.0% | 0/4 0.0% | 0/2 0.0% | 0 |",
-            "| rust | birch | 0/0* | - | - | - |"])
+            "| go | alder | 1/3* 33.3% | 9/12 75.0% | 4/7 57.1% | 0/5 0.0% | 1 |",
+            "| go | birch | 0/1* 0.0% | 3/4 75.0% | 1/2 50.0% | 0/2 0.0% | 0 |",
+            "| rust | alder | 0/1* 0.0% | 0/4 0.0% | 0/2 0.0% | 2/2 100.0% | 0 |",
+            "| rust | birch | 0/0* | - | - | - | - |"])
 
     def test_the_rest_of_the_report_is_as_without_the_blocks(self):
         self.results()
@@ -399,6 +402,53 @@ class StartingCode(Base):
         self.attempt("birch", "fix", repeat=2, grade=None, start=start)
         self.attempt("birch", "fix", repeat=3, grade="grade-error", start=start)
         self.assertEqual(self.lines(), [])
+
+
+class TestGroups(Base):
+    """The tables by test group. r<level>_<group>_<index> names a test."""
+
+    def graded(self, *passing):
+        names = ("r0_edge_00", "r0_edge_01", "r0_large_00", "r0_small_00")
+        return {n: n in passing for n in names}
+
+    def test_tests_passed_by_group_and_model_an_answer_with_no_program_failing_them_all(self):
+        self.attempt("alder", tests=self.graded("r0_edge_00", "r0_large_00"), passed=2)
+        self.attempt("alder", repeat=2, grade="extraction-no-code")
+        self.attempt("birch", tests=self.graded("r0_edge_00", "r0_edge_01", "r0_small_00"), passed=3)
+        out = self.report()
+        self.assertEqual(self.section("By test group", out), [
+            "| test group | model | tests passed |",
+            "| edge | alder | 1/4 25.0% |",
+            "| edge | birch | 2/2 100.0% |",
+            "| large | alder | 1/2 50.0% |",
+            "| large | birch | 0/1 0.0% |",
+            "| small | alder | 0/2 0.0% |",
+            "| small | birch | 1/1 100.0% |"])
+        self.assertNotIn("not in the tables by test group", out)
+        self.assertGreater(out.index("## By test group"), out.index("## By language"))
+
+    def test_attempts_whose_tests_are_not_known_are_counted_in_a_line(self):
+        self.attempt("alder", tests=self.graded(), passed=0)
+        self.attempt("alder", "other", grade="extraction-no-code")                  # no marked run of its task
+        self.attempt("alder", repeat=2, grade="extraction-no-code", fingerprint={"test_version": "2"})
+        self.assertIn("\n\n2 counted attempts are not in the tables by test group: their tests are not known.",
+                      self.report())
+
+    def test_no_table_if_no_marking_names_its_tests(self):
+        self.attempt("alder")
+        self.assertNotIn("by test group", self.report().lower())
+
+    def test_starting_code_by_group(self):
+        fails = ("r0_edge_01", "r0_large_00")
+        self.starting("alder", fails=fails, passed=2, fixed=1, tests=self.graded("r0_edge_01", "r0_small_00"))
+        self.starting("alder", repeat=2, fails=fails, grade="extraction-no-code", passed=0)
+        out = self.report()
+        body = out.split("### By test group\n\n")[1].strip().split("\n")
+        self.assertEqual([body[0]] + body[2:], [
+            "| test group | model | tests passed | failing now passing | passing now failing |",
+            "| edge | alder | 1/4 25.0% | 1/2 50.0% | 2/2 100.0% |",
+            "| large | alder | 0/2 0.0% | 0/2 0.0% | - |",
+            "| small | alder | 1/2 50.0% | - | 1/2 50.0% |"])
 
 
 class Refusals(Base):

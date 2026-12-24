@@ -100,6 +100,12 @@ def sha256_file(path):
     return h.hexdigest()
 
 
+def group_of(name):
+    """The group of a test named r<level>_<group>_<index>."""
+    parts = name.split("_")
+    return parts[1] if len(parts) > 1 else "none"
+
+
 def group_shares(records):
     """Per test group (r<level>_<group>_<index>), how many tests passed: {group: {"pass", "total", "share"}}.
 
@@ -108,9 +114,7 @@ def group_shares(records):
     """
     counts = {}
     for rec in records:
-        parts = rec["test"].split("_")
-        group = parts[1] if len(parts) > 1 else "none"
-        entry = counts.setdefault(group, {"pass": 0, "total": 0})
+        entry = counts.setdefault(group_of(rec["test"]), {"pass": 0, "total": 0})
         entry["total"] += 1
         entry["pass"] += rec["status"] == "pass"
     return {g: dict(e, share=round(e["pass"] / e["total"], 6)) for g, e in sorted(counts.items())}
