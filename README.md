@@ -119,7 +119,7 @@ Before new tests are published, three models from three different providers each
 
 Write a run file such as `cross.local.json` (git ignores it), with the endpoint, key and budget as for [a run through OpenRouter](harness/README.md#a-run-through-openrouter) and three models whose names start with different authors (`author/model`):
 
-    {"endpoint": "openrouter", "budget_usd": 1.0, "temperature": 0.0, "tasks": ["recurrence"], "rungs": [0],
+    {"endpoint": "openrouter", "budget_usd": 1.0, "temperature": 0.0,
      "models": [{"model": "AUTHOR-A/MODEL", "provider": "SLUG"}, {"model": "AUTHOR-B/MODEL", "provider": "SLUG"},
                 {"model": "AUTHOR-C/MODEL", "provider": "SLUG"}]}
 
@@ -128,7 +128,7 @@ Use authors other than that of the models that checked the tests while they were
     python3 -I tools/cross_check --run-file cross.local.json --out ~/cross-check --dry-run
     python3 -I tools/cross_check --run-file cross.local.json --out ~/cross-check
 
-For tasks of your own add `--tasks-file FILE`, and `--tests-list FILE` to have the test files checked first. Programs are Python unless `--languages` (or the run file) says otherwise.
+As written, every level of T1 to T4 is checked. `tasks` and `rungs` in the run file, or `--tasks` and `--rungs`, select less, and a pass then covers only what was selected. For tasks of your own add `--tasks-file FILE --tasks NAME[,NAME]`, and `--tests-list FILE` to have the test files checked first. Programs are Python unless `--languages` (or the run file) says otherwise.
 
 It reports every test on which the three do not all print the expected output, naming who printed what; where the three agree with each other and not with the expected output, look at the test. Exit status: 0 passed, 1 a disagreement or a program that does not compile, 2 usage, configuration or refusal, 5 a model gave no program, 6 cost cap reached or a cost not found.
 

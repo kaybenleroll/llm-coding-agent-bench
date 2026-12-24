@@ -191,6 +191,18 @@ def stored_program(cfg, records, model, task, language, rung, settings):
     return None
 
 
+def utf8_safe(value):
+    """`value` with every string writable as UTF-8. A server can send half of a surrogate pair, and a record that cannot
+    be written loses the cost of its request. Halves that arrived apart are joined; a lone one becomes U+FFFD."""
+    if isinstance(value, str):
+        return value.encode("utf-16-le", "surrogatepass").decode("utf-16-le", "replace")
+    if isinstance(value, list):
+        return [utf8_safe(v) for v in value]
+    if isinstance(value, dict):
+        return {utf8_safe(k): utf8_safe(v) for k, v in value.items()}
+    return value
+
+
 def ask(cfg, model, task, language, rung, prompt, body, settings):
     res = C.stream_chat(cfg.base_url, body, cfg.cap_s, cfg.api_key, extra_headers=R.extra_headers(cfg))
     cost = R.request_cost(cfg, res)
@@ -203,7 +215,7 @@ def ask(cfg, model, task, language, rung, prompt, body, settings):
               "utc": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds")}
     if "redactions" in res:
         record["redactions"] = res["redactions"]
-    return record
+    return utf8_safe(record)
 
 
 def recorded_spend(cfg, money, records):
@@ -352,9 +364,10 @@ def dry_run(cfg, cells, records, money, say):
 
 def check(cfg, say):
     check_models(cfg.models)
+    # the path that is checked is the one written to: abspath would drop a "link/.." without following the link
+    cfg.out = os.path.realpath(cfg.out)
     if in_repo(cfg.out):
         raise Refusal("--out must be outside this repository: the programs must not get into it")
-    cfg.out = os.path.abspath(cfg.out)
     cells = load_cells(cfg)
     records = load_records(cfg)
     money = R.Money(cfg)

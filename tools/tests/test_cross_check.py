@@ -98,9 +98,11 @@ class Base(unittest.TestCase):
         return path
 
     def check(self, s, *extra, billing="free", out=None, tasks_file=None, tasks="tiny", rungs="0", **fields):
-        argv = ["--run-file", self.run_file(**fields), "--out", out or self.out, "--base-url", s.base_url,
-                "--billing", billing, "--tasks-file", tasks_file or os.path.join(TINY, "tasks.json"),
-                "--tasks", tasks, "--rungs", rungs, "--cap-s", "30", *extra]
+        return self.main(["--run-file", self.run_file(**fields), "--out", out or self.out, "--base-url", s.base_url,
+                          "--billing", billing, "--tasks-file", tasks_file or os.path.join(TINY, "tasks.json"),
+                          "--tasks", tasks, "--rungs", rungs, "--cap-s", "30", *extra])
+
+    def main(self, argv):
         out_text, err = io.StringIO(), io.StringIO()
         with contextlib.redirect_stdout(out_text), contextlib.redirect_stderr(err):
             code = X.main(argv)
@@ -251,6 +253,83 @@ class SpendTests(Base):
         self.assertEqual(s.requests, [])
 
 
+    def test_a_reply_that_is_not_utf8_is_still_recorded_and_counted(self):
+        odd = reply(GOOD + "# \ud800\n", cost=0.6)            # half of a surrogate pair, as JSON can hold it
+        s = self.server(odd, odd, odd)
+        code, out, err = self.check(s, billing="per-request", budget_usd=1.0)
+        self.assertEqual((code, err), (6, ""), out)
+        self.assertEqual(len(self.records()), 2)
+        with open(self.records()[0], encoding="utf-8") as fh:
+            record = json.load(fh)
+        self.assertEqual(record["cost"]["usd"], 0.6)
+        self.assertIn("# \ufffd", record["code"])
+        self.assertEqual(self.check(s, billing="per-request", budget_usd=1.0)[0], 6)
+        self.assertEqual(len(s.requests), 2)
+
+
+class PaidEndpointTests(Base):
+    """A run through a catalogue endpoint of kind openrouter with a key, as a real run is, but the endpoint is the fake
+    server, the catalogue and the keys folder are made here and the key is not one."""
+
+    KEY = "fake/key+not.real=x"
+    PINS = ["host-a", "host-b", "host-c"]
+
+    def setUp(self):
+        super().setUp()
+        self.s = self.server()
+        keys = os.path.join(self.dir, "keys")
+        os.mkdir(keys, 0o700)
+        os.chmod(keys, 0o700)
+        with open(os.path.join(keys, "fake"), "w", encoding="ascii") as fh:
+            fh.write(self.KEY + "\n")
+        os.chmod(os.path.join(keys, "fake"), 0o600)
+        catalogue = os.path.join(self.dir, "endpoints.json")
+        with open(catalogue, "w", encoding="utf-8") as fh:
+            json.dump({"endpoints": {"paid": {"base_url": self.s.base_url, "kind": "openrouter",
+                                              "billing": "per-request", "key": "fake"}}}, fh)
+        for target, name, value in ((X.CF, "CATALOGUE_PATH", catalogue), (X.CF, "KEYS_DIR", keys),
+                                    (X.R, "LOOKUP_DELAYS", (0,))):
+            patch = mock.patch.object(target, name, value)
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def paid(self):
+        models = [{"model": m, "provider": p} for m, p in zip(MODELS, self.PINS)]
+        path = self.run_file(endpoint="paid", budget_usd=1.0, models=models)
+        return self.main(["--run-file", path, "--out", self.out, "--tasks-file", os.path.join(TINY, "tasks.json"),
+                          "--tasks", "tiny", "--rungs", "0", "--cap-s", "30"])
+
+    def test_the_pin_the_key_and_the_headers_are_sent_and_the_key_is_not_stored(self):
+        self.s.script = [reply(cost=0.1), reply(cost=0.1), reply(cost=0.1)]
+        code, out, err = self.paid()
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual([r["provider"]["only"] for r in self.s.requests], [[p] for p in self.PINS])
+        self.assertEqual([r["provider"]["allow_fallbacks"] for r in self.s.requests], [False] * 3)
+        for headers in self.s.headers_seen:
+            self.assertEqual(headers["Authorization"], "Bearer " + self.KEY)
+            self.assertEqual(headers["X-OpenRouter-Metadata"], "enabled")
+        for root, _, files in os.walk(self.out):
+            for name in files:
+                with open(os.path.join(root, name), "rb") as fh:
+                    self.assertNotIn(self.KEY.encode(), fh.read())
+
+    def test_a_recorded_cost_that_was_not_known_is_looked_up_and_counted(self):
+        self.s.script = [reply(id="gen-1"), reply(cost=0.5), reply(cost=0.5)]
+        code, out, _ = self.paid()                           # the lookup finds nothing yet
+        self.assertEqual(code, 6, out)
+        self.assertIn("cost unknown", out)
+        self.assertEqual(len(self.s.requests), 1)
+        del self.s.gets[:]
+        self.s.generation = [{"total_cost": 0.9}]
+        code, out, _ = self.paid()
+        self.assertEqual(code, 6, out)                       # 0.9 looked up and 0.5 more: the third is held back
+        self.assertEqual(len(self.s.requests), 2)
+        self.assertIn("recorded spend under --out: 1.4 USD of 1", out)
+        [(path, headers)] = self.s.gets
+        self.assertEqual(path, "/v1/generation?id=gen-1")
+        self.assertEqual(headers["Authorization"], "Bearer " + self.KEY)
+
+
 class RefusalTests(Base):
     def refused(self, s, expect, **kw):
         code, out, err = self.check(s, **kw)
@@ -281,6 +360,33 @@ class RefusalTests(Base):
         self.assertTrue(self.in_repo(os.path.join(self.dir, "not", "made", "yet")))
         with mock.patch.object(X, "REPO", self.dir):              # another folder of the same clone: a worktree of it
             self.assertTrue(self.in_repo(os.path.join(REPO, "tools")))
+
+    def test_the_path_that_is_checked_is_the_path_written_to(self):
+        repo, elsewhere = (os.path.join(self.dir, d) for d in ("repo", "elsewhere"))
+        os.makedirs(os.path.join(elsewhere, "deep"))
+        os.makedirs(repo)
+        os.symlink(os.path.join(elsewhere, "deep"), os.path.join(repo, "link"))
+        s = self.server(reply(), reply(), reply())
+        with mock.patch.object(X, "in_repo", self.in_repo), mock.patch.object(X, "REPO", repo), \
+                mock.patch.object(X, "git_dir", lambda folder: None):       # the two folders stand for two places
+            code, out, err = self.check(s, out=os.path.join(repo, "link", "..", "x"))
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual(os.listdir(repo), ["link"])
+        self.assertIn("alder_one", os.listdir(os.path.join(elsewhere, "x")))
+
+    def test_the_readme_run_file_checks_every_level(self):
+        with open(os.path.join(REPO, "README.md"), encoding="utf-8") as fh:
+            section = fh.read().split("### Checking new tests with other providers' models")[1]
+        start = section.index('    {"endpoint"')
+        path = os.path.join(self.dir, "cross.local.json")
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write(section[start:section.index("\n\n", start)])
+        code, out, err = self.main(["--run-file", path, "--out", self.out, "--base-url", "http://127.0.0.1:9/v1",
+                                    "--billing", "per-request", "--tasks-file", os.path.join(TINY, "tasks.json"),
+                                    "--tasks", "tiny", "--dry-run"])
+        self.assertEqual(code, 0, out + err)
+        for level in (0, 1):
+            self.assertIn("tiny level %d python" % level, out)
 
     def test_test_files_that_do_not_match_their_list(self):
         listing = os.path.join(self.dir, "list.json")
