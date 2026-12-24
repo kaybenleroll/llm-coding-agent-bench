@@ -14,22 +14,72 @@ With --slow, the limit is the square root of (slowest fast time x slowest slow
 time). It is usable only if the slow program is at least 16 times slower than the
 fast one and the limit is at least 2 s.
 
+The limit given is the published one: with --machine-factor F (this machine's
+timing program result / the published one, from harness/tools/time_machine) every
+measured time is divided by F first, and the floor of 2 s is applied after that.
+
+With --limits-file FILE and --task NAME the limit is also put in FILE, a limits
+file as harness/limits.py reads it, under the task, the level of the tests and
+the language; other entries are kept. A new FILE takes timing_program_s from
+tasks/limits.json. It needs --machine-factor (1 on the machine the limits are
+published for), tests of one level, and writes nothing if there is no usable
+limit.
+
 The result, with the measured times and this machine's timing program result, is
 printed as JSON or written to --out. It holds no paths and no hardware details.
 Measure on an idle machine that applies the limits (containers/check_limits).
 Exit status: 0 measured, 1 the --slow pair gives no usable limit, 2 it could not
-be measured.
+be measured, or a file could not be written (the result is then on stdout).
 """
 
 import argparse
+import fnmatch
 import json
+import math
+import os
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import limits  # noqa: E402
 import timing  # noqa: E402
+
+LIMITS_PATH = Path(__file__).resolve().parents[2] / "tasks" / "limits.json"
+
+
+def read_limits(path, tests, only):
+    """(the limits file at path, or a new one; the one level of the tests to be measured)."""
+    names = [p.stem for p in tests.glob("*.in") if fnmatch.fnmatch(p.stem, only)]
+    levels = sorted({limits.level_of(name) for name in names})
+    if len(levels) != 1:
+        raise ValueError("a limit is of one level, and the tests to be measured are of %s (see --only)"
+                         % (", ".join(map(str, levels)) or "none"))
+    folder = path.resolve().parent
+    if not (folder.is_dir() and os.access(folder, os.W_OK)):
+        raise ValueError("cannot write %s: there is no folder %s that can be written to" % (path.name, folder))
+    if path.exists():
+        return limits.load(path), levels[0]
+    published = limits.load(LIMITS_PATH).get("timing_program_s")
+    if isinstance(published, bool) or not isinstance(published, (int, float)) or not published > 0:
+        raise ValueError("there is no timing_program_s above 0 in %s" % LIMITS_PATH.name)
+    return {"timing_program_s": published, "limits": {}}, levels[0]
+
+
+def write_limits(path, data):
+    """In one step, so that a file is never left half written. A link is kept: the file it names is written."""
+    path = path.resolve()
+    handle, part = tempfile.mkstemp(dir=path.parent, prefix=".limits-")
+    try:
+        with os.fdopen(handle, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(data, indent=1, sort_keys=True) + "\n")
+        os.chmod(part, 0o644)
+        os.replace(part, path)
+    finally:
+        if os.path.exists(part):
+            os.remove(part)
 
 
 def main(argv=None):
@@ -42,10 +92,20 @@ def main(argv=None):
     parser.add_argument("--repeats", type=int, default=3)
     parser.add_argument("--stop-s", type=float, default=600.0, help="no run may take longer (default 600)")
     parser.add_argument("--out", type=Path)
+    parser.add_argument("--machine-factor", type=float, help="divide the measured times by this (default 1)")
+    parser.add_argument("--limits-file", type=Path, help="also put the limit in this limits file")
+    parser.add_argument("--task", help="the task's name in the limits file")
     parser.add_argument("--work-dir", help="where to put temporary files")
     args = parser.parse_args(argv)
     if args.repeats < 1 or not args.stop_s > 0:
         parser.error("--repeats and --stop-s must be above 0")
+    factor = 1.0 if args.machine_factor is None else args.machine_factor
+    if not (math.isfinite(factor) and factor > 0):
+        parser.error("--machine-factor must be above 0")
+    if (args.limits_file is None) != (args.task is None) or args.task == "":
+        parser.error("--limits-file and --task go together")
+    if args.limits_file is not None and args.machine_factor is None:
+        parser.error("--limits-file needs --machine-factor: a limits file holds published limits")
 
     def report(line):
         print(line, file=sys.stderr, flush=True)
@@ -57,30 +117,50 @@ def main(argv=None):
                               work_dir=args.work_dir, report=report, version=version)
 
     try:
+        if args.limits_file is not None:        # read first: a bad file must not cost a measurement
+            data, level = read_limits(args.limits_file, args.tests, args.only)
         version = timing.container_version()    # one image version for every run
         report("== timing program")
         machine = timing.time_this_machine(work_dir=args.work_dir, version=version)
         result = {"language": args.language, "container_version": machine["container_version"],
-                  "only": args.only, "repeats": args.repeats, "timing_program": machine}
+                  "only": args.only, "repeats": args.repeats, "machine_factor": factor,
+                  "timing_program": machine}
         usable = True
         if args.slow is None:
             result["program"] = times(args.source)
-            result["limit_s"] = round(timing.normal_limit(result["program"]["slowest_s"]), 3)
+            result["limit_s"] = round(timing.normal_limit(result["program"]["slowest_s"] / factor), 3)
         else:
             result["fast"], result["slow"] = times(args.source), times(args.slow)
-            pair = timing.paired_limit(result["fast"]["slowest_s"], result["slow"]["slowest_s"])
+            pair = timing.paired_limit(result["fast"]["slowest_s"] / factor,
+                                       result["slow"]["slowest_s"] / factor)
             usable = pair.usable
             result.update(limit_s=round(pair.limit_s, 3), gap=round(pair.gap, 2), usable=usable)
     except (timing.MeasureError, OSError, ValueError, subprocess.CalledProcessError) as exc:
         print(f"measure_limits: {exc}", file=sys.stderr)
         return 2
     text = json.dumps(result, indent=2) + "\n"
+    failed = []                 # a write that fails must not lose the measurement
+    if args.limits_file is not None and usable:
+        levels = data["limits"].setdefault(args.task, {})
+        levels.setdefault(str(level), {})[args.language] = result["limit_s"]
+        try:
+            write_limits(args.limits_file, data)
+            report(f"wrote {args.limits_file}")
+        except (OSError, ValueError) as exc:
+            failed.append(f"cannot write {args.limits_file}: {exc}")
     if args.out:
-        args.out.write_text(text)
-        report(f"wrote {args.out}")
-    else:
+        try:
+            args.out.write_text(text)
+            report(f"wrote {args.out}")
+        except OSError as exc:
+            failed.append(f"cannot write {args.out}: {exc}")
+    if failed or not args.out:
         sys.stdout.write(text)
+    for message in failed:
+        report(f"measure_limits: {message}")
     report(f"limit {result['limit_s']} s" + ("" if usable else " (NOT usable)"))
+    if failed:
+        return 2
     return 0 if usable else 1
 
 

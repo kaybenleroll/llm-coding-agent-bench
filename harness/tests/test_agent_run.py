@@ -19,6 +19,7 @@ import signal
 import stat
 import subprocess
 import sys
+import tempfile
 import time
 import unittest
 from unittest import mock
@@ -139,7 +140,9 @@ class Base(unittest.TestCase):
         os.makedirs(os.path.join(work_dir, "build"))
         passed = "right" in code
         names = R.select_test_names(tcfg["tests_dir"], rung, tcfg["rung_policy"])
-        tests = [{"test": n, "status": "pass" if passed or n in code.split() else "wrong-answer"} for n in names]
+        tests = [{"test": n, "status": "pass" if passed or n in code.split() else "wrong-answer",
+                  "input_sha256": R.G.sha256_file(os.path.join(tcfg["tests_dir"], n + ".in")),
+                  "expected_sha256": R.G.sha256_file(os.path.join(tcfg["tests_dir"], n + ".out"))} for n in names]
         return {"status": "graded", "all_pass": passed, "tests": tests,
                 "summary": {"pass": int(passed), "total": 1, "grader_version": "3"}}
 
@@ -637,6 +640,36 @@ class SignalTests(Base):
                 self.assertIn("tool_execution_start", kinds)
                 with gzip.open(errors) as fh:
                     fh.read()
+
+
+class SocketFolderTests(Base):
+    def test_the_socket_is_made_under_the_given_folder_and_removed(self):
+        folder, seen, drive = tempfile.mkdtemp(prefix="s-"), [], AR.drive
+        self.addCleanup(shutil.rmtree, folder, ignore_errors=True)
+
+        def spy(command, *args):
+            seen.append(command[command.index("--socket") + 1])
+            return drive(command, *args)
+
+        with mock.patch.object(AR, "drive", spy):
+            self.ran("--socket-dir", folder)
+        (socket_path,) = seen
+        self.assertEqual(os.path.dirname(os.path.dirname(socket_path)), folder)
+        self.assertEqual(os.listdir(folder), [])
+
+    def test_a_folder_that_cannot_hold_a_socket_is_refused_at_start_up(self):
+        a_file = os.path.join(self.dir, "file")
+        with open(a_file, "w"):
+            pass
+        room = RL.SOCKET_PATH_BYTES - len("/xxxxxxxx/s")
+        for folder, message in (("/" + "d" * room, "would be longer than 107 bytes"), (a_file, "is not a folder")):
+            for dry in ([], ["--dry-run"]):
+                with self.subTest(message, dry=bool(dry)):
+                    out = self.ran("--socket-dir", folder, *dry, status=2)
+                    self.assertIn(message, out)
+        self.assertEqual(self.mock.requests, [])
+        self.assertFalse(os.path.exists(self.archive))
+        AR.check_socket_dir("/" + "d" * (room - 1))        # the longest that fits
 
 
 class ResumeTests(Base):
@@ -1166,7 +1199,7 @@ class StartingFilesTests(RoleBase):
 class StartingCodeBase(RoleBase):
     """A private tasks file with "tiny" (no starting code), "fix" (two styles) and "fix_one"."""
 
-    CODE = b"# `{starting}` code\r\nimport sys\nprint('right')\n"
+    CODE = b"# `{starting}` r0_b code\r\nimport sys\nprint('the starting program')\n"
     PINNED_PROMPT = "872c81f915f195e2a2e4b46c12dd5939a405af28a766dd683bfd995316131d15"     # tiny, level 0, Python
     PINNED_FILES = "c32161d0fea4fa28cbe01064ff9c034fe1d334446cd2b5b78cf0e1b63c19e6d5"
 
@@ -1244,7 +1277,7 @@ class StartingCodeTests(StartingCodeBase):
         rec = self.rec()
         self.assertEqual((rec["outcome"], rec["extraction"]["branch"], rec["code"]),
                          ("ok", "safe-copy", self.CODE.decode()))
-        self.assertEqual(self.graded, [self.CODE.decode()])
+        self.assertEqual(self.graded, [self.CODE.decode()] * 2)       # checked at start-up, then the attempt
         self.assertEqual(rec["start"], {"style": "inputs", "file_sha256": hashlib.sha256(self.CODE).hexdigest(),
                                         "request_sha256": P.sha256_text("One input gives a wrong sum.\n")})
 
@@ -1381,16 +1414,40 @@ class StartingGradeTests(StartingCodeBase):
         self.go("--report-style", "symptoms", "--rungs", "0,1,2")
         self.assertEqual(self.graded_as()["start"], self.block(2, 1, ["r0_a"], 0, True))
 
+    def test_a_list_that_is_not_what_the_starting_program_does_is_refused_before_anything_is_sent(self):
+        self.write_tasks({"python": ["r0_b"]})
+        for extra in ([], ["--planner", self.PLANNER]):
+            out = self.go("--report-style", "symptoms", *extra, status=2)
+            self.assertIn("task fix, python: listed but passed: r0_b; not listed but not passed: r0_a (wrong-answer)", out)
+        self.assertEqual(self.mock.requests, [])
+        self.assertFalse(os.path.exists(self.archive))
+        self.assertFalse(os.path.exists(os.path.join(self.dir, "launches")))
+
+    def test_a_resume_over_markings_of_other_test_files_is_refused(self):
+        self.mock.turns = [write(), DONE]
+        self.go("--report-style", "symptoms", tasks="tiny")
+        sent = len(self.mock.requests)
+        with open(os.path.join(self.private, "tests", "r0_a.out"), "ab") as fh:
+            fh.write(b"\n")
+        out = self.go("--report-style", "symptoms", tasks="tiny", status=2)
+        self.assertIn("1 markings were made on other test files (task tiny; tests r0_a)", out)
+        self.go("--report-style", "symptoms", "--no-grade", tasks="tiny")
+        os.rename(self.grade_path("tiny"), self.grade_path("tiny") + ".aside")
+        self.assertIn("grade-only graded", self.go("--report-style", "symptoms", tasks="tiny"))
+        self.assertEqual(len(self.mock.requests), sent)
+
     def test_a_corrected_list_is_taken_by_a_regrade_that_sends_nothing(self):
         self.mock.turns = [write(self.PARTLY), DONE]
-        self.go("--report-style", "symptoms")
+        self.write_tasks({"python": ["r0_a", "r0_b"]})          # wrong: marked by a harness that did not check
+        with mock.patch.object(R, "check_start_programs", return_value=True):
+            self.go("--report-style", "symptoms")
         path = self.grade_path().replace(".grade.json", ".json")
         record, sent = read_bytes(path), len(self.mock.requests)
-        self.assertEqual(self.graded_as()["start"], self.block(2, 2, ["r0_a"], 1, False))
-        self.write_tasks({"python": ["r0_a", "r0_b", "r1_a"]})
+        self.assertEqual(self.graded_as()["start"], self.block(2, 2, ["r0_a", "r0_b"], 2, False))
+        self.write_tasks({"python": ["r0_a", "r1_a"]})
         os.rename(self.grade_path(), self.grade_path() + ".aside")
         self.assertIn("grade-only graded", self.go("--report-style", "symptoms"))
-        self.assertEqual(self.graded_as()["start"], self.block(2, 2, ["r0_a", "r0_b"], 2, False))
+        self.assertEqual(self.graded_as()["start"], self.block(2, 2, ["r0_a"], 1, False))
         self.assertEqual((read_bytes(path), len(self.mock.requests)), (record, sent))
 
 

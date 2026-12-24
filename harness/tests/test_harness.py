@@ -1504,6 +1504,7 @@ class StartingGradeTests(ConfigBase):
         self.limits = os.path.join(self.private, "limits.json")
         self.write_limits("tiny", "fix")
         self.write_tasks(self.FAILS)
+        self.markings = []
         patch = mock.patch.object(R.G, "grade_dir", self.grade_dir)
         patch.start()
         self.addCleanup(patch.stop)
@@ -1528,8 +1529,11 @@ class StartingGradeTests(ConfigBase):
     def grade_dir(self, language, src, build, tests_dir, limits, emit=print, names=None, **kw):
         with open(os.path.join(src, P.load_languages()[language]["entry_file"]), encoding="utf-8") as fh:
             words = fh.read().split()
+        self.markings.append(list(names))
         for name in names:
-            emit(json.dumps({"test": name, "status": "pass" if name in words else "wrong-answer"}))
+            hashes = {key: R.G.sha256_file(os.path.join(tests_dir, name + suffix))
+                      for key, suffix in (("input_sha256", ".in"), ("expected_sha256", ".out"))}
+            emit(json.dumps(dict(hashes, test=name, status="pass" if name in words else "wrong-answer")))
         passed = len(set(names).intersection(words))
         return {"total": len(names), "pass": passed, "all_pass": passed == len(names), "grader_version": "3"}
 
@@ -1578,7 +1582,8 @@ class StartingGradeTests(ConfigBase):
             self.assertNotIn("start", self.graded(task="tiny"))
             self.write_limits("tiny")                   # none for "fix"
             other = os.path.join(self.dir, "other")     # other limits, so another archive
-            self.ran(s, "--archive", other)
+            with mock.patch.object(R, "check_start_programs", return_value=True):     # it would refuse the run
+                self.ran(s, "--archive", other)
         self.assertEqual(self.graded(archive=other)["status"], "grade-error")
         self.assertNotIn("start", self.graded(archive=other))
 
@@ -1633,18 +1638,117 @@ class StartingGradeTests(ConfigBase):
             self.assertEqual(len(s.requests), 1)
         self.assertEqual(self.graded()["start"], self.block(2, 2, ["r0_a"], 1, False))
 
+    def test_a_list_that_is_not_what_the_starting_program_does_is_refused_before_anything_is_sent(self):
+        cases = [
+            ("listed but passes", ["r0_a", "r0_b", "r1_a"], "task fix, python: listed but passed: r0_b"),
+            ("fails but not listed", ["r0_a"], "task fix, python: not listed but not passed: r1_a (wrong-answer)"),
+            ("both", ["r0_a", "r0_b"], "task fix, python: listed but passed: r0_b; not listed but not passed: r1_a"),
+        ]
+        with MockServer() as s:
+            for label, fails, message in cases:
+                with self.subTest(label):
+                    self.write_tasks({"python": fails})
+                    err = self.refused(s, self.argv(s, rungs="0,1"))
+                    self.assertIn("is not what the starting program does. " + message, err)
+
+    def test_every_language_that_differs_is_named_at_once(self):
+        self.write_tasks({"python": ["r0_b"], "go": ["r0_b"]})
+        with MockServer() as s:
+            err = self.refused(s, self.argv(s, lang="python,go"))
+        self.assertIn("task fix, python: listed but passed: r0_b", err)
+        self.assertIn("task fix, go: listed but passed: r0_b", err)
+
+    def test_each_test_of_the_selected_levels_is_marked_once(self):
+        for policy, marked in (("nested", [["r0_a", "r0_b", "r1_a"]]), ("own", [["r0_a", "r0_b"], ["r1_a"]])):
+            with self.subTest(policy), MockServer() as s:
+                self.write_tasks(self.FAILS, policy=policy)
+                self.markings.clear()
+                s.default = {"content": fence(self.FULLY)}
+                self.ran(s, "--archive", os.path.join(self.dir, policy), rungs="0,1")
+                self.assertEqual(self.markings[:len(marked)], marked)
+                self.assertEqual(len(self.markings), len(marked) + 2)      # then the two attempts
+
+    def test_a_starting_program_that_cannot_be_marked_is_refused(self):
+        self.write_limits("tiny")                   # none for "fix"
+        with MockServer() as s:
+            err = self.refused(s, self.argv(s))
+        self.assertIn("task fix, python: the starting program cannot be marked: limits: no limit for fix", err)
+
+    def test_the_gate_is_asked_before_a_starting_program_is_marked(self):
+        with MockServer() as s:
+            rc, _, err = self.main(self.argv(s, "--gate-cmd", "false"))
+            self.assertEqual((rc, s.requests, self.markings, os.listdir(self.dir)), (3, [], [], []), err)
+        self.assertIn("gate failed before marking a starting program", err)
+
+    def resume(self, s, status, *extra):
+        sent = len(s.requests)
+        rc, _, err = self.main(self.argv(s, *extra, tasks="tiny"))
+        self.assertEqual(rc, status, err)
+        self.assertEqual(len(s.requests), sent)
+        return err
+
+    def test_a_resume_over_markings_of_other_test_files_is_refused(self):
+        tests = os.path.join(self.private, "tests")
+
+        def put(name, data):
+            with open(os.path.join(tests, name), "wb") as fh:
+                fh.write(data)
+
+        with open(os.path.join(tests, "r0_a.in"), "rb") as fh:
+            given = fh.read()
+        with open(os.path.join(tests, "r0_a.out"), "rb") as fh:
+            expected = fh.read()
+        with MockServer() as s:
+            s.default = {"content": fence(self.FULLY)}
+            self.ran(s, tasks="tiny")
+            for label, name, data in (("input", "r0_a.in", given + b"\n"), ("expected", "r0_a.out", expected + b"\n")):
+                with self.subTest(label):
+                    put(name, data)
+                    err = self.resume(s, 2)
+                    self.assertIn("1 markings were made on other test files (task tiny; tests r0_a)", err)
+                    put("r0_a.in", given)
+                    put("r0_a.out", expected)
+                    self.resume(s, 0)
+            with self.subTest("a new test"):
+                put("r0_new.in", given)
+                put("r0_new.out", expected)
+                self.assertIn("(task tiny; tests r0_new)", self.resume(s, 2))
+                os.remove(os.path.join(tests, "r0_new.in"))
+                os.remove(os.path.join(tests, "r0_new.out"))
+            with self.subTest("a test that is gone"):
+                os.rename(os.path.join(tests, "r0_a.in"), os.path.join(tests, "aside"))
+                self.assertIn("(task tiny; tests r0_a)", self.resume(s, 2))
+                os.rename(os.path.join(tests, "aside"), os.path.join(tests, "r0_a.in"))
+            put("r0_a.in", given + b"\n")
+            with self.subTest("a run that marks nothing"):
+                self.resume(s, 0, "--no-grade")
+            with self.subTest("moved aside, the stored program is marked again"):
+                os.rename(A.grade_path(self.path(task="tiny")), A.grade_path(self.path(task="tiny")) + ".aside")
+                self.resume(s, 0)
+                self.resume(s, 0)
+
+    def test_a_corrupt_marking_stops_a_resume(self):
+        with MockServer() as s:
+            s.default = {"content": fence(self.FULLY)}
+            self.ran(s, tasks="tiny")
+            with open(A.grade_path(self.path(task="tiny")), "wb") as fh:
+                fh.write(b"{")
+            self.assertIn("corrupt marking", self.resume(s, 2))
+
     def test_a_corrected_list_is_taken_by_a_regrade_that_sends_nothing(self):
         with MockServer() as s:
             s.default = {"content": fence(self.PARTLY)}
-            self.ran(s)
+            self.write_tasks({"python": ["r0_a", "r0_b"]})          # wrong: marked by a harness that did not check
+            with mock.patch.object(R, "check_start_programs", return_value=True):
+                self.ran(s)
             with open(self.path(), "rb") as fh:
                 record = fh.read()
-            self.assertEqual(self.graded()["start"], self.block(2, 2, ["r0_a"], 1, False))
-            self.write_tasks({"python": ["r0_a", "r0_b", "r1_a"]})
+            self.assertEqual(self.graded()["start"], self.block(2, 2, ["r0_a", "r0_b"], 2, False))
+            self.write_tasks({"python": ["r0_a", "r1_a"]})
             os.rename(A.grade_path(self.path()), A.grade_path(self.path()) + ".aside")
             self.assertIn("grade-only graded", self.ran(s))
             self.assertEqual(len(s.requests), 1)
-        self.assertEqual(self.graded()["start"], self.block(2, 2, ["r0_a", "r0_b"], 2, False))
+        self.assertEqual(self.graded()["start"], self.block(2, 2, ["r0_a"], 1, False))
         with open(self.path(), "rb") as fh:
             self.assertEqual(fh.read(), record)
 

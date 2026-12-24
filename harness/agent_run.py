@@ -13,7 +13,8 @@ planner's record of the same task, language, level and repeat, which is made fir
 
 Endpoint, models, keys and run size are those of run.py; the "agent" object of the run file holds the limits. One
 attempt at a time. The agent has no network: its requests go through harness/relay.py, which holds the key, the
-request cap and the budget, and writes a ledger beside each record (<record>.ledger.jsonl).
+request cap and the budget, and writes a ledger beside each record (<record>.ledger.jsonl). Its socket is in a new folder
+under .scratch/ar in the repository, or under --socket-dir.
 
 Records go to results-agent/<role>__<model>/<task>/<language>/r<rung>_rep<repeat>.json, and those of a worker with
 a plan to worker__<model>__plan__<planner model>/. An existing record is
@@ -921,6 +922,16 @@ def fingerprint(cfg, model, tcfg, language, rung, repeat, versions, role=ROLE, p
     return fp
 
 
+def check_socket_dir(folder):
+    """ValueError unless a run's socket can be made under `folder`: it takes a folder of 8 characters and "s"."""
+    if os.path.exists(folder) and not os.path.isdir(folder):
+        raise ValueError("%s is not a folder" % folder)
+    longest = os.path.join(folder, "x" * 8, "s")
+    if len(os.fsencode(longest)) > RL.SOCKET_PATH_BYTES:
+        raise ValueError("the socket path under %s would be longer than %d bytes; give a shorter folder with "
+                         "--socket-dir" % (folder, RL.SOCKET_PATH_BYTES))
+
+
 def run_attempt(cfg, tcfg, model, task, language, rung, repeat, versions, trusted_table, money, rec_path, role=ROLE,
                 plan_record=None):
     """Run the agent once and return the (unsealed) record. Raises NotStarted if Pi never started, and
@@ -942,7 +953,7 @@ def run_attempt(cfg, tcfg, model, task, language, rung, repeat, versions, truste
     name = "coding-agent-run-%d-%s" % (os.getpid(), secrets.token_hex(4))
     # the container's own end, for a harness that dies: past the wall limit and every cost lookup
     backstop = int(limits["wall_s"]) + 300 + (90 * limits["requests"] if cfg.billing == "per-request" else 0)
-    os.makedirs(SOCKET_ROOT, exist_ok=True)
+    os.makedirs(cfg.socket_dir, exist_ok=True)
     started = R.utc_now()
     redact, scrub = C._Redactor(cfg.api_key), RL._host_scrubber()
     margin = max([KEY_MARGIN] + [len(form) for form in redact.forms])     # a key has no longest length
@@ -950,7 +961,7 @@ def run_attempt(cfg, tcfg, model, task, language, rung, repeat, versions, truste
     events_t, err_t = T.open_pair(rec_path, redact, scrub)
     sock_dir = None
     try:
-        sock_dir = tempfile.mkdtemp(dir=SOCKET_ROOT, prefix="")
+        sock_dir = tempfile.mkdtemp(dir=cfg.socket_dir, prefix="")
         socket_path = os.path.join(sock_dir, "s")
         command = RUN_AGENT + [
             "--work", work, "--agent-config", config, "--socket", socket_path, "--name", name,
@@ -1114,6 +1125,7 @@ def preflight(cfg, tasks, versions):
     if cfg.planner is not None:
         folders.append((cfg.planner, "planner", None, PLAN_IGNORED))
     different, names, factors, causes = 0, set(), set(), set()
+    stale, hashes = [], {}
     for model, role, planner, ignored in folders:
         for path in R.stored_records(os.path.join(cfg.archive, role_slug(model, role, planner))):
             try:
@@ -1131,12 +1143,25 @@ def preflight(cfg, tasks, versions):
                 if "machine_factor" in differing:
                     factors.add(str(old.get("machine_factor")))
                 causes |= {R.host_cause(differing, old, versions)} - {None}
+                continue                    # the test version says enough about the tests of such a record
+            if not ROLES[role]["graded"]:
+                continue
+            try:
+                changed = R.changed_tests(cfg, tasks.get(task), path, rec, hashes)
+            except (OSError, ValueError, KeyError, TypeError, AttributeError):
+                print("ABORT: corrupt marking %s, or its test files cannot be read (move it aside)"
+                      % A.grade_path(path), file=sys.stderr)
+                return False
+            if changed:
+                stale.append((task, changed))
     if different:
         note = ("; machine_factor recorded %s, now %s" % (", ".join(sorted(factors)), versions["machine_factor"])
                 if factors else "")
         print("resume: %d records were made with other settings (differing: %s%s); use another --archive or move them aside%s"
               % (different, ", ".join(sorted(names)), note, R.machine_note(causes, names)), file=sys.stderr)
-    return not different
+    if stale:
+        print(R.tests_note(stale), file=sys.stderr)
+    return not (different or stale)
 
 
 def load_plan_record(cfg, path, tcfg, task, language, rung, repeat, versions):
@@ -1326,6 +1351,8 @@ def parse_args(argv):
     ap.add_argument("--machine-factor", type=float, default=1.0)
     ap.add_argument("--tests-list", default=None)
     ap.add_argument("--trusted-json", default=R.DEFAULT_TRUSTED)
+    ap.add_argument("--socket-dir", default=None,
+                    help="folder for the relay's sockets (default .scratch/ar in the repository); keep its path short")
     ap.add_argument("--compile-timeout-s", type=float, default=120.0)
     ap.add_argument("--max-consecutive-errors", type=int, default=3)
     ap.add_argument("--rerun-void", action="store_true", help="run again the attempts that ended in an endpoint error")
@@ -1441,6 +1468,12 @@ def main(argv=None):
             print("starting code: %s" % exc, file=sys.stderr)
             return 2
     cfg.archive = os.path.abspath(cfg.archive)
+    cfg.socket_dir = os.path.abspath(SOCKET_ROOT if cfg.socket_dir is None else cfg.socket_dir)
+    try:
+        check_socket_dir(cfg.socket_dir)
+    except ValueError as exc:
+        print("socket folder: %s" % exc, file=sys.stderr)
+        return 2
     if cfg.dry_run:
         dry_run(cfg, tasks)
         return 0
@@ -1451,6 +1484,14 @@ def main(argv=None):
         return 2
     if not preflight(cfg, tasks, versions):
         return 2
+    if not cfg.no_grade and ROLES[cfg.role]["graded"]:
+        try:
+            if not R.check_start_programs(cfg, tasks):
+                print("ABORT: gate failed before marking a starting program", file=sys.stderr)
+                return 3
+        except ValueError as exc:
+            print("starting code: %s" % exc, file=sys.stderr)
+            return 2
     money = R.Money(cfg)
     if money.counts:
         code = add_recorded_costs(cfg, money)

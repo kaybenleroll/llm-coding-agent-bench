@@ -12,14 +12,18 @@ file, never from the command line. One model at a time, one attempt at a time, n
 existing record (including an error record) is skipped, and a failed request is recorded as an endpoint error, which is
 not a failure of the model.
 
-A record also holds a fingerprint of the endpoint and settings; a resume over a record made with others is refused.
+A record also holds a fingerprint of the endpoint and settings; a resume over a record made with others is refused, and
+so is one over a marking made on test files that are no longer the same.
+
+Before the first request, the starting program of a task with starting code is marked: the tests it does not pass have
+to be those the task lists.
 
 An endpoint that bills per request needs a budget in USD. The cost of every request, warm-ups included, is added to the
 cost already recorded under the archive; at the budget nothing more is sent. A request may overshoot it.
 
-Exit codes: 0 done, 2 usage, configuration, corrupt record or fingerprint mismatch, 3 gate command failed (clean abort, nothing written for
-that attempt), 4 warm-up failed, 5 too many consecutive endpoint errors, 6 a request held back at the cost cap or the cost of
-a request not found. If the last request of the matrix crosses the cap, nothing is held back and the run exits 0, so 0
+Exit codes: 0 done, 2 usage, configuration, corrupt record, fingerprint or test file mismatch or a wrong list of failing
+tests, 3 gate command failed (clean abort, nothing written for that attempt), 4 warm-up failed, 5 too many consecutive
+endpoint errors, 6 a request held back at the cost cap or the cost of a request not found. If the last request of the matrix crosses the cap, nothing is held back and the run exits 0, so 0
 does not by itself mean that spend is within the cap; a later run that needs a request exits 6. With several models 2, 3
 and 6 stop the run (at the cap, only the sending stops: records without a grade are still graded); 4 and 5 end that model
 only, and the exit status is the stopping code, else the first of them.
@@ -33,6 +37,7 @@ import re
 import shlex
 import subprocess
 import sys
+import tempfile
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -130,6 +135,57 @@ def start_grade(tcfg, language, rung, code, tests):
     fails = [n for n in names if n in listed]
     return {"tests": len(names), "passed": len(passed), "fails": fails, "fixed": len(passed.intersection(fails)),
             "unchanged": code is not None and code.rstrip() == P.start_file(tcfg, language).decode("utf-8").rstrip()}
+
+
+def check_start_programs(cfg, tasks):
+    """ValueError unless, for every selected task with starting code and every selected language, the starting program
+    fails exactly the tests of the selected levels that the task lists ("fails"). Marks each program; check_fails has
+    to have passed. The gate command is asked first; returns False if it refuses, and nothing has been run."""
+    wrong = []
+    for name in cfg.tasks:
+        tcfg = tasks[name]
+        rungs = [r for r in cfg.rungs if r in tcfg["rungs"]]
+        if tcfg.get("start") is None or not rungs:
+            continue
+        if tcfg["rung_policy"] == "nested":     # the highest level holds the tests of those below it
+            rungs = [max(rungs)]
+        for language in cfg.languages:
+            code = P.start_file(tcfg, language).decode("utf-8")
+            where = "task %s, %s" % (name, language)
+            if not run_gate(cfg.gate_cmd):
+                return False
+            print("%s: marking the starting program" % where, flush=True)
+            passing, failing = set(), {}
+            for rung in rungs:
+                with tempfile.TemporaryDirectory(prefix="start-", ignore_cleanup_errors=True) as work:
+                    grade = grade_attempt(cfg, name, tcfg, language, rung, code, work)
+                if grade["status"] != "graded":
+                    raise ValueError("%s: the starting program cannot be marked: %s" % (where, grade.get("reason")))
+                for t in grade["tests"]:
+                    if t["status"] == "pass":
+                        passing.add(t["test"])
+                    else:
+                        failing[t["test"]] = t["status"]
+            listed = set(tcfg["start"]["fails"][language])
+            parts = []
+            if listed & passing:
+                parts.append("listed but passed: " + some_names(listed & passing))
+            if set(failing) - listed:
+                parts.append("not listed but not passed: "
+                             + some_names(set(failing) - listed, lambda n: "%s (%s)" % (n, failing[n])))
+            if parts:
+                wrong.append("%s: %s" % (where, "; ".join(parts)))
+    if wrong:
+        raise ValueError("the list of failing tests (start, fails) is not what the starting program does. "
+                         + ". ".join(wrong))
+    return True
+
+
+def some_names(names, show=str, limit=10):
+    """The first `limit` of the names, in order, and how many more there are."""
+    names = sorted(names)
+    more = ["and %d more" % (len(names) - limit)] if len(names) > limit else []
+    return ", ".join([show(n) for n in names[:limit]] + more)
 
 
 def grade_attempt(cfg, task, task_cfg, language, rung, code, work_dir):
@@ -274,13 +330,52 @@ def stored_records(folder):
                     yield os.path.join(root, name)
 
 
+def changed_tests(cfg, tcfg, rec_path, rec, hashes):
+    """The names of the tests that are not now what they were when the record at rec_path was marked: gone, new, or
+    with another input or expected output. Nothing to compare (no marking, one with no tests, the marking of another
+    record, a task that has left the tasks file, an unselected task whose tests are not on this machine) gives none.
+    `hashes` caches the hashes of files. ValueError, KeyError or TypeError if the marking is corrupt."""
+    grade_path = A.grade_path(rec_path)
+    if cfg.no_grade or tcfg is None or not os.path.exists(grade_path):
+        return set()
+    grade = A.load_verified(grade_path)
+    if grade.get("attempt_record_sha256") != rec[A.CHECKSUM_FIELD] or grade["status"] != "graded":
+        return set()
+    folder = tcfg["tests_dir"]
+    if not os.path.isdir(folder) and rec["task"] not in cfg.tasks:
+        return set()
+    marked = {t["test"]: (t.get("input_sha256"), t.get("expected_sha256")) for t in grade["tests"]}
+    names = set(select_test_names(folder, rec["rung"], tcfg["rung_policy"])) if os.path.isdir(folder) else set()
+    changed = names.symmetric_difference(marked)
+    for name in names.intersection(marked):
+        now = []
+        for suffix in (".in", ".out"):
+            path = os.path.join(folder, name + suffix)
+            if path not in hashes:
+                hashes[path] = G.sha256_file(path)
+            now.append(hashes[path])
+        if tuple(now) != marked[name]:
+            changed.add(name)
+    return changed
+
+
+def tests_note(stale):
+    """What a resume over markings on other test files is told. stale: [(task, names of the changed tests)]."""
+    return ("resume: %d markings were made on other test files (task %s; tests %s); move those .grade.json files aside "
+            "to mark the stored programs again, or use another --archive"
+            % (len(stale), some_names({task for task, _ in stale}),
+               some_names(set().union(*(names for _, names in stale)))))
+
+
 def preflight(cfg, models, tasks, versions):
     """False, after saying why, if a record of these models is corrupt, has no fingerprint or was made with other
-    settings. Every record in a model's folder counts, not only those of this run's matrix, so that one folder never
-    mixes results. Nothing is written or sent. The message names fields, never a URL or a key.
+    settings, or a marking was made on other test files. Every record in a model's folder counts, not only those of this
+    run's matrix, so that one folder never mixes results. Nothing is written or sent. The message names fields and tests,
+    never a URL or a key.
     """
     missing = different = 0
     names, factors, causes = set(), set(), set()
+    stale, hashes = [], {}
     for model in models:
         for path in stored_records(os.path.join(cfg.archive, A.slug(model))):
             try:
@@ -308,6 +403,15 @@ def preflight(cfg, models, tasks, versions):
                 if "machine_factor" in differing:
                     factors.add(str(old.get("machine_factor")))
                 causes |= {host_cause(differing, old, versions)} - {None}
+                continue                    # the test version says enough about the tests of such a record
+            try:
+                changed = changed_tests(cfg, tasks.get(rec["task"]), path, rec, hashes)
+            except (OSError, ValueError, KeyError, TypeError, AttributeError):
+                print("ABORT: corrupt marking %s, or its test files cannot be read (move it aside)"
+                      % A.grade_path(path), file=sys.stderr)
+                return False
+            if changed:
+                stale.append((rec["task"], changed))
     if missing:
         print("resume: %d records without a fingerprint; move them aside" % missing, file=sys.stderr)
     if different:
@@ -315,7 +419,9 @@ def preflight(cfg, models, tasks, versions):
                 if factors else "")
         print("resume: %d records were made with other settings (differing: %s%s); use another --archive or move them aside%s"
               % (different, ", ".join(sorted(names)), note, machine_note(causes, names)), file=sys.stderr)
-    return not (missing or different)
+    if stale:
+        print(tests_note(stale), file=sys.stderr)
+    return not (missing or different or stale)
 
 
 def extra_headers(cfg):
@@ -690,6 +796,14 @@ def main(argv=None):
     versions = run_versions(cfg)
     if not preflight(cfg, cfg.models, tasks, versions):
         return 2
+    if not cfg.no_grade:
+        try:
+            if not check_start_programs(cfg, tasks):
+                print("ABORT: gate failed before marking a starting program", file=sys.stderr)
+                return 3
+        except ValueError as exc:
+            print("starting code: %s" % exc, file=sys.stderr)
+            return 2
     money = Money(cfg)
     if money.counts:
         code = add_recorded_costs(cfg, money)
