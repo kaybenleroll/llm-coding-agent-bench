@@ -29,7 +29,7 @@ The result, with the measured times and this machine's timing program result, is
 printed as JSON or written to --out. It holds no paths and no hardware details.
 Measure on an idle machine that applies the limits (containers/check_limits).
 Exit status: 0 measured, 1 the --slow pair gives no usable limit, 2 it could not
-be measured.
+be measured, or a file could not be written (the result is then on stdout).
 """
 
 import argparse
@@ -57,6 +57,9 @@ def read_limits(path, tests, only):
     if len(levels) != 1:
         raise ValueError("a limit is of one level, and the tests to be measured are of %s (see --only)"
                          % (", ".join(map(str, levels)) or "none"))
+    folder = path.resolve().parent
+    if not (folder.is_dir() and os.access(folder, os.W_OK)):
+        raise ValueError("cannot write %s: there is no folder %s that can be written to" % (path.name, folder))
     if path.exists():
         return limits.load(path), levels[0]
     published = limits.load(LIMITS_PATH).get("timing_program_s")
@@ -66,8 +69,9 @@ def read_limits(path, tests, only):
 
 
 def write_limits(path, data):
-    """In one step, so that a file is never left half written."""
-    handle, part = tempfile.mkstemp(dir=path.resolve().parent, prefix=".limits-")
+    """In one step, so that a file is never left half written. A link is kept: the file it names is written."""
+    path = path.resolve()
+    handle, part = tempfile.mkstemp(dir=path.parent, prefix=".limits-")
     try:
         with os.fdopen(handle, "w", encoding="utf-8") as fh:
             fh.write(json.dumps(data, indent=1, sort_keys=True) + "\n")
@@ -131,21 +135,32 @@ def main(argv=None):
                                        result["slow"]["slowest_s"] / factor)
             usable = pair.usable
             result.update(limit_s=round(pair.limit_s, 3), gap=round(pair.gap, 2), usable=usable)
-        if args.limits_file is not None and usable:
-            levels = data["limits"].setdefault(args.task, {})
-            levels.setdefault(str(level), {})[args.language] = result["limit_s"]
-            write_limits(args.limits_file, data)
-            report(f"wrote {args.limits_file}")
     except (timing.MeasureError, OSError, ValueError, subprocess.CalledProcessError) as exc:
         print(f"measure_limits: {exc}", file=sys.stderr)
         return 2
     text = json.dumps(result, indent=2) + "\n"
+    failed = []                 # a write that fails must not lose the measurement
+    if args.limits_file is not None and usable:
+        levels = data["limits"].setdefault(args.task, {})
+        levels.setdefault(str(level), {})[args.language] = result["limit_s"]
+        try:
+            write_limits(args.limits_file, data)
+            report(f"wrote {args.limits_file}")
+        except (OSError, ValueError) as exc:
+            failed.append(f"cannot write {args.limits_file}: {exc}")
     if args.out:
-        args.out.write_text(text)
-        report(f"wrote {args.out}")
-    else:
+        try:
+            args.out.write_text(text)
+            report(f"wrote {args.out}")
+        except OSError as exc:
+            failed.append(f"cannot write {args.out}: {exc}")
+    if failed or not args.out:
         sys.stdout.write(text)
+    for message in failed:
+        report(f"measure_limits: {message}")
     report(f"limit {result['limit_s']} s" + ("" if usable else " (NOT usable)"))
+    if failed:
+        return 2
     return 0 if usable else 1
 
 
