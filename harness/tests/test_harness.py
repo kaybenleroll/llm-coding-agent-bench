@@ -34,6 +34,7 @@ from mock_server import MockServer, make_certs   # noqa: E402
 
 WORK = os.path.join(P.REPO, ".scratch", "harness-tests")
 TINY = os.path.join(HERE, "tiny_task")
+TINY_PROMPT = {"spec": os.path.join(TINY, "SPEC.md")}     # a task config, as far as a prompt needs one
 GOOD = "import sys\nprint(sum(int(x) for x in sys.stdin.read().split()))\n"
 WRONG = "print(0)\n"
 KEY = "fake/key+not.real=x"       # not a secret; / + . = exercise literal matching and JSON's \/ form
@@ -60,7 +61,7 @@ class PromptTests(unittest.TestCase):
             self.assertTrue(os.path.exists(t["spec"]), t["spec"])
             for lang in P.load_languages():
                 for rung in t["rungs"]:
-                    p = P.build_prompt(t["spec"], rung, lang)["prompt"]
+                    p = P.build_prompt(t, rung, lang)["prompt"]
                     self.assertTrue(p.startswith("Language: %s." % P.load_languages()[lang]["name"]))
                     self.assertNotIn("Part B", p)
                     self.assertNotIn("oracle", p.lower())
@@ -71,7 +72,7 @@ class PromptTests(unittest.TestCase):
                     self.assertIn("```" + P.load_languages()[lang]["fence"], p)
 
     def test_packages_toolchain_and_no_part_b_leak(self):
-        r = P.build_prompt(os.path.join(TINY, "SPEC.md"), 0, "python")
+        r = P.build_prompt(TINY_PROMPT, 0, "python")
         p = r["prompt"]
         for s in ("numpy 2.5.5", "sortedcontainers 2.4.0", "CPython 3.14.8", "python solution.py", "one single fenced code block"):
             self.assertIn(s, p)
@@ -82,9 +83,9 @@ class PromptTests(unittest.TestCase):
         self.assertEqual(p.count("You may use your language's standard library and the packages listed with this task."), 1)
 
     def test_hash_stable_and_sensitive(self):
-        a = P.build_prompt(os.path.join(TINY, "SPEC.md"), 0, "go")
-        b = P.build_prompt(os.path.join(TINY, "SPEC.md"), 0, "go")
-        c = P.build_prompt(os.path.join(TINY, "SPEC.md"), 1, "go")
+        a = P.build_prompt(TINY_PROMPT, 0, "go")
+        b = P.build_prompt(TINY_PROMPT, 0, "go")
+        c = P.build_prompt(TINY_PROMPT, 1, "go")
         self.assertEqual(a["prompt_sha256"], b["prompt_sha256"])
         self.assertNotEqual(a["prompt_sha256"], c["prompt_sha256"])
         self.assertEqual(len(a["template_sha256"]), 64)
@@ -104,7 +105,7 @@ class PromptTests(unittest.TestCase):
 
     def test_unknown_language(self):
         with self.assertRaises(ValueError):
-            P.build_prompt(os.path.join(TINY, "SPEC.md"), 0, "cobol")
+            P.build_prompt(TINY_PROMPT, 0, "cobol")
 
 
 class ExtractTests(unittest.TestCase):
@@ -1301,6 +1302,187 @@ class FingerprintTests(ConfigBase):
             argv = [a for a in self.args(s) if a != "--no-grade"]
             with self.host(kernel="6.7.0"):
                 self.resume_refused([s], argv, "kernel")
+
+
+class StartingCodeTests(ConfigBase):
+    """A task with "start" hands the model an existing program and a request to change it, in a chosen report style."""
+
+    CODE = {"python": 'import sys\n# `` ``` ```` backticks, {braces} and {{doubled}} ones %s\nd = {"a": 0}\n'
+                      'print(sum(int(x) for x in sys.stdin.read().split()))\n',
+            "go": "package main\r\n\r\nfunc main() { /* {0} ``` */ }"}       # CRLF, and no newline at the end
+    REQUESTS = {"symptoms": "The totals are wrong for {large} inputs.\n", "inputs": "The file `r0_a` gives a wrong sum.\n",
+                "recurrence": "It has become slow.\n"}
+    SENTENCE = "`%s` holds an existing program: it is the program to change."
+    PINNED = "3407be3ef6fe4bab78bcf150a641a4b12ab2634a87761744b3ee062a2d084c21"     # tiny, level 0, Python
+
+    def setUp(self):
+        super().setUp()
+        self.private = os.path.join(self.side_dir(), "private")
+        shutil.copytree(TINY, self.private)
+        for language, code in self.CODE.items():
+            self.put("start." + language, code)
+        for style, text in self.REQUESTS.items():
+            self.put(style + ".md", text)
+        self.tasks = self.write_tasks()
+
+    def put(self, name, content):
+        with open(os.path.join(self.private, name), "wb") as fh:
+            fh.write(content if isinstance(content, bytes) else content.encode("utf-8"))
+
+    def write_tasks(self, fix=None):
+        """A tasks file with "tiny" (no starting code), "fix" (two styles; `fix` replaces its start) and "fix_one"."""
+        task = {"spec": "SPEC.md", "tests_dir": "tests", "tests_version": "tiny-1", "rungs": [0, 1], "rung_policy": "nested"}
+        if fix is None:
+            fix = {"files": {"python": "start.python", "go": "start.go"},
+                   "requests": {"symptoms": "symptoms.md", "inputs": "inputs.md"}}
+        one = {"files": {"python": "start.python"}, "requests": {"recurrence": "recurrence.md"}}
+        path = os.path.join(self.private, "tasks.json")
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump({"tiny": task, "fix": dict(task, start=fix), "fix_one": dict(task, start=one)}, fh)
+        return path
+
+    def argv(self, s, *extra, tasks="fix", **kw):
+        return self.args(s, "--tasks-file", self.tasks, "--no-warmup", *extra, tasks=tasks, **kw)
+
+    def run_ok(self, s, *extra, **kw):
+        s.default = {"content": fence(GOOD)}
+        rc, _, err = self.main(self.argv(s, *extra, **kw))
+        self.assertEqual(rc, 0, err)
+
+    def resume_refused(self, s, *extra, **kw):
+        sent = len(s.requests)
+        rc, _, err = self.main(self.argv(s, *extra, **kw))
+        self.assertEqual(rc, 2, err)
+        self.assertIn("differing: prompt_sha256)", err)
+        self.assertEqual(len(s.requests), sent)
+
+    def test_a_single_shot_prompt_holds_the_request_and_the_code_verbatim(self):
+        code = self.CODE["python"]
+        with MockServer() as s:
+            self.run_ok(s, "--report-style", "symptoms")
+            sent = s.requests[0]["messages"][0]["content"]
+        rec = self.rec(task="fix")
+        self.assertEqual(rec["prompt"], sent)
+        parts = ["There are at most 100 integers.", "The totals are wrong for {large} inputs.",
+                 self.SENTENCE % "solution.py", "\n\n`````python\n" + code + "`````\n\n## Environment"]
+        places = [sent.index(part) for part in parts]
+        self.assertEqual(places, sorted(places))
+        self.assertNotIn("r0_a", sent)                      # only the chosen request
+        self.assertEqual(rec["start"], {"style": "symptoms", "file_sha256": P.sha256_text(code),
+                                        "request_sha256": P.sha256_text(self.REQUESTS["symptoms"])})
+
+    def test_two_languages_work_in_one_archive(self):
+        with MockServer() as s:
+            self.run_ok(s, "--report-style", "inputs", lang="python,go")
+            self.run_ok(s, "--report-style", "inputs", lang="python,go")
+            self.assertEqual(len(s.requests), 2)            # the second run skips both
+        python, go = (self.rec(task="fix", lang=lang) for lang in ("python", "go"))
+        self.assertIn(self.CODE["python"], python["prompt"])
+        self.assertIn("\n````go\n" + self.CODE["go"] + "\n````\n", go["prompt"])
+        self.assertIn(self.SENTENCE % "solution.go", go["prompt"])
+        self.assertEqual(go["start"]["file_sha256"], P.sha256_text(self.CODE["go"]))
+        self.assertNotEqual(python["start"]["file_sha256"], go["start"]["file_sha256"])
+
+    def test_what_cannot_be_run_is_refused_before_anything_is_written_or_sent(self):
+        two = {"files": {"python": "start.python"}, "requests": {"symptoms": "symptoms.md", "inputs": "inputs.md"}}
+        over = b"#" * (P.MAX_START_BYTES + 1)
+        style = ["--report-style", "symptoms"]
+        cases = [
+            ("unknown style", {}, ["--report-style", "typed-by-hand"], "python", "no task of the tasks file has that"),
+            ("no style chosen", {}, [], "python", "choose one of its report styles with --report-style (inputs, symptoms)"),
+            ("no requests", {"fix": dict(two, requests={})}, [], "python", "its start has no requests"),
+            ("not an object", {"fix": "start.python"}, [], "python", "its start has no requests"),
+            ("language without a file", {}, style, "python,rust", "there is no starting file for rust"),
+            ("missing file", {"fix": dict(two, files={"python": "gone.py"})}, style, "python",
+             "starting file for python cannot be read"),
+            ("blank file", {"start.python": " \n\n"}, style, "python", "starting file for python is blank"),
+            ("file not UTF-8", {"start.python": b"print(1)\xff"}, style, "python", "starting file for python is not UTF-8"),
+            ("file too large", {"start.python": over}, style, "python", "starting file for python is over 1048576 bytes"),
+            ("missing request", {"fix": dict(two, requests={"symptoms": "gone.md"})}, style, "python",
+             "request of the report style cannot be read"),
+            ("blank request", {"symptoms.md": "\n"}, style, "python", "request of the report style is blank"),
+            ("request not UTF-8", {"symptoms.md": b"\xfe"}, style, "python", "request of the report style is not UTF-8"),
+            ("NUL in the file", {"start.python": b"print(1)\x00\n"}, style, "python", "starting file for python holds a NUL byte"),
+            ("NUL in the request", {"symptoms.md": b"wrong\x00\n"}, style, "python", "request of the report style holds a NUL byte"),
+        ]
+        with MockServer() as s:
+            for label, change, extra, lang, message in cases:
+                for dry in ([], ["--dry-run"]):
+                    with self.subTest(label, dry=bool(dry)):
+                        shutil.rmtree(self.private)
+                        shutil.copytree(TINY, self.private)
+                        for language, code in self.CODE.items():
+                            self.put("start." + language, code)
+                        for name, text in self.REQUESTS.items():
+                            self.put(name + ".md", text)
+                        self.write_tasks(change.get("fix"))
+                        for name, content in change.items():
+                            if name != "fix":
+                                self.put(name, content)
+                        err = self.refused(s, self.argv(s, *extra, *dry, lang=lang))
+                        self.assertIn(message, err)
+                        self.assertNotIn("typed-by-hand", err)
+
+    def test_a_starting_file_of_exactly_the_limit_is_taken(self):
+        self.put("start.python", b"#" * P.MAX_START_BYTES)
+        tasks = P.load_tasks(self.tasks)
+        P.choose_start(tasks, ["fix"], ["python"], "inputs")
+        self.assertEqual(len(P.start_file(tasks["fix"], "python")), P.MAX_START_BYTES)
+
+    def test_a_changed_program_request_or_style_refuses_a_resume(self):
+        with MockServer() as s:
+            self.run_ok(s, "--report-style", "symptoms")
+            self.resume_refused(s, "--report-style", "inputs")
+            self.put("start.python", self.CODE["python"] + "# changed\n")
+            self.resume_refused(s, "--report-style", "symptoms")
+            self.put("start.python", self.CODE["python"])
+            self.put("symptoms.md", "Another complaint.\n")
+            self.resume_refused(s, "--report-style", "symptoms")
+
+    def test_a_later_run_of_other_tasks_takes_the_stored_style(self):
+        with MockServer() as s:
+            self.run_ok(s, "--report-style", "symptoms")
+            first = self.rec(task="fix")
+            self.run_ok(s, tasks="fix_one")                             # "fix" is not selected: no style is needed
+            self.run_ok(s, "--report-style", "inputs", tasks="tiny")    # nor does another style touch it
+            self.run_ok(s, "--report-style", "inputs", tasks="fix_one", rungs="1")
+            self.assertEqual(len(s.requests), 4)
+            self.assertEqual(self.rec(task="fix"), first)
+            self.assertNotIn("start", self.rec(task="tiny"))
+            self.assertEqual(self.rec(task="tiny")["prompt_sha256"], self.PINNED)
+            self.resume_refused(s, "--report-style", "inputs", tasks="fix,fix_one")
+            path = A.record_path(self.dir, "mock/model:1", "fix", "python", 0, 1)
+            del first["start"]                                          # no stored style: not the same settings
+            A.write_record(path, first)
+            self.resume_refused(s, tasks="tiny")
+
+    def test_tasks_with_different_style_names_run_together(self):
+        with MockServer() as s:
+            self.run_ok(s, "--report-style", "inputs", tasks="fix,fix_one,tiny")
+            self.run_ok(s, "--report-style", "inputs", tasks="fix,fix_one,tiny")
+            self.assertEqual(len(s.requests), 3)
+        self.assertEqual([self.rec(task=t)["start"]["style"] for t in ("fix", "fix_one")], ["inputs", "recurrence"])
+        self.assertNotIn("start", self.rec(task="tiny"))
+
+    def test_a_task_without_starting_code_has_the_prompt_it_always_had(self):
+        built = P.build_prompt(P.load_tasks(os.path.join(TINY, "tasks.json"))["tiny"], 0, "python")
+        self.assertEqual(built["prompt_sha256"], self.PINNED)
+        self.assertNotIn("start", built)
+
+    def test_the_run_file_names_the_style_and_the_command_line_wins(self):
+        with MockServer() as s:
+            s.default = {"content": fence(GOOD)}
+            self.catalogue(mock=self.entry(s.base_url))
+            path = self.run_file("mock", tasks=["fix"], report_style="inputs")
+            for archive, extra, style in (("a", [], "inputs"), ("b", ["--report-style", "symptoms"], "symptoms")):
+                folder = os.path.join(self.dir, archive)
+                rc, _, err = self.main(self.start(path, "--tasks-file", self.tasks, "--archive", folder, *extra))
+                self.assertEqual(rc, 0, err)
+                rec = A.load_verified(A.record_path(folder, "mock/model:1", "fix", "python", 0, 1))
+                self.assertEqual(rec["start"]["style"], style)
+        for bad in (1, "", ["inputs"]):
+            with self.subTest(bad=bad), self.assertRaises(CF.ConfigError):
+                CF.load_run_file(self.run_file("mock", report_style=bad))
 
 
 class HostVersionTests(unittest.TestCase):

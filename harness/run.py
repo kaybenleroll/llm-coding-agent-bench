@@ -5,6 +5,7 @@
     python3 -I harness/run.py --base-url http://HOST:PORT/v1 --billing free --model NAME \
         --tasks recurrence,graph --languages python,go --rungs 0,1,2 --repeats 3 \
         [--archive DIR] [--gate-cmd CMD] [--max-tokens N] [--temperature T] [--cap-s 1200] [--budget-usd X] [--dry-run]
+        [--tasks-file FILE] [--report-style NAME]
 
 The endpoint comes from the catalogue (endpoints.json) through a run file, or from --base-url. A key is read from a key
 file, never from the command line. One model at a time, one attempt at a time, no concurrency. Nothing is retried: an
@@ -215,7 +216,7 @@ def attempt_request(cfg, tcfg, model, language, rung, repeat, versions):
     Without a task (tcfg None) there is no prompt (None) and no test version; the rest is as it would be sent.
     """
     seed = cfg.seed_base + repeat
-    pr = P.build_prompt(tcfg["spec"], rung, language) if tcfg else None
+    pr = P.build_prompt(tcfg, rung, language) if tcfg else None
     body = C.build_body(model, pr["prompt"] if pr else "", cfg.max_tokens, seed, cfg.temperature,
                         provider=cfg.pins.get(model))
     fp = fingerprint(cfg, model, seed, pr and pr["prompt_sha256"], tcfg and tcfg.get("tests_version"), versions, body)
@@ -250,7 +251,7 @@ def preflight(cfg, models, tasks, versions):
             if old is None:
                 missing += 1
                 continue
-            tcfg = tasks.get(rec["task"])
+            tcfg = P.recorded_start(tasks.get(rec["task"]), rec["task"], cfg.tasks, rec)
             where = (model, rec["language"], rec["rung"], rec["repeat"], versions)
             try:
                 new = attempt_request(cfg, tcfg, *where)[3]
@@ -477,6 +478,8 @@ def build_record(cfg, tcfg, model, task, language, rung, repeat, versions, trust
         "billing": cfg.billing, "cost": cost, "provider": provider_record(cfg, model, res),
         "started_utc": started, "finished_utc": finished,
     }
+    if "start" in pr:                       # tasks with starting code only
+        record["start"] = pr["start"]
     if "redactions" in res:                 # the server sent the key back, even if what held it was not kept
         record["redactions"] = res["redactions"]
     return record
@@ -539,6 +542,8 @@ def parse_args(argv):
     ap.add_argument("--archive", default=DEFAULT_ARCHIVE,
                     help="archive root (default results/ in the repository)")
     ap.add_argument("--tasks-file", default=P.TASKS_PATH)
+    ap.add_argument("--report-style", default=None,
+                    help="for tasks with starting code: which of their requests to send; one --archive per style")
     ap.add_argument("--max-tokens", type=int, default=None, help="default 32768")
     ap.add_argument("--temperature", type=float, default=None, help="default: not sent (server preset)")
     ap.add_argument("--cap-s", type=float, default=None, help="wall-clock cap per attempt, seconds (default 1200)")
@@ -611,6 +616,11 @@ def main(argv=None):
             print("unknown language %s" % l, file=sys.stderr)
             return 2
     try:
+        P.choose_start(tasks, cfg.tasks, cfg.languages, cfg.report_style)
+    except ValueError as exc:
+        print("starting code: %s" % exc, file=sys.stderr)
+        return 2
+    try:
         trusted_table = TR.load(cfg.trusted_json)
     except (OSError, ValueError) as exc:
         print("trusted table: %s" % exc, file=sys.stderr)
@@ -656,7 +666,7 @@ def dry_run(cfg, tasks):
     for model in cfg.models:
         new = 0
         for task, language, rung, repeat in matrix(cfg, tasks):
-            pr = P.build_prompt(tasks[task]["spec"], rung, language)
+            pr = P.build_prompt(tasks[task], rung, language)
             exists = os.path.exists(A.record_path(cfg.archive, model, task, language, rung, repeat))
             print("%s prompt=%s exists=%s" % (A.attempt_id(model, task, language, rung, repeat), pr["prompt_sha256"][:12], exists))
             attempts += 1

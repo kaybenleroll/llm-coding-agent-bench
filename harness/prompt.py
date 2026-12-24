@@ -2,6 +2,10 @@
 
 The prompt is: header line, the task's COMMON block, the block for the rung, then the environment and answer-form
 text from templates/single_shot_v2.txt filled from languages.json. Only the marked blocks of a SPEC.md are read.
+
+A task with "start" hands the model an existing program to change: after the blocks come the request in the chosen
+report style, a sentence naming the program file and, in a single-shot prompt, the program. A task without "start"
+gives the same prompt as if none of this existed.
 """
 import hashlib
 import json
@@ -14,6 +18,9 @@ TEMPLATE_NAME = "single_shot_v2"
 TEMPLATE_PATH = os.path.join(HERE, "templates", TEMPLATE_NAME + ".txt")
 LANGUAGES_PATH = os.path.join(HERE, "languages.json")
 TASKS_PATH = os.path.join(HERE, "tasks.json")
+MAX_START_BYTES = 1 << 20       # longest starting file
+START_SENTENCE = "`%s` holds an existing program: it is the program to change."
+
 
 def sha256_bytes(b):
     return hashlib.sha256(b).hexdigest()
@@ -38,12 +45,17 @@ def load_tasks(path=TASKS_PATH):
     with open(path, encoding="utf-8") as fh:
         d = json.load(fh)
     tasks = {k: v for k, v in d.items() if not k.startswith("_")}
-    base = os.path.dirname(os.path.abspath(path))
+    # paths in the shipped file are repo-relative; in a custom file they are relative to that file
+    base = REPO if path == TASKS_PATH else os.path.dirname(os.path.abspath(path))
     for t in tasks.values():
         for key in ("spec", "tests_dir"):
             if t.get(key) and not os.path.isabs(t[key]):
-                # paths in the shipped file are repo-relative; in a custom file they are relative to that file
-                t[key] = os.path.join(REPO if path == TASKS_PATH else base, t[key])
+                t[key] = os.path.join(base, t[key])
+        start = t.get("start")          # its shape is checked by choose_start, for the selected tasks
+        if isinstance(start, dict):
+            for part in ("files", "requests"):
+                if isinstance(start.get(part), dict):
+                    start[part] = {k: os.path.join(base, v) if isinstance(v, str) else v for k, v in start[part].items()}
     return tasks
 
 
@@ -63,7 +75,116 @@ def spec_part_a(spec_path, rung):
     return common.rstrip() + "\n\n" + rung_text.rstrip()
 
 
-def build_prompt(spec_path, rung, language, languages=None):
+def _start_part(tcfg, part):
+    """{name: path} of one part ("files" or "requests") of a task's starting code; {} if there is none."""
+    start = tcfg["start"]
+    paths = start.get(part) if isinstance(start, dict) else None
+    return paths if isinstance(paths, dict) else {}
+
+
+def _read_start(path, what, limit=None):
+    """The bytes of a starting file or a request; ValueError if it is unreadable, not UTF-8, blank, over `limit` or
+    holds a NUL byte, which a command argument (the agent's prompt) cannot."""
+    if not isinstance(path, str):
+        raise ValueError("there is no %s" % what)
+    try:
+        with open(path, "rb") as fh:
+            data = fh.read() if limit is None else fh.read(limit + 1)
+    except OSError:
+        raise ValueError("the %s cannot be read" % what) from None
+    if limit is not None and len(data) > limit:
+        raise ValueError("the %s is over %d bytes" % (what, limit))
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        raise ValueError("the %s is not UTF-8" % what) from None
+    if not text.strip():
+        raise ValueError("the %s is blank" % what)
+    if "\0" in text:
+        raise ValueError("the %s holds a NUL byte" % what)
+    return data
+
+
+def _start_style(tcfg):
+    start = tcfg["start"]
+    return start.get("style") if isinstance(start, dict) else None
+
+
+def start_file(tcfg, language):
+    """The exact bytes of the program a task with starting code hands out in this language."""
+    return _read_start(_start_part(tcfg, "files").get(language), "starting file for %s" % language, MAX_START_BYTES)
+
+
+def start_request(tcfg):
+    """The bytes of the request in the report style that choose_start or recorded_start put in the task's config."""
+    return _read_start(_start_part(tcfg, "requests").get(_start_style(tcfg)), "request of the report style")
+
+
+def start_info(tcfg, language):
+    """What the record of a task with starting code says about what was handed out."""
+    return {"style": _start_style(tcfg), "file_sha256": sha256_bytes(start_file(tcfg, language)),
+            "request_sha256": sha256_bytes(start_request(tcfg))}
+
+
+def choose_start(tasks, names, languages, style):
+    """Puts the report style of this run into the config of every task with starting code: the given style if the task
+    has it, else the task's only style, else none. ValueError if the selected tasks `names` cannot be run in these
+    languages, or if no task of the file has the given style (which is not echoed: it was typed on the command line).
+    """
+    known = set()
+    for tcfg in tasks.values():
+        if isinstance(tcfg.get("start"), dict):
+            requests = _start_part(tcfg, "requests")
+            known.update(requests)
+            only = next(iter(requests)) if len(requests) == 1 else None
+            tcfg["start"]["style"] = style if style in requests else only
+    if style is not None and style not in known:
+        raise ValueError("--report-style: no task of the tasks file has that report style")
+    for name in names:
+        tcfg = tasks[name]
+        if tcfg.get("start") is None:
+            continue
+        if _start_style(tcfg) is None:
+            requests = _start_part(tcfg, "requests")
+            raise ValueError("task %s: %s" % (name, "choose one of its report styles with --report-style (%s)"
+                                              % ", ".join(sorted(requests)) if requests else "its start has no requests"))
+        try:
+            for language in languages:
+                start_file(tcfg, language)
+            start_request(tcfg)
+        except ValueError as exc:
+            raise ValueError("task %s: %s" % (name, exc)) from None
+
+
+def recorded_start(tcfg, name, selected, record):
+    """The config with which a resume rebuilds the settings of `record`, of task `name`. For a task this run selected
+    it is this run's, so that a changed report style is refused. For another task with starting code it takes the style
+    the record was made with; a record without one has no prompt to rebuild and so counts as made with other settings.
+    """
+    if tcfg is None or name in selected or not isinstance(tcfg.get("start"), dict):
+        return tcfg
+    stored = record.get("start")
+    style = stored.get("style") if isinstance(stored, dict) else None
+    return dict(tcfg, start=dict(tcfg["start"], style=style if isinstance(style, str) else None))
+
+
+def task_text(tcfg, rung, entry_file):
+    """What the model is told about the task. With starting code: the spec blocks, the request and a sentence, the same
+    for every role, that names `entry_file` as the program to change."""
+    text = spec_part_a(tcfg["spec"], rung)
+    if tcfg.get("start") is None:
+        return text
+    request = start_request(tcfg).decode("utf-8").strip("\r\n")
+    return "%s\n\n%s\n\n%s" % (text, request, START_SENTENCE % entry_file)
+
+
+def _fenced(code, tag):
+    """`code`, unchanged, in a fence longer than any run of backticks in it."""
+    fence = "`" * max([3] + [len(run) + 1 for run in re.findall("`+", code)])
+    return "%s%s\n%s%s%s" % (fence, tag, code, "" if code.endswith("\n") else "\n", fence)
+
+
+def build_prompt(tcfg, rung, language, languages=None):
     """Assemble one prompt. Returns a dict with the prompt text and its provenance (hashes)."""
     languages = languages or load_languages()
     if language not in languages:
@@ -71,20 +192,25 @@ def build_prompt(spec_path, rung, language, languages=None):
     L = languages[language]
     with open(TEMPLATE_PATH, encoding="utf-8") as fh:
         template = fh.read()
-    task_text = spec_part_a(spec_path, rung)
+    text = task_text(tcfg, rung, L["entry_file"])
+    if tcfg.get("start") is not None:
+        text += "\n\n" + _fenced(start_file(tcfg, language).decode("utf-8"), L["fence"])
     also = ""
     if L.get("also_installed"):
         also = "Also present as dependencies of the above: %s.\n" % ", ".join(L["also_installed"])
     prompt = template.format(
-        language_name=L["name"], task_text=task_text, toolchain=L["toolchain"], build_run=L["build_run"],
+        language_name=L["name"], task_text=text, toolchain=L["toolchain"], build_run=L["build_run"],
         packages=", ".join(L["packages"]), also_installed=also, fence=L["fence"], entry_file=L["entry_file"])
-    return {
+    out = {
         "prompt": prompt,
         "prompt_sha256": sha256_text(prompt),
         "template": TEMPLATE_NAME,
         "template_sha256": sha256_file(TEMPLATE_PATH),
         "languages_sha256": sha256_file(LANGUAGES_PATH),
-        "spec_sha256": sha256_file(spec_path),
+        "spec_sha256": sha256_file(tcfg["spec"]),
         "language": language,
         "rung": rung,
     }
+    if tcfg.get("start") is not None:
+        out["start"] = start_info(tcfg, language)
+    return out

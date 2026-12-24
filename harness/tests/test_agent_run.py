@@ -1161,6 +1161,134 @@ class StartingFilesTests(RoleBase):
         self.assertEqual(len(self.mock.requests), sent)
 
 
+class StartingCodeTests(RoleBase):
+    """A task with "start": the agent finds the program to change in its folder, where its answer is taken from."""
+
+    CODE = b"# `{starting}` code\r\nimport sys\nprint('right')\n"
+    PINNED_PROMPT = "872c81f915f195e2a2e4b46c12dd5939a405af28a766dd683bfd995316131d15"     # tiny, level 0, Python
+    PINNED_FILES = "c32161d0fea4fa28cbe01064ff9c034fe1d334446cd2b5b78cf0e1b63c19e6d5"
+
+    def setUp(self):
+        super().setUp()
+        self.mock.turns = [DONE]                            # an agent that does nothing
+        self.private = os.path.join(self.dir, "private")
+        shutil.copytree(TINY, self.private)
+        self.put("start.py", self.CODE)
+        self.put("symptoms.md", b"The totals are wrong.\n")
+        self.put("inputs.md", b"One input gives a wrong sum.\n")
+        task = {"spec": "SPEC.md", "tests_dir": "tests", "tests_version": "tiny-1", "rungs": [0, 1], "rung_policy": "nested"}
+        files = {"python": "start.py"}
+        self.tasks = os.path.join(self.private, "tasks.json")
+        with open(self.tasks, "w", encoding="utf-8") as fh:
+            json.dump({"tiny": task,
+                       "fix": dict(task, start={"files": files,
+                                                "requests": {"symptoms": "symptoms.md", "inputs": "inputs.md"}}),
+                       "fix_one": dict(task, start={"files": files, "requests": {"recurrence": "symptoms.md"}})}, fh)
+
+    def put(self, name, content):
+        with open(os.path.join(self.private, name), "wb") as fh:
+            fh.write(content)
+
+    def go(self, *extra, tasks="fix", **kw):
+        return self.ran("--tasks-file", self.tasks, "--tasks", tasks, *extra, **kw)
+
+    def rec(self, task="fix", slug="worker__m_1"):
+        return A.load_verified(os.path.join(self.archive, slug, task, "python", "r0_rep1.json"))
+
+    def refused_before_anything(self, *extra):
+        for dry in ([], ["--dry-run"]):
+            out = self.go(*extra, *dry, status=2)
+            self.assertIn("does not fit in one argument", out)
+        self.assertEqual(self.mock.requests, [])
+        self.assertFalse(os.path.exists(self.archive))
+        self.assertFalse(os.path.exists(os.path.join(self.dir, "launches")))
+
+    def test_the_program_is_in_the_work_folder_before_the_agent_of_any_role_starts(self):
+        seen, drive = [], AR.drive
+
+        def spy(*args):
+            work = args[5]
+            seen.append({name: read_bytes(os.path.join(work, name)) for name in os.listdir(work)})
+            return drive(*args)
+
+        with mock.patch.object(AR, "drive", spy):
+            for extra in ([], ["--role", "planner"], ["--role", "scout"], ["--planner", self.PLANNER]):
+                self.archive = os.path.join(self.dir, "a%d" % len(seen))
+                self.go("--report-style", "symptoms", *extra)
+        self.assertEqual(len(seen), 5)                      # the last one launches a planner and a worker
+        for files in seen:
+            self.assertEqual(sorted(files), ["TASK.md", "solution.py"])
+            self.assertEqual(files["solution.py"], self.CODE)
+            self.assertIn(b"The totals are wrong.\n\n`solution.py` holds an existing program", files["TASK.md"])
+        for _, prompt in self.launches():
+            self.assertIn("The totals are wrong.\n\n`solution.py` holds an existing program: it is the program to change.",
+                          prompt)
+            self.assertIn("- `TASK.md`: the task above.\n- `solution.py`: the program to change.\n", prompt)
+            self.assertNotIn("import sys", prompt)          # the agent reads the file
+
+    def test_an_agent_that_does_nothing_leaves_the_starting_code_as_its_answer(self):
+        self.go("--report-style", "inputs")
+        rec = self.rec()
+        self.assertEqual((rec["outcome"], rec["extraction"]["branch"], rec["code"]),
+                         ("ok", "safe-copy", self.CODE.decode()))
+        self.assertEqual(self.graded, [self.CODE.decode()])
+        self.assertEqual(rec["start"], {"style": "inputs", "file_sha256": hashlib.sha256(self.CODE).hexdigest(),
+                                        "request_sha256": P.sha256_text("One input gives a wrong sum.\n")})
+
+    def test_a_changed_starting_file_refuses_a_resume(self):
+        self.go("--report-style", "symptoms", "--planner", self.PLANNER)
+        self.put("start.py", self.CODE + b"# changed\n")
+        sent = len(self.mock.requests)
+        for extra in (["--planner", self.PLANNER], ["--role", "planner", "--model", self.PLANNER]):
+            self.assertIn("differing: files_sha256)", self.go("--report-style", "symptoms", *extra, status=2))
+        self.assertEqual(len(self.mock.requests), sent)
+
+    def test_a_prompt_that_does_not_fit_in_one_argument_is_refused_at_start_up(self):
+        self.put("symptoms.md", b"x" * 1000)
+        tasks = P.load_tasks(self.tasks)
+        P.choose_start(tasks, ["fix"], ["python"], "symptoms")
+        room = AR.MAX_ARG_BYTES - 1 - len(AR.build_prompt(tasks["fix"], 0, "python", 120)["prompt"].encode()) + 1000
+        self.put("symptoms.md", b"x" * (room + 1))
+        self.refused_before_anything("--report-style", "symptoms")
+        self.put("symptoms.md", b"x" * room)                # the longest that fits, and it can be launched
+        self.go("--report-style", "symptoms")
+        self.assertEqual(len(self.launches()[-1][1]), AR.MAX_ARG_BYTES - 1)
+
+    def test_the_longest_plan_is_counted_in_the_size_of_a_prompt(self):
+        self.put("symptoms.md", b"x" * 70000)               # fits alone, not with a plan of 64 KiB
+        self.refused_before_anything("--report-style", "symptoms", "--planner", self.PLANNER)
+        self.go("--report-style", "symptoms")
+
+    def test_a_later_run_of_other_tasks_takes_the_stored_style(self):
+        chain = ["--planner", self.PLANNER]
+        self.go("--report-style", "symptoms", *chain)
+        worker, planner = "worker__m_1__plan__p_1", "planner__p_1"
+        first = [self.rec(slug=worker), self.rec(slug=planner)]
+        self.go(*chain, tasks="fix_one")                    # "fix" is not selected: no style is needed
+        self.go("--report-style", "inputs", *chain, tasks="tiny")
+        self.assertEqual([self.rec(slug=worker), self.rec(slug=planner)], first)
+        sent = len(self.mock.requests)
+        out = self.go("--report-style", "inputs", *chain, tasks="fix", status=2)
+        self.assertIn("2 records were made with other settings", out)
+        self.assertIn("prompt_sha256", out)
+        del first[1]["start"]                               # no stored style: not the same settings
+        A.write_record(os.path.join(self.archive, planner, "fix", "python", "r0_rep1.json"), first[1])
+        self.assertIn("1 records were made with other settings", self.go(*chain, tasks="tiny", status=2))
+        self.assertEqual(len(self.mock.requests), sent)
+
+    def test_tasks_with_different_style_names_run_together(self):
+        self.go("--report-style", "inputs", tasks="fix,fix_one,tiny")
+        self.assertEqual([self.rec(t)["start"]["style"] for t in ("fix", "fix_one")], ["inputs", "recurrence"])
+        self.assertNotIn("start", self.rec("tiny"))
+
+    def test_a_task_without_starting_code_has_the_prompt_and_files_it_always_had(self):
+        self.go("--report-style", "inputs", tasks="fix,tiny")
+        rec = self.rec("tiny")
+        self.assertEqual((rec["prompt_sha256"], rec["fingerprint"]["files_sha256"]),
+                         (self.PINNED_PROMPT, self.PINNED_FILES))
+        self.assertNotIn("start", rec)
+
+
 class DecideTests(unittest.TestCase):
     """The order of the rules, where several hold."""
 

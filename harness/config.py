@@ -22,7 +22,7 @@ BILLING = ("per-request", "time", "free")
 DEFAULTS = {"tasks": ["recurrence", "aggregation", "orderbook", "graph"],
             "languages": ["python", "go", "rust", "typescript", "cpp", "java"],
             "rungs": [0, 1, 2], "repeats": 3, "max_tokens": 32768, "temperature": None, "seed_base": 1000, "cap_s": 1200.0,
-            "budget_usd": None}
+            "budget_usd": None, "report_style": None}
 
 # name: (types, test of the value, what it must be). bool is not an int: the type is matched exactly.
 NUMBERS = {
@@ -132,7 +132,7 @@ def load_run_file(path):
     data = _load(path, "run file")
     lists = ("models", "tasks", "languages", "rungs")
     _fields(data, ("endpoint", "models", "tasks", "languages", "rungs", "repeats", "max_tokens", "temperature",
-                   "seed_base", "cap_s", "provider", "budget_usd", "agent"), "run file")
+                   "seed_base", "cap_s", "provider", "budget_usd", "report_style", "agent"), "run file")
     for name, value in data.items():
         if name == "agent":
             _agent(value)
@@ -140,8 +140,8 @@ def load_run_file(path):
             if isinstance(value, str) and value:
                 continue
             _endpoint(value, ("base_url", "billing", "key"), "run file endpoint")
-        elif name == "provider":
-            _text(value, "run file: provider")
+        elif name in ("provider", "report_style"):
+            _text(value, "run file: %s" % name)
         elif name in lists:
             if not isinstance(value, list) or not value:
                 raise ConfigError("run file: %s must be a non-empty list" % name)
