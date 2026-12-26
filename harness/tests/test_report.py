@@ -333,6 +333,77 @@ class Settings(Base):
             "No fingerprint, so settings not compared (alder: 1 records)"])
 
 
+class CodeQuestions(Base):
+    def asked(self, model="alder", role=None, **kw):
+        """A single-reply record of a task that asks questions, or with a role an agent record, and its grade."""
+        make = (lambda **k: self.agent(model, role, **k)) if role else (lambda **k: self.attempt(model, **k))
+        path = make(task="ask", task_kind="questions", grade=None, **kw)
+        with open(path) as fh:
+            rec = json.load(fh)
+        A.write_record(A.grade_path(path), {
+            "attempt_record_sha256": rec["record_sha256"], "status": "graded", "all_pass": True,
+            "summary": {"pass": 1, "total": 1, "grader_version": "q1"}, "correct": 1, "total": 1,
+            "format_failures": 0, "forbidden_attempts": 0, "tests": [{"test": "r0_type_00", "status": "pass"}]})
+
+    def differing(self, text):
+        return [line for line in text.split("\n") if line.startswith(("Settings differ", "No fingerprint"))]
+
+    def test_a_shared_setting_that_differs_across_modes_is_named_once(self):
+        self.asked("alder")
+        self.asked("alder", role="scout", fingerprint={"max_tokens": 200})
+        self.assertEqual(self.differing(self.report()),
+                         ["Settings differ: max_tokens (alder: 100; scout__alder: 200)"])
+
+    def test_what_differs_between_the_modes_by_design_is_not_named(self):
+        self.asked("alder")
+        self.asked("alder", role="scout", fingerprint={
+            "cap_s": 900.0, "extra_body": {"cache_prompt": False}, "prompt_sha256": "f" * 64,
+            "limits_sha256": None, "container_version": "f" * 64, "machine_factor": None})
+        self.assertEqual(self.differing(self.report()), [])
+
+    def test_a_mode_setting_and_a_missing_fingerprint_are_named_once(self):
+        self.asked("alder")
+        self.asked("birch", fingerprint={"cap_s": 90.0})
+        self.asked("cedar", role="scout")
+        path = self.path("plain", "ask")
+        A.write_json_atomic(path, A.seal({
+            "kind": "attempt", "harness_version": "2", "model": "plain", "task": "ask", "task_kind": "questions",
+            "rung": 0, "language": "go", "repeat": 1, "outcome": "endpoint-error", "fingerprint": None}))
+        self.assertEqual(self.differing(self.report()), [
+            "No fingerprint, so settings not compared (plain: 1 records)",
+            "Settings differ: cap_s (alder: 60.0; birch: 90.0)"])
+
+    def test_only_question_runs_and_a_warmup_give_no_program_tables(self):
+        self.asked("alder", role="scout")
+        self.warmup("alder")
+        for planner in (False, True):
+            with self.subTest(planner=planner):
+                if planner:     # a planner row is of a program, but is not marked
+                    self.agent("alder", "planner", grade=None)
+                out = self.report()
+                self.assertIn("## Code questions", out)
+                self.assertNotIn("Grid:", out)
+                for title in ("Coverage", "Totals", "By task and level", "By language"):
+                    self.assertNotIn("\n## %s\n" % title, out)
+                self.assertIn("Warm-ups with no single-reply run: alder: $0.5000", out)
+                self.assertEqual("## Planner and scout runs (not marked)" in out, planner)
+
+    def test_a_warmup_stays_with_the_marked_runs_of_programs(self):
+        self.asked("alder", role="scout")
+        self.attempt("birch")
+        self.warmup("idle")
+        out = self.report()
+        self.assertIn("| idle | 0* | 1 | 0 | 0 | 0 | 0 | $0.5000 |", out)
+        self.assertNotIn("Warm-ups with no", out)
+
+    def test_no_run_of_a_question_gives_no_section(self):
+        self.agent("alder", "planner", grade=None)
+        self.warmup("alder")
+        out = self.report()
+        self.assertNotIn("Code questions", out)
+        self.assertIn("| alder | 0 | 0 | 0 | 0 | 0 | 0 | $0.5000 |", out)
+
+
 class StartingCode(Base):
     TITLE = "Tasks with starting code"
 
