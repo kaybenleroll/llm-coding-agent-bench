@@ -34,6 +34,9 @@ AGENT_FINGERPRINT_FIELDS = ("turns", "command_s", "disk_mb", "context_window", "
                             "agent_version")
 AGENT_KIND = "agent-attempt"
 UNMARKED_ROLES = ("planner", "scout")       # their runs have no marking: time and cost only
+# What the two modes of code questions share, so it is compared across them; the rest differs by design.
+SHARED_FIELDS = ("harness_version", "grader_version", "url", "max_tokens", "temperature", "seed_base",
+                 "test_version")
 FIGURES = ["passed", "tests", "median s", "total s", "cost"]
 # of tasks with starting code
 START_FIGURES = ["passed", "tests passed", "failing now passing", "passing now failing", "unchanged"]
@@ -354,10 +357,11 @@ def settings_of(a):
                hashlib.sha256(json.dumps(start["fails"]).encode()).hexdigest())
 
 
-def settings_lines(models, host=False):
+def settings_lines(models, host=False, only=None, without=()):
     """One line for each setting that differs between or within models, and one for records without a fingerprint.
 
     The machine's settings (R.HOST_FIELDS) are compared apart, with `host`, over the records of every role at once.
+    `only` or `without` narrows the fields; the records without a fingerprint are not named with `without`.
     """
     seen = {}       # (field, specific to) -> model -> full value as JSON -> value as shown
     bare = {}
@@ -367,7 +371,7 @@ def settings_lines(models, host=False):
             if a["rec"].get("fingerprint") is None:
                 bare[name] = bare.get(name, 0) + 1
             for field, scope, value in settings_of(a):
-                if (field in R.HOST_FIELDS) != host:
+                if (field in R.HOST_FIELDS) != host or field in without or (only is not None and field not in only):
                     continue
                 full = json.dumps(value, sort_keys=True)
                 shown = value if isinstance(value, str) else full
@@ -381,7 +385,7 @@ def settings_lines(models, host=False):
         if len(set().union(*by_model.values())) > 1:
             values = "; ".join("%s: %s" % (name, ", ".join(sorted(v.values()))) for name, v in by_model.items())
             lines.append("Settings differ: %s%s (%s)" % (field, " for " + scope if scope else "", values))
-    if bare and not host:
+    if bare and not host and not without:
         lines.append("No fingerprint, so settings not compared (%s)"
                      % "; ".join("%s: %d records" % item for item in bare.items()))
     return lines
@@ -393,7 +397,8 @@ def mode_of(a):
 
 def split(rows):
     """(the rows of the runs of programs, the rows of the runs of tasks that ask questions). A model's warm-ups stay
-    with its program runs, if it has any."""
+    with its program runs, if it has any. A model with warm-ups only goes with the questions if there are runs of
+    them and no marked run of a program."""
     programs, asked = {}, {}
     for name, m in rows.items():
         mine = {cell: a for cell, a in m["attempts"].items() if a["asked"]}
@@ -402,6 +407,9 @@ def split(rows):
             asked[name] = {"attempts": mine, "warmups": [] if rest else m["warmups"]}
         if rest or not mine:
             programs[name] = {"attempts": rest, "warmups": m["warmups"]}
+    if asked and not any(m["attempts"] for m in programs.values() if not role_of(m)):
+        for name in [name for name, m in programs.items() if not m["attempts"]]:
+            asked[name] = programs.pop(name)
     return programs, asked
 
 
@@ -444,11 +452,14 @@ def questions_section(asked):
     if kinds:
         lines += table("By kind of question", ["kind", "task", "model", "mode", "questions right"],
                        [[*key, of_total(sum(got), len(got))] for key, got in sorted(kinds.items())], "###")
-    for mode in sorted({key[2] for key in by}):     # the two modes differ by design, so each is compared with itself
+    for model in sorted(warmups):       # warm-ups of a model with no single-reply row: their spend is still shown
+        lines += ["", "Warm-ups with no single-reply run: %s: %s" % (model, cost_text(warmups[model]))]
+    differ = settings_lines(asked, only=SHARED_FIELDS)
+    for mode in sorted({key[2] for key in by}):     # the two modes differ by design: the rest is compared within each
         same = {name: {"attempts": {c: a for c, a in m["attempts"].items() if mode_of(a) == mode}}
                 for name, m in asked.items()}
-        lines += [x for line in settings_lines({n: m for n, m in same.items() if m["attempts"]}) for x in ("", line)]
-    return lines
+        differ += settings_lines({n: m for n, m in same.items() if m["attempts"]}, without=SHARED_FIELDS)
+    return lines + [x for line in differ for x in ("", line)]
 
 
 def report(label, every):
