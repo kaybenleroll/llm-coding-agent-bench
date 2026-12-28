@@ -1144,6 +1144,127 @@ class PlannerPinTests(RoleBase):
         self.assertFalse(os.path.exists(self.archive))
 
 
+def counted(reasoning):
+    """A usage block with this count of reasoning tokens."""
+    return {"prompt_tokens": 10, "completion_tokens": 5, "completion_tokens_details": {"reasoning_tokens": reasoning}}
+
+
+class ReasoningTests(RoleBase):
+    """The "reasoning" setting of a model's entry in the agent runs: worker w/1, planner p/1."""
+    HIGH, LOW = {"effort": "high"}, {"effort": "low"}
+
+    def go(self, *extra, worker=None, planner=None, kind="openrouter", role=("--planner", "p/1"), script=None,
+           status=0, repeats=1):
+        """Everything printed by a run on a catalogue endpoint of this kind, whose run file gives these settings."""
+        models = [dict({"model": name}, **({"reasoning": value} if value else {}))
+                  for name, value in (("w/1", worker), ("p/1", planner))]
+        run_file = {"endpoint": "mock", "models": models, **({"provider": "top"} if kind == "openrouter" else {})}
+        path = os.path.join(self.dir, "run.local.json")
+        with open(path, "w") as fh:
+            json.dump(run_file, fh)
+        catalogue = {"mock": {"base_url": self.mock.base_url, "billing": "free", "kind": kind}}
+        argv = ["--run-file", path, "--model", "w/1", *role, "--tasks", "tiny", "--tasks-file",
+                os.path.join(TINY, "tasks.json"), "--languages", "python", "--rungs", "0", "--repeats", str(repeats),
+                "--archive", self.archive, "--limits-json", os.path.join(TINY, "limits.json")]
+        self.mock.requests.clear()
+        if script is None:
+            script = ([says("PLAN")] if "--planner" in role else []) + [write(), DONE]
+        self.mock.script = list(script)
+        out = io.StringIO()
+        with mock.patch.object(CF, "load_catalogue", lambda: catalogue), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+            code = AR.main(argv + list(extra))
+        self.assertEqual(code, status, out.getvalue())
+        return out.getvalue()
+
+    def sent(self):
+        return [(r["model"], r.get("reasoning")) for r in self.mock.requests]
+
+    def extra_body(self, slug, repeat=1):
+        return A.load_verified(self.at(slug, repeat))["fingerprint"]["extra_body"]
+
+    def refused(self, *extra, **kw):
+        out = self.go(*extra, status=2, **kw)
+        self.assertIn("differing: extra_body", out)
+        self.assertEqual(self.mock.requests, [])
+
+    def test_each_role_sends_the_setting_of_its_own_model(self):
+        self.go(worker=self.HIGH, planner=self.LOW)
+        self.assertEqual(self.sent(), [("p/1", self.LOW), ("w/1", self.HIGH), ("w/1", self.HIGH)])
+        for request in self.mock.requests:
+            self.assertNotIn("planner_reasoning", request)
+        self.assertEqual(self.extra_body("planner__p_1"), {"reasoning": self.LOW})
+        self.assertEqual(self.extra_body("worker__w_1__plan__p_1"),
+                         {"reasoning": self.HIGH, "planner_reasoning": self.LOW})
+        rec = A.load_verified(self.at("worker__w_1__plan__p_1"))
+        self.assertIs(rec["settings"]["thinking_control_sent"], True)
+        self.go(role=("--role", "scout"), worker=self.HIGH, script=[says("S")])
+        self.assertEqual(self.sent(), [("w/1", self.HIGH)])
+
+    def test_unset_sends_nothing_and_the_fingerprint_is_as_it_was(self):
+        self.go()
+        self.assertEqual([r for _, r in self.sent()], [None] * 3)
+        self.assertEqual((self.extra_body("planner__p_1"), self.extra_body("worker__w_1__plan__p_1")), ({}, {}))
+        self.assertIn("skip (record exists)", self.go())
+
+    def test_a_resume_refuses_a_setting_added_changed_or_removed(self):
+        for number, (first, then, status) in enumerate((
+                (None, self.HIGH, 2), (self.HIGH, self.HIGH, 0), (self.HIGH, self.LOW, 2), (self.HIGH, None, 2))):
+            with self.subTest(first=first, then=then):
+                archive = os.path.join(self.dir, str(number))
+                self.go("--archive", archive, role=(), worker=first)
+                out = self.go("--archive", archive, role=(), worker=then, status=status, script=[])
+                self.assertEqual(self.mock.requests, [])
+                self.assertIn("differing: extra_body)" if status else "skip (record exists)", out)
+
+    def test_another_planner_effort_is_refused_also_when_its_records_are_gone(self):
+        self.go(planner=self.HIGH)
+        self.assertIn("skip (record exists)", self.go(planner=self.HIGH, script=[]))
+        for planner in (self.LOW, None):
+            self.refused(planner=planner)
+        os.unlink(self.at("planner__p_1"))
+        for planner in (self.LOW, None):
+            self.refused(planner=planner)
+        self.assertIn("skip (record exists)", self.go(planner=self.HIGH, script=[]))
+
+    def test_a_planner_record_of_another_effort_is_not_taken(self):
+        self.go(role=("--role", "planner", "--model", "p/1"), planner=self.HIGH, script=[says("PLAN")])
+        self.refused(planner=self.LOW)
+        self.assertFalse(os.path.exists(self.at("worker__w_1__plan__p_1")))
+
+    def test_a_local_worker_takes_a_plan_made_with_an_effort(self):
+        self.go(role=("--role", "planner", "--model", "p/1"), planner=self.HIGH, script=[says("PLAN")])
+        self.go(kind="openai", script=[write(), DONE])
+        self.assertEqual(self.sent(), [("w/1", None)] * 2)
+        self.assertEqual(self.extra_body("worker__w_1__plan__p_1"), {"planner_reasoning": self.HIGH})
+        self.assertIn("skip (record exists)", self.go(kind="openai", script=[]))
+        os.unlink(self.at("planner__p_1"))
+        self.refused(kind="openai")
+
+    def test_a_planner_setting_on_another_kind_of_endpoint_is_refused(self):
+        out = self.go(kind="openai", planner=self.HIGH, status=2)
+        self.assertIn("a reasoning setting is only for an openrouter endpoint", out)
+        self.assertEqual(self.mock.requests, [])
+        self.assertFalse(os.path.exists(self.archive))
+
+    def test_a_warning_when_reasoning_is_asked_for_and_none_is_reported(self):
+        asked = "warning: reasoning asked (effort high) and none seen: "
+        ids = [A.attempt_id(slug, "tiny", "python", 0, 1) for slug in ("planner__p_1", "worker__w_1__plan__p_1")]
+        for number, (name, usage, planner, worker, warned) in enumerate((
+                ("zero", counted(0), self.HIGH, self.HIGH, ids), ("worker only", counted(0), None, self.HIGH, ids[1:]),
+                ("counted", counted(4), self.HIGH, self.HIGH, []), ("absent", None, self.HIGH, self.HIGH, []),
+                ("unset", counted(0), None, None, []))):
+            with self.subTest(name):
+                more = {} if usage is None else {"usage": usage}
+                out = self.go("--archive", os.path.join(self.dir, str(number)), planner=planner, worker=worker,
+                              script=[says("PLAN", **more), write(**more), dict(DONE, **more)])
+                self.assertEqual([x for x in out.split("\n") if x.startswith("warning: ")],
+                                 [asked + aid for aid in warned])
+        out = self.go("--archive", os.path.join(self.dir, "void"), role=(), worker=self.HIGH, script=[{"status": 500}])
+        self.assertIn("endpoint-error", out)
+        self.assertNotIn("warning: ", out)
+
+
 class StartingFilesTests(RoleBase):
     """The files the agent starts with are in the fingerprint."""
 

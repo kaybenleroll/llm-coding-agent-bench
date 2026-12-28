@@ -19,6 +19,7 @@ KEY_NAME = r"[A-Za-z0-9_-]{1,64}"
 KEY_FILE_BYTES = 4096
 KINDS = ("openai", "openrouter")
 BILLING = ("per-request", "time", "free")
+EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh", "max")    # of a model's "reasoning" in a run file
 DEFAULTS = {"tasks": ["recurrence", "aggregation", "orderbook", "graph"],
             "languages": ["python", "go", "rust", "typescript", "cpp", "java"],
             "rungs": [0, 1, 2], "repeats": 3, "max_tokens": 32768, "temperature": None, "seed_base": 1000, "cap_s": 1200.0,
@@ -149,15 +150,31 @@ def load_run_file(path):
                 if name == "rungs":
                     check_number(name, item)
                 elif name == "models" and isinstance(item, dict):
-                    _fields(item, ("model", "provider"), "run file model")
+                    _fields(item, ("model", "provider", "reasoning"), "run file model")
                     _text(item.get("model"), "run file model: model")
                     if "provider" in item:
                         _text(item["provider"], "run file model: provider")
+                    if "reasoning" in item:
+                        check_reasoning(item["reasoning"])
                 else:
                     _text(item, "run file: each of %s" % name)
         else:
             check_number(name, value)
     return data
+
+
+def check_reasoning(value, where="run file model: reasoning"):
+    """ConfigError unless `value` is exactly {"effort": one of EFFORTS}. It is stored and sent as it is."""
+    if not (isinstance(value, dict) and list(value) == ["effort"] and value["effort"] in EFFORTS):
+        raise ConfigError('%s must be {"effort": one of %s}' % (where, ", ".join(EFFORTS)))
+
+
+def model_entry(run_file, name):
+    """The object the run file's "models" list holds for this model, or {} for a bare name or none at all."""
+    for item in (run_file or {}).get("models", []):
+        if isinstance(item, dict) and item["model"] == name:
+            return item
+    return {}
 
 
 def _agent(obj):
@@ -235,8 +252,8 @@ def _host(url):
 def resolve(args, run_file, catalogue):
     """Fill `args` in place: command line, then run file, then catalogue (endpoint fields only), then default.
 
-    Sets base_url, kind, billing, key_name, models, pins ({model: provider slug or None}) and every option that the
-    run file may also hold.
+    Sets base_url, kind, billing, key_name, models, pins ({model: provider slug or None}), reasoning ({model: the
+    "reasoning" object of its entry in the run file, or None}) and every option that the run file may also hold.
     """
     run_file = run_file or {}
     typed = args.base_url is not None           # read now: args.base_url is filled in below
@@ -274,6 +291,8 @@ def resolve(args, run_file, catalogue):
         name, pin = (item["model"], item.get("provider")) if isinstance(item, dict) else (item, None)
         args.models.append(name)
         args.pins[name] = None if typed else pin or top
+    # by name, so that --model keeps its entry's setting; --base-url drops it with the pins
+    args.reasoning = {name: None if typed else model_entry(run_file, name).get("reasoning") for name in args.models}
     if not args.models or not all(args.models):
         raise ConfigError("no model: use --model, or a --run-file with models")
     if len({A.slug(m) for m in args.models}) != len(args.models):
@@ -282,6 +301,8 @@ def resolve(args, run_file, catalogue):
         raise ConfigError("an openrouter endpoint needs a provider pin for every model (provider in the run file)")
     if args.kind == "openai" and (top or any(args.pins.values())):
         raise ConfigError("a provider pin is only for an openrouter endpoint")
+    if args.kind != "openrouter" and any(args.reasoning.values()):
+        raise ConfigError("a reasoning setting is only for an openrouter endpoint")
 
     for name, default in DEFAULTS.items():
         if getattr(args, name) is None:

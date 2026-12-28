@@ -70,6 +70,7 @@ class Role:
     max_tokens: int
     seed: int
     temperature: float = None       # None: not sent
+    reasoning: dict = None          # the model's "reasoning" setting; None: not sent
     idle_s: float = 1200.0          # longest silence of the endpoint; the run's wall limit is the caller's
 
     @property
@@ -241,8 +242,8 @@ def clean_body(body, cfg, role):
     """The request to send, built from an allowlist of what the agent sent; raises ValueError on one that cannot be.
 
     Kept: messages (role, text content, tool calls, an assistant's reasoning text and reasoning_details), function tools and tool_choice. The
-    relay sets the model, max_tokens, temperature, seed and provider pin, and asks for a stream with its usage. Anything
-    else is dropped. Messages and tools go through _host_scrubber(); messages also have the key redacted.
+    relay sets the model, max_tokens, temperature, seed, provider pin and the role's reasoning setting, and asks for a
+    stream with its usage. Anything else is dropped, a reasoning setting of the agent's own included. Messages and tools go through _host_scrubber(); messages also have the key redacted.
     """
     if not isinstance(body, dict) or body.get("stream") is not True:
         raise ValueError("only a streaming chat request is relayed")
@@ -254,6 +255,8 @@ def clean_body(body, cfg, role):
            "stream_options": {"include_usage": True}, "max_tokens": role.max_tokens, "seed": role.seed}
     if role.temperature is not None:
         out["temperature"] = role.temperature
+    if role.reasoning is not None:
+        out["reasoning"] = role.reasoning
     pin = cfg.pins.get(role.model)
     if pin is not None:                 # as build_body does: the pin fields, and no stream_options
         del out["stream_options"]

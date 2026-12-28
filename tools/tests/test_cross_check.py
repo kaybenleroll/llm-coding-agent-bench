@@ -424,8 +424,10 @@ class PaidEndpointTests(Base):
             patch.start()
             self.addCleanup(patch.stop)
 
-    def paid(self):
+    def paid(self, reasoning=None):
         models = [{"model": m, "provider": p} for m, p in zip(MODELS, self.PINS)]
+        if reasoning:
+            models[0]["reasoning"] = reasoning
         path = self.run_file(endpoint="paid", budget_usd=1.0, models=models)
         return self.main(["--run-file", path, "--out", self.out, "--tasks-file", os.path.join(TINY, "tasks.json"),
                           "--tasks", "tiny", "--rungs", "0", "--cap-s", "30"])
@@ -443,6 +445,16 @@ class PaidEndpointTests(Base):
             for name in files:
                 with open(os.path.join(root, name), "rb") as fh:
                     self.assertNotIn(self.KEY.encode(), fh.read())
+
+    def test_a_reasoning_setting_is_sent_and_a_change_asks_again(self):
+        self.s.script = [reply(cost=0.01) for _ in range(5)]
+        for effort, asked in (("high", 3), ("high", 3), ("low", 4), (None, 5)):
+            with self.subTest(effort=effort):
+                code, out, err = self.paid(effort and {"effort": effort})
+                self.assertEqual(code, 0, out + err)
+                self.assertEqual(len(self.s.requests), asked)
+        self.assertEqual([r.get("reasoning") for r in self.s.requests],
+                         [{"effort": "high"}, None, None, {"effort": "low"}, None])
 
     def test_a_recorded_cost_that_was_not_known_is_looked_up_and_counted(self):
         self.s.script = [reply(id="gen-1"), reply(cost=0.5), reply(cost=0.5)]

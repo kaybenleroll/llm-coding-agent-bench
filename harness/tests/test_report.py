@@ -333,6 +333,43 @@ class Settings(Base):
             "No fingerprint, so settings not compared (alder: 1 records)"])
 
 
+class Reasoning(Base):
+    def lines(self):
+        return [line for line in self.report().split("\n") if line.startswith("reasoning: ")]
+
+    def test_a_count_for_every_row_whatever_was_asked(self):
+        high = {"extra_body": {"reasoning": {"effort": "high"}}}
+        stop, spent = {"finish_reason": "stop"}, {"completion": 5}
+        self.attempt("alder", fingerprint=high, tokens={"reasoning": 12}, **stop)
+        self.attempt("alder", repeat=2, fingerprint=high, tokens={"reasoning": 0}, reasoning_text="thought", **stop)
+        self.attempt("alder", repeat=3, fingerprint=high, tokens={"reasoning": 0}, **stop)
+        self.attempt("alder", repeat=4, fingerprint=high, outcome="endpoint-error", grade=None)
+        # capped before anything of a reply arrived, and part-way through one
+        nothing = {"outcome": "capped", "capped": True, "finish_reason": "capped", "ttft_s": None, "usage": None}
+        self.attempt("alder", repeat=5, fingerprint=high, tokens={"reasoning": None}, **nothing)
+        self.attempt("birch", tokens={"reasoning": None}, **dict(nothing, ttft_s=0.5))
+        self.agent("cedar", role="planner", tokens=dict(spent, reasoning=5), requests=2)
+        self.agent("cedar__plan__cedar", tokens=dict(spent, reasoning=0), requests=2)
+        self.agent("cedar__plan__cedar", repeat=2, tokens={"completion": None}, requests=1, outcome="capped")
+        self.agent("cedar__plan__cedar", repeat=3, tokens={"completion": None}, requests=0, outcome="capped")
+        self.assertEqual(self.lines(), [
+            "reasoning: alder, seen in 2 of 3 served attempts (asked: high)",
+            "reasoning: birch, seen in 0 of 1 served attempts (asked: unset)",
+            "reasoning: planner__cedar, seen in 1 of 1 served attempts (asked: unset)",
+            "reasoning: worker__cedar__plan__cedar, seen in 0 of 1 served attempts (asked: unset)"])
+
+    def test_the_planner_effort_is_compared_among_workers_with_a_plan_only(self):
+        planned = {"planner_model": "p", "extra_body": {"planner_reasoning": {"effort": "high"}}}
+        self.agent("alder")
+        self.agent("birch__plan__p", fingerprint=planned)
+        self.assertNotIn("Settings differ", self.report())
+        self.agent("cedar__plan__p", fingerprint={"planner_model": "p"})
+        out = self.report()
+        self.assertIn('Settings differ: planner_reasoning (worker__birch__plan__p: {"effort": "high"}; '
+                      'worker__cedar__plan__p: null)', out)
+        self.assertNotIn("Settings differ: extra_body", out)
+
+
 class CodeQuestions(Base):
     def asked(self, model="alder", role=None, **kw):
         """A single-reply record of a task that asks questions, or with a role an agent record, and its grade."""
@@ -360,6 +397,17 @@ class CodeQuestions(Base):
             "cap_s": 900.0, "extra_body": {"cache_prompt": False}, "prompt_sha256": "f" * 64,
             "limits_sha256": None, "container_version": "f" * 64, "machine_factor": None})
         self.assertEqual(self.differing(self.report()), [])
+
+    def test_the_reasoning_setting_is_compared_across_the_modes(self):
+        high = {"reasoning": {"effort": "high"}}
+        self.asked("alder", fingerprint={"extra_body": dict(high, cache_prompt=False)}, finish_reason="stop")
+        self.asked("alder", role="scout", fingerprint={"extra_body": high})
+        self.assertEqual(self.differing(self.report()), [])     # the rest of extra_body differs between the modes
+        self.asked("alder", role="scout", fingerprint={"extra_body": {}}, tokens={"completion": 5})
+        out = self.report()
+        self.assertEqual(self.differing(out),
+                         ['Settings differ: reasoning (alder: {"effort": "high"}; scout__alder: null)'])
+        self.assertIn("reasoning: scout__alder, seen in 0 of 1 served attempts (asked: unset)", out)
 
     def test_a_mode_setting_and_a_missing_fingerprint_are_named_once(self):
         self.asked("alder")

@@ -337,7 +337,7 @@ def attempt_request(cfg, tcfg, model, language, rung, repeat, versions):
         versions = dict(versions, **dict.fromkeys(CONTAINER_FIELDS))
     pr = P.build_prompt(tcfg, rung, language) if tcfg else None
     body = C.build_body(model, pr["prompt"] if pr else "", cfg.max_tokens, seed, cfg.temperature,
-                        provider=cfg.pins.get(model))
+                        provider=cfg.pins.get(model), reasoning=cfg.reasoning.get(model))
     fp = fingerprint(cfg, model, seed, pr and pr["prompt_sha256"], tcfg and tcfg.get("tests_version"), versions, body)
     return pr, seed, body, fp
 
@@ -634,7 +634,7 @@ def build_record(cfg, tcfg, model, task, language, rung, repeat, versions, trust
     settings.update({"endpoint": cfg.base_url.rstrip("/") + "/chat/completions", "cap_s": cfg.cap_s,
                      "temperature_sent": body.get("temperature"),
                      "temperature_note": "server preset default" if cfg.temperature is None else "override",
-                     "thinking_control_sent": False, "extra_headers": extra_headers(cfg)})
+                     "thinking_control_sent": "reasoning" in body, "extra_headers": extra_headers(cfg)})
     outcome = ENDPOINT_ERROR if res["error"] else ("capped" if res["capped"] else "ok")
     record = {
         "kind": "attempt", "record_schema": A.RECORD_SCHEMA, "harness_version": A.HARNESS_VERSION,
@@ -652,7 +652,7 @@ def build_record(cfg, tcfg, model, task, language, rung, repeat, versions, trust
         "error": ({"message": res["error"], "http_status": res["http_status"]} if res["error"] else None),
         "raw_answer": res["content"], "reasoning_text": res["reasoning"],
         "thinking": {"reasoning_content_seen": bool(res["reasoning"]), "reasoning_chars": len(res["reasoning"]),
-                     "reasoning_tokens": C.token_counts(res)[2], "control_sent": False},
+                     "reasoning_tokens": C.token_counts(res)[2], "control_sent": "reasoning" in body},
         "extraction": ex, "code": ex.get("code"),
         "tokens": tokens,
         "ttft_s": res["ttft_s"], "ttft_content_s": res["ttft_content_s"], "wall_s": res["wall_s"],
@@ -669,9 +669,18 @@ def build_record(cfg, tcfg, model, task, language, rung, repeat, versions, trust
     return record
 
 
+def warn_unreasoned(cfg, model, what, served, tokens, text=""):
+    """A line in the run's output if reasoning was asked of this model and `what` shows none (client.reasoning_missing).
+    The attempt stands: it is what the setting produced."""
+    asked = cfg.reasoning.get(model)
+    if C.reasoning_missing(asked, served, tokens, text):
+        print("warning: reasoning asked (effort %s) and none seen: %s" % (asked["effort"], what), flush=True)
+
+
 def warmup(cfg, model, seed):
     """Send the warm-up and save its record. Returns (ok, record path, cost)."""
-    body = C.build_body(model, WARMUP_PROMPT, 16, seed, cfg.temperature, provider=cfg.pins.get(model))
+    body = C.build_body(model, WARMUP_PROMPT, 16, seed, cfg.temperature, provider=cfg.pins.get(model),
+                        reasoning=cfg.reasoning.get(model))
     res = C.stream_chat(cfg.base_url, body, min(cfg.cap_s, 300), cfg.api_key, extra_headers=extra_headers(cfg))
     cost = request_cost(cfg, res)
     rec = {"kind": "warmup", "harness_version": A.HARNESS_VERSION, "model": model, "started_utc": utc_now(),
@@ -683,6 +692,8 @@ def warmup(cfg, model, seed):
     rec = A.seal(rec)
     path = os.path.join(cfg.archive, A.slug(model), "warmup-%s.json" % file_stamp())
     A.write_json_atomic(path, rec)
+    warn_unreasoned(cfg, model, "warm-up of %s" % model, res["error"] is None and C.got_reply(res),
+                    token_record(res)["reasoning"], res["reasoning"])
     return res["error"] is None, path, cost
 
 
@@ -958,6 +969,8 @@ def run_model(cfg, model, tasks, versions, trusted_table, money):
         rec = A.load_verified(rec_path)
         print("%s %s extraction=%s/%s wall=%ss ttft=%s" % (aid, rec["outcome"], rec["extraction"]["status"],
                                                           rec["extraction"]["branch"], rec["wall_s"], rec["ttft_s"]))
+        warn_unreasoned(cfg, model, aid, rec["outcome"] != ENDPOINT_ERROR and C.got_reply(rec),
+                        rec["tokens"]["reasoning"], rec["reasoning_text"])
         done.append(aid)
         money.add(rec["cost"], rec_path)
         if rec["outcome"] == ENDPOINT_ERROR:
