@@ -20,7 +20,7 @@ Rules for autonomous work here. Claude Code builds the benchmark; running it aga
 
 ## Tests
 
-From the repo root, run `python3 -m unittest discover -s harness/tests -p 'test_<name>.py'` for each fast test: `harness`, `grade`, `testfiles`, `trusted`, `pre_merge_check`, `report`, `relay`, `agent_run`, `check_speed`. Every commit leaves them green. CI uses public gitleaks rules only.
+From the repo root, run `python3 -m unittest discover -s harness/tests -p 'test_<name>.py'` for each fast test: `harness`, `grade`, `testfiles`, `trusted`, `pre_merge_check`, `report`, `relay`, `agent_run`, `check_speed`, `setup_pat`. Every commit leaves them green. CI uses public gitleaks rules only.
 
 The `pre_merge_check` tool runs all of those except `test_pre_merge_check.py` (run that one when changing the tool). `test_timing` (about 7 minutes) is opt-in through `--full`; run it when a change touches timing or limits.
 
