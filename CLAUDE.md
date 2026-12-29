@@ -24,13 +24,7 @@ From the repo root, run `python3 -m unittest discover -s harness/tests -p 'test_
 
 The `pre_merge_check` tool runs all of those except `test_pre_merge_check.py` (run that one when changing the tool). `test_timing` (about 7 minutes) is opt-in through `--full`; run it when a change touches timing or limits.
 
-Not part of `pre_merge_check` or the merge gate:
-
-| Test | Needs | Run when a change touches |
-|---|---|---|
-| `test_containers.py` | podman and built images (some tests skip without) | `containers/` |
-| `test_agent_containers.py` | podman and built agent images (image classes skip without; `FileTests` still run); end-to-end class also needs the T1 test files | `containers/agent/`, `harness/relay.py`, `harness/agent_run.py` |
-| `test_secret_check.py` | real git and gitleaks | the pre-push hook or `check_text` |
+Not part of `pre_merge_check` or the merge gate: `test_containers.py` (needs podman and built images, some tests skip without; run when a change touches `containers/`); `test_agent_containers.py` (needs podman and built agent images, image classes skip without but `FileTests` still run, and the end-to-end class also needs the T1 test files; run when a change touches `containers/agent/`, `harness/relay.py` or `harness/agent_run.py`); `test_secret_check.py` (needs real git and gitleaks; run when a change touches the pre-push hook or `check_text`).
 
 ## Pull requests
 
@@ -38,6 +32,7 @@ Not part of `pre_merge_check` or the merge gate:
 - PR body: one `Closes #N` per line, a `Unit size:` line and a `Merge method:` line. Merge with `--squash` for one commit, `--merge` for several.
 - Run `harness/tools/check_text` on PR text before posting it.
 - Each repo gets its own branch and PR.
+- Put review fixes in new commits that name the issue, not fixups after a push (force pushes are blocked: `docs/settings.md`). They do not count towards one commit per issue, and a single-issue PR is still squashed.
 
 ## Merge gates
 
