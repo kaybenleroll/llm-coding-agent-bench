@@ -19,6 +19,7 @@ Rules for autonomous work in this repo. Claude Code builds the benchmark. Runnin
 - Never use `--no-verify`.
 - Never force-push to main.
 - Never add a Claude-Session trailer or session link to a commit, PR or comment.
+- Never push with `git -C <path> push`: `.claude/settings.json` denies it, so the global `git -C` habit does not apply to pushes. Run `git push origin <branch>` from inside the checkout (use the HTTPS URL in place of `origin` if SSH fails). If the shell is elsewhere, use `cd <checkout> && git push origin <branch>` as one command.
 
 ## Tests
 
@@ -55,7 +56,7 @@ Other tests in `harness/tests/`:
 
 An autonomous run may merge a PR without asking, but only after ALL of these pass:
 
-1. The harness tests pass.
+1. The harness tests pass. Run the fast tests (the commands under "Tests", plus `test_check_speed.py`) in a clean checkout of the PR's head commit under `.scratch/`, because `pre_merge_check` tests only the checkout that holds it. For gate 3, run the copy of `pre_merge_check` on an up-to-date `main`, never the PR checkout's copy.
 2. The pre-push hook passes.
 3. `harness/tools/pre_merge_check <PR>` passes.
 4. `harness/tools/check_text` is clean on the PR text.
@@ -85,3 +86,5 @@ Stop when:
 ## Reporting
 
 See `docs/status-reporting.md`.
+
+When reporting model comparisons, show passes, time and cost as measured and leave the judgement to the maintainer, with no significance tests, rankings or picks of your own unless asked, but flag clearly terrible results and anything that makes a comparison invalid.
