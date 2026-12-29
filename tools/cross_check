@@ -8,7 +8,7 @@ neither the starting program nor the request. The programs are run in the sandbo
 and every test on which they do not all print the expected output is reported.
 
 The run file is that of harness/run.py. It names three models as author/model, with three different authors. Endpoint,
-key, provider pins and budget_usd work as there; tasks, languages (here: python) and rungs select what is checked, and
+key, provider pins, reasoning settings and budget_usd work as there; tasks, languages (here: python) and rungs select what is checked, and
 repeats, report_style and agent are not used. An endpoint that bills per request needs a budget. It counts everything
 recorded under --out, and a run may overshoot it by one request.
 
@@ -158,7 +158,7 @@ def request_of(cfg, model, tcfg, language, rung):
     """(prompt, request body, the settings a stored program must share to be reused)."""
     prompt = P.build_prompt(tcfg, rung, language)
     body = C.build_body(model, prompt["prompt"], cfg.max_tokens, cfg.seed_base + 1, cfg.temperature,
-                        provider=cfg.pins.get(model))
+                        provider=cfg.pins.get(model), reasoning=cfg.reasoning.get(model))
     settings = {k: v for k, v in body.items() if k != "messages"}
     settings.update(url=cfg.base_url.rstrip("/"), prompt_sha256=prompt["prompt_sha256"])
     return prompt["prompt"], body, settings

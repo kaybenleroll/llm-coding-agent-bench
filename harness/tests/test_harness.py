@@ -211,6 +211,20 @@ class ClientTests(unittest.TestCase):
         self.assertEqual(b["provider"], {"only": ["a/b"], "order": ["a/b"], "allow_fallbacks": False,
                                          "require_parameters": True})
 
+    def test_body_with_a_reasoning_setting(self):
+        b = C.build_body("m", "p", 100, 7, provider="a/b", reasoning={"effort": "low"})
+        self.assertEqual(b["reasoning"], {"effort": "low"})
+        self.assertNotIn("reasoning", C.build_body("m", "p", 100, 7, provider="a/b"))
+
+    def test_reasoning_asked_for_and_none_seen(self):
+        asked = {"effort": "high"}
+        self.assertTrue(C.reasoning_missing(asked, True, 0))
+        self.assertTrue(C.reasoning_missing(asked, True, 0, ""))
+        for case in ((None, True, 0), ({"effort": "none"}, True, 0), (asked, False, 0), (asked, True, None),
+                     (asked, True, 3), (asked, True, 0, "thought")):
+            with self.subTest(case=case):
+                self.assertFalse(C.reasoning_missing(*case))
+
     def test_stream_ok_with_reasoning_and_timings(self):
         with MockServer() as s:
             s.script = [{"reasoning": "think think", "content": "answer", "usage": {
@@ -390,6 +404,15 @@ class RunTests(RunBase):
         self.assertTrue(r["raw_answer"].startswith("xxx"))
         self.assertEqual(r["extraction"]["status"], "no-code")
         self.assertTrue(os.path.exists(A.grade_path(A.record_path(self.dir, "mock/model:1", "tiny", "python", 0, 1))) is False)
+
+    def test_a_capped_attempt_with_no_reply_is_not_a_served_one(self):
+        for step, got in (({"stall": True}, False), ({"endless": True}, True)):
+            with self.subTest(step=step), MockServer() as s:
+                shutil.rmtree(self.dir)
+                s.script = [step]
+                self.assertEqual(self.main(self.args(s, "--no-warmup", "--cap-s", "1"))[0], 0)
+                rec = self.rec()
+                self.assertEqual((rec["outcome"], C.got_reply(rec)), ("capped", got))
 
     def test_error_record_and_no_retry(self):
         with MockServer() as s:
@@ -2044,6 +2067,103 @@ class OpenRouterTests(CostBase):
             os.path.join(HARNESS, "run.example.json"))), "--archive", self.dir, "--dry-run"])
         self.assertEqual(rc, 0, err)
         self.assertIn("budget: cap 1 USD, recorded spend: 0 USD", out)
+
+
+def counted(reasoning):
+    """A usage block with this count of reasoning tokens."""
+    return {"prompt_tokens": 10, "completion_tokens": 5, "completion_tokens_details": {"reasoning_tokens": reasoning}}
+
+
+class ReasoningTests(CostBase):
+    """The "reasoning" setting of a model's entry: who may have it, what is sent, resume and the warning."""
+    HIGH = {"effort": "high"}
+
+    def model(self, name="mock/model:1", reasoning=HIGH):
+        return name if reasoning is None else {"model": name, "reasoning": reasoning}
+
+    def test_a_bad_setting_or_another_kind_of_endpoint_is_refused_before_anything(self):
+        bad = ({}, "high", None, {"effort": "huge"}, {"effort": ["high"]}, {"effort": "high", "max_tokens": 5},
+               {"max_tokens": 5}, {"enabled": True})
+        with MockServer() as s:
+            for value in bad:
+                with self.subTest(value=value):
+                    argv = self.paid(s.base_url, models=({"model": "mock/model:1", "reasoning": value},), warm=True)
+                    self.assertIn('{"effort": one of none, ', self.refused(s, argv, hidden=("huge",)))
+            argv = self.paid(s.base_url, kind="openai", models=(self.model(),), warm=True)
+            self.assertIn("only for an openrouter", self.refused(s, argv))
+            self.paid(s.base_url)
+            self.assertIn("unknown field", self.refused(s, self.start(
+                self.run_file("paid", budget_usd=1.0, provider=PIN, reasoning=self.HIGH))))
+        for effort in CF.EFFORTS:
+            CF.check_reasoning({"effort": effort})
+
+    def test_warm_up_and_attempt_carry_it_only_for_the_model_that_has_it(self):
+        models = (self.model("one", {"effort": "low"}), "two")
+        for extra, sent in (((), [{"effort": "low"}] * 2 + [None] * 2), (("--model", "one"), [{"effort": "low"}] * 2),
+                            (("--model", "two"), [None] * 2)):
+            with self.subTest(extra=extra), MockServer() as s:
+                s.default = {"content": fence(GOOD), "cost": 0.0}
+                shutil.rmtree(self.dir)
+                rc, _, err = self.main(self.paid(s.base_url, *extra, models=models, warm=True))
+                self.assertEqual(rc, 0, err)
+                self.assertEqual([r.get("reasoning") for r in s.requests], sent)
+
+    def test_a_warm_up_that_asks_for_reasoning_has_room_for_it(self):
+        for setting, extra, limit in ((self.HIGH, (), 2048), (self.HIGH, ("--max-tokens", "100"), 100),
+                                      ({"effort": "none"}, (), 16), (None, (), 16)):
+            with self.subTest(setting=setting, extra=extra), MockServer() as s:
+                s.default = {"content": fence(GOOD), "cost": 0.0}
+                shutil.rmtree(self.dir, ignore_errors=True)
+                argv = self.paid(s.base_url, *extra, models=(self.model(reasoning=setting),), warm=True)
+                self.assertEqual(self.main(argv)[0], 0)
+                self.assertEqual([r["max_tokens"] for r in s.requests], [limit, 100 if extra else 32768])
+
+    def test_the_record_says_what_was_sent_and_a_typed_endpoint_drops_it(self):
+        with MockServer() as s:
+            s.default = {"content": fence(GOOD), "cost": 0.0}
+            self.assertEqual(self.main(self.paid(s.base_url, models=(self.model(),)))[0], 0)
+            rec = self.rec()
+            self.assertEqual((rec["settings"]["reasoning"], rec["settings"]["thinking_control_sent"],
+                              rec["thinking"]["control_sent"], rec["fingerprint"]["extra_body"]),
+                             (self.HIGH, True, True, {"reasoning": self.HIGH}))
+            shutil.rmtree(self.dir)
+            argv = self.paid(s.base_url, "--base-url", s.base_url, "--billing", "per-request", "--model",
+                             "mock/model:1", models=(self.model(),))
+            self.assertEqual(self.main(argv)[0], 0)
+            self.assertNotIn("reasoning", s.requests[-1])
+        rec = self.rec()
+        self.assertEqual((rec["settings"]["thinking_control_sent"], rec["thinking"]["control_sent"]), (False, False))
+
+    def test_a_resume_refuses_a_setting_added_changed_or_removed(self):
+        low = {"effort": "low"}
+        for first, then, status in ((None, None, 0), (None, self.HIGH, 2), (self.HIGH, self.HIGH, 0),
+                                    (self.HIGH, low, 2), (self.HIGH, None, 2)):
+            with self.subTest(first=first, then=then), MockServer() as s:
+                s.default = {"content": fence(GOOD), "cost": 0.0}
+                shutil.rmtree(self.dir, ignore_errors=True)
+                self.assertEqual(self.main(self.paid(s.base_url, models=(self.model(reasoning=first),)))[0], 0)
+                rc, _, err = self.main(self.paid(s.base_url, models=(self.model(reasoning=then),), repeats=2))
+                self.assertEqual(rc, status, err)
+                self.assertEqual(len(s.requests), 1 if status else 2)
+                if status:
+                    self.assertIn("differing: extra_body)", err)
+
+    def test_a_warning_when_reasoning_is_asked_for_and_none_is_reported(self):
+        none = {"effort": "none"}
+        for name, setting, step, warned in (
+                ("zero", self.HIGH, {"usage": counted(0)}, True), ("absent", self.HIGH, {}, False),
+                ("counted", self.HIGH, {"usage": counted(7)}, False),
+                ("text", self.HIGH, {"usage": counted(0), "delta_reasoning": "thought"}, False),
+                ("none asked", none, {"usage": counted(0)}, False), ("unset", None, {"usage": counted(0)}, False),
+                ("no reply", self.HIGH, {"status": 500}, False)):
+            with self.subTest(name), MockServer() as s:
+                s.default = dict({"content": fence(GOOD), "cost": 0.0}, **step)
+                shutil.rmtree(self.dir, ignore_errors=True)
+                out = self.main(self.paid(s.base_url, models=(self.model(reasoning=setting),), warm=True))[1]
+                lines = [x for x in out.split("\n") if x.startswith("warning: ")]
+                asked = "warning: reasoning asked (effort high) and none seen: "
+                self.assertEqual(lines, [asked + "warm-up of mock/model:1",
+                                         asked + A.attempt_id("mock/model:1", "tiny", "python", 0, 1)] if warned else [])
 
 
 class BudgetTests(CostBase):

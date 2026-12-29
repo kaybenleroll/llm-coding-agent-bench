@@ -67,6 +67,11 @@ def read_attempt(path):
         a = {"rec": rec, "name": row_name(rec), "cell": (rec["task"], rec["rung"], rec["language"], rec["repeat"]),
              "status": "not graded", "passed": False, "share": 0.0, "no_code": False, "grader_version": None,
              "tests": None, "asked": rec.get("task_kind") == "questions", "marks": None}
+        # "served": there was a reply to look at; a void run, a refusal or a cap before any reply leaves none
+        extra = (rec.get("fingerprint") or {}).get("extra_body") or {}
+        a.update(effort=(extra.get("reasoning") or {}).get("effort"),
+                 served=rec["outcome"] != R.ENDPOINT_ERROR and C.got_reply(rec),
+                 reasoned=C.reasoning_seen((rec.get("tokens") or {}).get("reasoning"), rec.get("reasoning_text")))
         if rec["outcome"] == R.ENDPOINT_ERROR:
             a["status"] = "endpoint error"
         elif grade.get("attempt_record_sha256") != rec[A.CHECKSUM_FIELD]:
@@ -339,11 +344,18 @@ def settings_of(a):
     fp = rec.get("fingerprint")
     if fp is None:
         return
+    extra = fp.get("extra_body")
+    extra = extra if isinstance(extra, dict) else {}
     for field in FINGERPRINT_FIELDS + (AGENT_FINGERPRINT_FIELDS if rec.get("kind") == AGENT_KIND else ()):
-        yield field, "", fp.get(field)
+        value = fp.get(field)
+        if field == "extra_body" and "planner_reasoning" in extra:     # the planner's: with its other settings, below
+            value = {k: v for k, v in value.items() if k != "planner_reasoning"}
+        yield field, "", value
+    yield "reasoning", "", extra.get("reasoning")      # part of extra_body; compared by itself only where asked for
     if "planner_model" in fp:           # compared among the workers with a plan only; the planner itself may differ
         for field in ("planner_turns", "planner_cap_s", "planner_template_sha256", "plan_template_sha256"):
             yield field, "", fp.get(field)
+        yield "planner_reasoning", "", extra.get("planner_reasoning")
     seed = fp.get("seed")
     yield "seed_base", "", seed - repeat if isinstance(seed, int) else None
     yield "test_version", task, fp.get("test_version")
@@ -361,7 +373,8 @@ def settings_lines(models, host=False, only=None, without=()):
     """One line for each setting that differs between or within models, and one for records without a fingerprint.
 
     The machine's settings (R.HOST_FIELDS) are compared apart, with `host`, over the records of every role at once.
-    `only` or `without` narrows the fields; the records without a fingerprint are not named with `without`.
+    `only` or `without` narrows the fields; the records without a fingerprint are not named with `without`. The field
+    "reasoning" is compared only if `only` names it, as extra_body holds it.
     """
     seen = {}       # (field, specific to) -> model -> full value as JSON -> value as shown
     bare = {}
@@ -371,7 +384,8 @@ def settings_lines(models, host=False, only=None, without=()):
             if a["rec"].get("fingerprint") is None:
                 bare[name] = bare.get(name, 0) + 1
             for field, scope, value in settings_of(a):
-                if (field in R.HOST_FIELDS) != host or field in without or (only is not None and field not in only):
+                if (field in R.HOST_FIELDS) != host or field in without or (only is not None and field not in only) \
+                        or (only is None and field == "reasoning"):
                     continue
                 full = json.dumps(value, sort_keys=True)
                 shown = value if isinstance(value, str) else full
@@ -388,6 +402,21 @@ def settings_lines(models, host=False, only=None, without=()):
     if bare and not host and not without:
         lines.append("No fingerprint, so settings not compared (%s)"
                      % "; ".join("%s: %d records" % item for item in bare.items()))
+    return lines
+
+
+def reasoning_lines(models):
+    """For each row of attempts, whatever it asked: in how many of its served replies the model is seen to reason (a
+    count of reasoning tokens above 0, or for a single reply any reasoning text), and the effort it was asked for."""
+    lines = []
+    for name in sorted(models):
+        attempts = models[name]["attempts"].values()
+        if not attempts:
+            continue
+        served = [a for a in attempts if a["served"]]
+        asked = sorted({str(a["effort"] or "unset") for a in attempts})
+        lines.append("reasoning: %s, seen in %d of %d served attempts (asked: %s)"
+                     % (name, sum(a["reasoned"] for a in served), len(served), ", ".join(asked)))
     return lines
 
 
@@ -454,8 +483,10 @@ def questions_section(asked):
                        [[*key, of_total(sum(got), len(got))] for key, got in sorted(kinds.items())], "###")
     for model in sorted(warmups):       # warm-ups of a model with no single-reply row: their spend is still shown
         lines += ["", "Warm-ups with no single-reply run: %s: %s" % (model, cost_text(warmups[model]))]
-    differ = settings_lines(asked, only=SHARED_FIELDS)
-    for mode in sorted({key[2] for key in by}):     # the two modes differ by design: the rest is compared within each
+    modes = sorted({key[2] for key in by})
+    # across the modes, extra_body differs on a local endpoint, so its reasoning setting is compared by itself
+    differ = settings_lines(asked, only=SHARED_FIELDS + (("reasoning",) if len(modes) > 1 else ()))
+    for mode in modes:      # the two modes differ by design: the rest is compared within each
         same = {name: {"attempts": {c: a for c, a in m["attempts"].items() if mode_of(a) == mode}}
                 for name, m in asked.items()}
         differ += settings_lines({n: m for n, m in same.items() if m["attempts"]}, without=SHARED_FIELDS)
@@ -472,7 +503,8 @@ def report(label, every):
                  for x in ("", line)]
     if others:
         tail += unmarked(others)
-    machine = [x for line in settings_lines(every, host=True) for x in ("", line)]
+    # for every row, of programs and questions alike
+    machine = [x for line in settings_lines(every, host=True) + reasoning_lines(every) for x in ("", line)]
     questions = questions_section(asked)
     if not models:
         head = "Results: %s" % label + ("" if asked else "   No marked runs.")

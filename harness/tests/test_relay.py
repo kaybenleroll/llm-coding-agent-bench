@@ -174,6 +174,15 @@ class AllowlistTests(RelayBase):
             "tools": [{"type": "function", "function": {"name": "read", "description": "d", "parameters": {}}}]})
         self.assertNotIn("dummy", json.dumps(self.mock.headers_seen[0]))     # the agent's headers are not passed on
 
+    def test_the_reasoning_setting_is_that_of_the_role_not_of_the_agent(self):
+        self.relay(kind="openrouter", pin="prov", reasoning={"effort": "high"})
+        extra = {"reasoning": {"effort": "low", "max_tokens": 5}, "reasoning_effort": "low", "include_reasoning": False}
+        self.assertEqual(self.post(dict(ASK, **extra))[0], 200)
+        sent = self.mock.requests[0]
+        self.assertEqual(sent["reasoning"], {"effort": "high"})
+        self.assertNotIn("reasoning_effort", sent)
+        self.assertNotIn("include_reasoning", sent)
+
     def test_reasoning_is_kept_on_assistant_messages_as_text_only(self):
         self.relay()
         messages = [{"role": "user", "content": "q", "reasoning": "r"},
