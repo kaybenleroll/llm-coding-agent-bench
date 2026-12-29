@@ -962,18 +962,24 @@ def agent_limits(cfg, role=ROLE):
             "command_s": cfg.agent["command_s"], "disk_mb": cfg.agent["disk_mb"]}
 
 
-def fingerprint(cfg, model, tcfg, language, rung, repeat, versions, role=ROLE, planner=None):
+def fingerprint(cfg, model, tcfg, language, rung, repeat, versions, role=ROLE, planner=None, planner_reasoning=None):
     """What has to be the same for two records to stand side by side. A resume compares it (preflight). Without a
     task (tcfg None) there is no prompt and no test version. What only marking uses is None for a role that is not
     marked, and what only running a program uses for a role that writes none. The prompt of a worker with a plan is
-    hashed without it: each plan is in its own record."""
+    hashed without it: each plan is in its own record. "extra_body" holds the model's reasoning setting, if it has one,
+    and for a worker with a plan that of the planner record (planner_reasoning), which is not sent."""
     limits, graded = agent_limits(cfg, role), ROLES[role]["graded"]
     pr = build_prompt(tcfg, rung, language, limits["command_s"], role) if tcfg else None
     models, settings = pi_config(cfg)
     pi = json.dumps([models, settings, pi_command("", role)], sort_keys=True)
+    extra = {}
+    if cfg.reasoning.get(model):
+        extra["reasoning"] = cfg.reasoning[model]
+    if planner is not None and planner_reasoning:
+        extra["planner_reasoning"] = planner_reasoning
     fp = {"url": cfg.base_url.rstrip("/"), "provider": cfg.pins.get(model), "model": model, "role": role,
           "max_tokens": cfg.max_tokens, "temperature": cfg.temperature, "seed": cfg.seed_base + repeat,
-          "extra_body": {}, "cap_s": limits["wall_s"], "turns": limits["turns"], "command_s": limits["command_s"],
+          "extra_body": extra, "cap_s": limits["wall_s"], "turns": limits["turns"], "command_s": limits["command_s"],
           "disk_mb": limits["disk_mb"], "context_window": cfg.agent["context_window"],
           "tools": list(ROLES[role]["tools"]), "pi_settings_sha256": P.sha256_text(pi),
           "agent_version": versions["agent_version"], "prompt_sha256": pr and pr["prompt_sha256"],
@@ -1016,12 +1022,13 @@ def run_attempt(cfg, tcfg, model, task, language, rung, repeat, versions, truste
     limits, seed = agent_limits(cfg, role), cfg.seed_base + repeat
     plan, cut = (None, False) if plan_record is None else plan_of(plan_record, C._Redactor(cfg.api_key))
     pr = build_prompt(tcfg, rung, language, limits["command_s"], role, plan)
-    fp = fingerprint(cfg, model, tcfg, language, rung, repeat, versions, role, planner)
+    fp = fingerprint(cfg, model, tcfg, language, rung, repeat, versions, role, planner,
+                     None if plan_record is None else reasoning_of(plan_record))
     run_dir = os.path.join(cfg.archive, ".work", attempt_id)
     work, config = prepare_workspace(run_dir, cfg, tcfg, rung, language, pr)
     ledger = ledger_path(rec_path)
     relayed = RL.Role(name=role, model=model, turns=limits["turns"], max_tokens=cfg.max_tokens, seed=seed,
-                      temperature=cfg.temperature)
+                      temperature=cfg.temperature, reasoning=cfg.reasoning.get(model))
     name = "coding-agent-run-%d-%s" % (os.getpid(), secrets.token_hex(4))
     # the container's own end, for a harness that dies: past the wall limit and every cost lookup
     backstop = int(limits["wall_s"]) + 300 + (90 * limits["requests"] if cfg.billing == "per-request" else 0)
@@ -1078,7 +1085,8 @@ def run_attempt(cfg, tcfg, model, task, language, rung, repeat, versions, truste
         "pi_version": pi_version(),
         "agent_version": versions["agent_version"],
         "settings": {"models": models, "settings": settings, "max_tokens": cfg.max_tokens,
-                     "temperature_sent": cfg.temperature, "thinking_control_sent": False},
+                     "temperature_sent": cfg.temperature,
+                     "thinking_control_sent": bool(cfg.reasoning.get(model))},
         "command": pi_command("", role)[:-1],
         "prompt": pr["prompt"], "prompt_sha256": pr["prompt_sha256"], "template": pr["template"],
         "template_sha256": pr["template_sha256"], "languages_sha256": pr["languages_sha256"],
@@ -1174,9 +1182,26 @@ def grade_one(cfg, tcfg, rec, rec_path):
 
 # -- the invocation ---------------------------------------------------------------------------------------------------------
 
-def differences(cfg, tcfg, old, model, language, rung, repeat, versions, role, planner=None):
+def reasoning_of(rec):
+    """The reasoning setting in a record's fingerprint, or None."""
+    return rec["fingerprint"]["extra_body"].get("reasoning")
+
+
+def planner_reasoning_of(cfg, task, language, rung, repeat):
+    """The planner's reasoning setting for one worker record: that of the planner's record, and without one that can be
+    read, the setting a new one would be made with. (preflight names a planner record that is corrupt.)"""
+    path = A.record_path(cfg.archive, role_slug(cfg.planner, "planner"), task, language, rung, repeat)
+    if os.path.exists(path):
+        try:
+            return reasoning_of(A.load_verified(path))
+        except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
+            pass
+    return cfg.reasoning.get(cfg.planner)
+
+
+def differences(cfg, tcfg, old, model, language, rung, repeat, versions, role, planner=None, planner_reasoning=None):
     """The names of the settings in which the fingerprint `old` is not that of this invocation."""
-    where = (language, rung, repeat, versions, role, planner)
+    where = (language, rung, repeat, versions, role, planner, planner_reasoning)
     try:
         new = fingerprint(cfg, model, tcfg, *where)
     except (OSError, ValueError, KeyError):         # the prompt can no longer be built, so it is not the same
@@ -1198,12 +1223,18 @@ ENDPOINT_FIELDS = {"url", "provider"}
 PLAN_IGNORED = ENDPOINT_FIELDS.union(R.HOST_FIELDS)
 
 
+def plan_ignored(cfg):
+    """The fields of a planner's record that need not be those of this invocation. On an endpoint that takes no
+    reasoning setting, extra_body (which holds only that) is one: the planner may have run with one elsewhere."""
+    return PLAN_IGNORED if cfg.kind == "openrouter" else PLAN_IGNORED | {"extra_body"}
+
+
 def preflight(cfg, tasks, versions):
     """False, after saying why, if a record of these models is corrupt or was made with other settings; as run.py's.
     With --planner the planner's records count too."""
     folders = [(model, cfg.role, cfg.planner, set()) for model in cfg.models]
     if cfg.planner is not None:
-        folders.append((cfg.planner, "planner", None, PLAN_IGNORED))
+        folders.append((cfg.planner, "planner", None, plan_ignored(cfg)))
     different, names, factors, causes = 0, set(), set(), set()
     stale, hashes = [], {}
     for model, role, planner, ignored in folders:
@@ -1213,7 +1244,8 @@ def preflight(cfg, tasks, versions):
                 old, task = rec["fingerprint"], rec["task"]
                 tcfg = P.recorded_start(tasks.get(task), task, cfg.tasks, rec)
                 where = (rec["language"], rec["rung"], rec["repeat"], versions)
-                differing = differences(cfg, tcfg, old, model, *where, role, planner) - ignored
+                effort = None if planner is None else planner_reasoning_of(cfg, task, *where[:3])
+                differing = differences(cfg, tcfg, old, model, *where, role, planner, effort) - ignored
                 if tcfg is None and rec.get("task_kind") == P.QUESTIONS:
                     differing.discard("template_sha256")    # its instructions are of a kind of task no longer known
             except (ValueError, KeyError, TypeError, AttributeError, RecursionError):
@@ -1255,7 +1287,7 @@ def load_plan_record(cfg, path, tcfg, task, language, rung, repeat, versions):
         same = (rec["kind"], rec["role"], rec["attempt_id"]) == ("agent-attempt", "planner", aid)
         same = same and isinstance(rec["outcome"], str)
         differing = differences(cfg, tcfg, rec["fingerprint"], cfg.planner, language, rung, repeat, versions,
-                                "planner") - PLAN_IGNORED
+                                "planner") - plan_ignored(cfg)
     except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
         print("ABORT: corrupt record %s (it is never overwritten; move it aside)" % path, file=sys.stderr)
         return None
@@ -1323,6 +1355,8 @@ def run_model(cfg, model, tasks, versions, trusted_table, money, tried):
                 else " chars=%d" % len(rec["final_text"]))
         print("%s %s%s turns=%d wall=%ss%s" % (aid, rec["outcome"], "/" + rec["cap_limit"] if rec["capped"] else "",
                                                rec["turns"], rec["wall_s"], said))
+        R.warn_unreasoned(cfg, model, aid, rec["outcome"] != R.ENDPOINT_ERROR and C.got_reply(rec),
+                          rec["tokens"]["reasoning"])
         done.append(aid)
         if rec["outcome"] == R.ENDPOINT_ERROR:
             errors += 1
@@ -1493,11 +1527,14 @@ def main(argv=None):
         run_file = CF.load_run_file(cfg.run_file) if cfg.run_file is not None else None
         cfg.agent = CF.agent_settings(run_file)
         if cfg.planner is not None:     # --model cut the list down: a planner keeps its own entry's pin all the same
-            own = next((m.get("provider") for m in (run_file or {}).get("models", [])
-                        if isinstance(m, dict) and m["model"] == cfg.planner), None)
-            pin = cfg.pins.setdefault(cfg.planner, None if typed else own or (run_file or {}).get("provider"))
+            own = CF.model_entry(run_file, cfg.planner)
+            pin = cfg.pins.setdefault(cfg.planner,
+                                      None if typed else own.get("provider") or (run_file or {}).get("provider"))
             if pin and cfg.kind != "openrouter":
                 raise CF.ConfigError("a provider pin is only for an openrouter endpoint")
+            effort = cfg.reasoning.setdefault(cfg.planner, None if typed else own.get("reasoning"))
+            if effort and cfg.kind != "openrouter":
+                raise CF.ConfigError("a reasoning setting is only for an openrouter endpoint")
     except R.UsageError as exc:
         print("usage: %s" % exc, file=sys.stderr)
         return 2

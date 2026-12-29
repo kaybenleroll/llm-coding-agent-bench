@@ -16,8 +16,9 @@ import time
 import urllib.parse
 
 
-def build_body(model, prompt, max_tokens, seed, temperature=None, system=None, provider=None):
-    """Request body. Only fields the harness records are sent. No thinking control is sent (chat_template_kwargs absent).
+def build_body(model, prompt, max_tokens, seed, temperature=None, system=None, provider=None, reasoning=None):
+    """Request body. Only fields the harness records are sent. The one thinking control is `reasoning` ({"effort": ...},
+    OpenRouter's field), sent as given when there is one; chat_template_kwargs is never sent.
 
     With a provider pin (OpenRouter) only that provider may serve it, with no fallback. `only` and `order` are both sent:
     `only` is merged with the account's allowed providers. No cache_prompt (llama-server's) and no stream_options
@@ -31,7 +32,31 @@ def build_body(model, prompt, max_tokens, seed, temperature=None, system=None, p
     if provider is not None:
         del body["cache_prompt"], body["stream_options"]
         body["provider"] = {"only": [provider], "order": [provider], "allow_fallbacks": False, "require_parameters": True}
+    if reasoning is not None:
+        body["reasoning"] = reasoning
     return body
+
+
+def reasoning_seen(tokens, text=""):
+    """Whether a reply shows that the model reasoned: reasoning tokens above 0, or reasoning text."""
+    return bool(text) or (type(tokens) is int and tokens > 0)
+
+
+def got_reply(rec):
+    """Whether anything of a reply arrived, from an attempt record or a result of stream_chat: content or reasoning, a
+    usage block or a finish reason of the server's. A cap before any of these leaves none. For an agent record, whether
+    one of its requests reports completion tokens."""
+    if rec.get("kind") == "agent-attempt":
+        count = (rec.get("tokens") or {}).get("completion")
+        return type(count) is int and count > 0
+    return rec.get("ttft_s") is not None or bool(rec.get("usage")) or rec.get("finish_reason") not in (None, "capped")
+
+
+def reasoning_missing(asked, served, tokens, text=""):
+    """Whether reasoning was asked for and none was seen: a setting `asked` with an effort other than "none", a served
+    reply, the reasoning tokens reported as 0 and no reasoning text. A count that is absent says nothing."""
+    return (bool(asked) and asked.get("effort") != "none" and served and type(tokens) is int and tokens == 0
+            and not text)
 
 
 CONNECT_S = 30.0
