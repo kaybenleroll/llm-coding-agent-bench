@@ -2108,6 +2108,16 @@ class ReasoningTests(CostBase):
                 self.assertEqual(rc, 0, err)
                 self.assertEqual([r.get("reasoning") for r in s.requests], sent)
 
+    def test_a_warm_up_that_asks_for_reasoning_has_room_for_it(self):
+        for setting, extra, limit in ((self.HIGH, (), 2048), (self.HIGH, ("--max-tokens", "100"), 100),
+                                      ({"effort": "none"}, (), 16), (None, (), 16)):
+            with self.subTest(setting=setting, extra=extra), MockServer() as s:
+                s.default = {"content": fence(GOOD), "cost": 0.0}
+                shutil.rmtree(self.dir, ignore_errors=True)
+                argv = self.paid(s.base_url, *extra, models=(self.model(reasoning=setting),), warm=True)
+                self.assertEqual(self.main(argv)[0], 0)
+                self.assertEqual([r["max_tokens"] for r in s.requests], [limit, 100 if extra else 32768])
+
     def test_the_record_says_what_was_sent_and_a_typed_endpoint_drops_it(self):
         with MockServer() as s:
             s.default = {"content": fence(GOOD), "cost": 0.0}

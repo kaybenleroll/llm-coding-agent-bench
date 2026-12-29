@@ -64,6 +64,9 @@ DEFAULT_TESTS_LIST = os.path.join(REPO, "tasks", "tests.json")
 DEFAULT_TRUSTED = os.path.join(REPO, "tasks", "trusted.json")
 ENDPOINT_ERROR = "endpoint-error"   # the request failed: the endpoint is at fault, not the model
 WARMUP_PROMPT = "Reply with the single word OK."
+WARMUP_TOKENS = 16
+# for a warm-up that asks for reasoning: a provider may refuse a max_tokens not above its reasoning budget, at least 1024
+WARMUP_REASONING_TOKENS = 2048
 LOOKUP_DELAYS = (1, 2, 4, 8, 15, 30)   # seconds between the (at most 7) cost lookups of one reply, 60 in all
 
 
@@ -679,8 +682,11 @@ def warn_unreasoned(cfg, model, what, served, tokens, text=""):
 
 def warmup(cfg, model, seed):
     """Send the warm-up and save its record. Returns (ok, record path, cost)."""
-    body = C.build_body(model, WARMUP_PROMPT, 16, seed, cfg.temperature, provider=cfg.pins.get(model),
-                        reasoning=cfg.reasoning.get(model))
+    asked = cfg.reasoning.get(model)
+    reasons = asked is not None and asked["effort"] != "none"
+    max_tokens = min(WARMUP_REASONING_TOKENS, cfg.max_tokens) if reasons else WARMUP_TOKENS
+    body = C.build_body(model, WARMUP_PROMPT, max_tokens, seed, cfg.temperature, provider=cfg.pins.get(model),
+                        reasoning=asked)
     res = C.stream_chat(cfg.base_url, body, min(cfg.cap_s, 300), cfg.api_key, extra_headers=extra_headers(cfg))
     cost = request_cost(cfg, res)
     rec = {"kind": "warmup", "harness_version": A.HARNESS_VERSION, "model": model, "started_utc": utc_now(),
