@@ -20,7 +20,7 @@ Rules for autonomous work here. Claude Code builds the benchmark; running it aga
 
 ## Tests
 
-While working, run only the tests a change touches; keep full suites for when a rule below requires them.
+While working, run only the tests a change touches; run all the fast tests before each commit and where the merge gates require it.
 
 From the repo root, run `python3 -m unittest discover -s harness/tests -p 'test_<name>.py'` for each fast test: `harness`, `grade`, `testfiles`, `trusted`, `pre_merge_check`, `report`, `relay`, `agent_run`, `check_speed`, `setup_pat`. Every commit leaves them green. CI uses public gitleaks rules only.
 
