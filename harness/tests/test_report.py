@@ -101,6 +101,40 @@ class Base(unittest.TestCase):
         return [body[0]] + body[2:]
 
 
+class VoidTests(Base):
+    def void(self, model="alder", repeat=1, status=429, **kw):
+        return self.attempt(model, repeat=repeat, outcome="endpoint-error", grade="endpoint-error",
+                            error={"message": "x", "http_status": status}, **kw)
+
+    def test_void_attempts_by_kind_and_status_and_the_retried_requests(self):
+        retry = {"status": 429, "wait_s": 5.0}
+        self.void(repeat=1, retries=[retry] * 3)
+        self.void(repeat=2)
+        self.void(repeat=3, status=200)
+        self.void(repeat=4, status=None)
+        self.attempt("alder", repeat=5, retries=[retry])
+        self.attempt("birch")
+        A.write_record(os.path.join(self.dir, "birch", "warmup-1.json"),
+                       {"kind": "warmup", "model": "birch", "billing": "free", "retries": [retry]})
+        self.agent("cedar", repeat=1, outcome="endpoint-error", grade="endpoint-error",
+                   upstream_errors=[{"kind": "http", "status": 503, "message": "x"}],
+                   retries=[dict(retry, n=1), dict(retry, n=1), dict(retry, n=4)])
+        self.agent("cedar", repeat=2, outcome="endpoint-error", grade="endpoint-error", upstream_errors=[])
+        self.agent("cedar", "scout", grade=None, repeat=1, outcome="endpoint-error",
+                   upstream_errors=[{"kind": "connection", "status": None, "message": "x"}])
+        self.attempt("fir")
+        self.assertEqual(self.section("Void attempts"), [
+            "| model | void attempts | errors by kind and HTTP status | retried requests |",
+            "| alder | 4 | connection: 1, http 429: 2, stream 200: 1 | 2 |",
+            "| birch | 0 | - | 1 |",
+            "| scout__cedar | 1 | connection: 1 | 0 |",
+            "| worker__cedar | 2 | http 503: 1, no upstream error: 1 | 2 |"])
+
+    def test_no_table_without_a_void_attempt_or_a_retry(self):
+        self.attempt()
+        self.assertNotIn("Void attempts", self.report())
+
+
 class Tables(Base):
     def test_exact_rows_without_ranking(self):
         # "birch" scores higher and is later in the alphabet: it still comes second.

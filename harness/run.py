@@ -8,9 +8,10 @@
         [--tasks-file FILE] [--report-style NAME]
 
 The endpoint comes from the catalogue (endpoints.json) through a run file, or from --base-url. A key is read from a key
-file, never from the command line. One model at a time, one attempt at a time, no concurrency. Nothing is retried: an
-existing record (including an error record) is skipped, and a failed request is recorded as an endpoint error, which is
-not a failure of the model.
+file, never from the command line. One model at a time, one attempt at a time, no concurrency. A request answered with
+HTTP 429 or 500 to 599 is sent again, a few times (client.retry_wait; each retry is recorded). Nothing else is retried: a
+request that still fails is recorded as an endpoint error, which is not a failure of the model, and an existing record
+(including an error record) is skipped.
 
 A record also holds a fingerprint of the endpoint and settings; a resume over a record made with others is refused, and
 so is one over a marking made on test files that are no longer the same.
@@ -509,6 +510,41 @@ def request_cost(cfg, res):
     return cost(None, "unknown", lookups)
 
 
+def summed_cost(costs):
+    """The cost of one request from those of its tries: their sum, unknown if any of them is. Where cost is not counted
+    each says so, and the last is taken."""
+    last = costs[-1]
+    if len(costs) == 1 or last["source"] == "not-counted":
+        return last
+    lookups = sum(c["lookups"] for c in costs)
+    if any(c["usd"] is None for c in costs):
+        return {"usd": None, "source": "unknown", "lookups": lookups}
+    return {"usd": math.fsum(c["usd"] for c in costs), "source": last["source"], "lookups": lookups}
+
+
+def send_retried(cfg, body, cap_s, money=None):
+    """client.stream_chat, sent again as client.retry_wait says and never once `money` may send no more.
+
+    Returns (the result of the last try, the cost of all tries, [{"status", "wait_s"}] of the retries). The result's
+    wall_s is the last try's own: earlier tries and waits are not in it.
+    """
+    retries, costs, spent, redactions = [], [], 0.0, 0
+    while True:
+        res = C.stream_chat(cfg.base_url, body, cap_s, cfg.api_key, extra_headers=extra_headers(cfg))
+        costs.append(request_cost(cfg, res))
+        spent += res["wall_s"]
+        wait = C.retry_wait(res["http_status"], len(retries), spent, res["retry_after"])
+        if wait is None or (money is not None and not money.may_send()):
+            break
+        time.sleep(wait)
+        spent += wait
+        retries.append({"status": res["http_status"], "wait_s": wait})
+        redactions += res.get("redactions", 0)
+    if redactions:
+        res["redactions"] = res.get("redactions", 0) + redactions
+    return res, summed_cost(costs), retries
+
+
 def served_provider(router):
     """The name of the provider openrouter_metadata marks as selected, or None."""
     try:
@@ -622,7 +658,7 @@ def add_recorded_costs(cfg, money):
     return 0
 
 
-def build_record(cfg, tcfg, model, task, language, rung, repeat, versions, trusted_table):
+def build_record(cfg, tcfg, model, task, language, rung, repeat, versions, trusted_table, money=None):
     """Make the request for one attempt and assemble the (unsealed) record.
 
     "versions" is the record of the run: the version of the tests, the limits fingerprint, the container version and
@@ -631,9 +667,8 @@ def build_record(cfg, tcfg, model, task, language, rung, repeat, versions, trust
     """
     pr, seed, body, fp = attempt_request(cfg, tcfg, model, language, rung, repeat, versions)
     started = utc_now()
-    res = C.stream_chat(cfg.base_url, body, cfg.cap_s, cfg.api_key, extra_headers=extra_headers(cfg))
+    res, cost, retries = send_retried(cfg, body, cfg.cap_s, money)
     finished = utc_now()
-    cost = request_cost(cfg, res)
     asks = P.is_questions(tcfg)
     if res["error"]:
         ex = {"rule_version": X.EXTRACT_VERSION, "status": "no-code", "branch": ENDPOINT_ERROR, "code": None}
@@ -676,6 +711,8 @@ def build_record(cfg, tcfg, model, task, language, rung, repeat, versions, trust
         record["start"] = pr["start"]
     if asks:
         record.update(task_kind=P.QUESTIONS, code_files=pr["code_files"], forbidden_tool_calls=res["tool_calls"])
+    if retries:
+        record["retries"] = retries
     if "redactions" in res:                 # the server sent the key back, even if what held it was not kept
         record["redactions"] = res["redactions"]
     return record
@@ -689,19 +726,20 @@ def warn_unreasoned(cfg, model, what, served, tokens, text=""):
         print("warning: reasoning asked (effort %s) and none seen: %s" % (asked["effort"], what), flush=True)
 
 
-def warmup(cfg, model, seed):
+def warmup(cfg, model, seed, money=None):
     """Send the warm-up and save its record. Returns (ok, record path, cost)."""
     asked = cfg.reasoning.get(model)
     reasons = asked is not None and asked["effort"] != "none"
     max_tokens = min(WARMUP_REASONING_TOKENS, cfg.model_max_tokens[model]) if reasons else WARMUP_TOKENS
     body = C.build_body(model, WARMUP_PROMPT, max_tokens, seed, cfg.temperature, provider=cfg.pins.get(model),
                         reasoning=asked)
-    res = C.stream_chat(cfg.base_url, body, min(cfg.cap_s, 300), cfg.api_key, extra_headers=extra_headers(cfg))
-    cost = request_cost(cfg, res)
+    res, cost, retries = send_retried(cfg, body, min(cfg.cap_s, 300), money)
     rec = {"kind": "warmup", "harness_version": A.HARNESS_VERSION, "model": model, "started_utc": utc_now(),
            "scored": False, "error": res["error"], "capped": res["capped"], "wall_s": res["wall_s"],
            "ttft_s": res["ttft_s"], "answer_head": res["content"][:80], "timings": res["timings"],
            "usage": res["usage"], "billing": cfg.billing, "cost": cost, "provider": provider_record(cfg, model, res)}
+    if retries:
+        rec["retries"] = retries
     if "redactions" in res:
         rec["redactions"] = res["redactions"]
     rec = A.seal(rec)
@@ -966,7 +1004,7 @@ def run_model(cfg, model, tasks, versions, trusted_table, money):
             return 3
         if first and not cfg.no_warmup:
             first = False
-            ok, wpath, cost = warmup(cfg, model, cfg.seed_base)
+            ok, wpath, cost = warmup(cfg, model, cfg.seed_base, money)
             print("warm-up %s -> %s" % ("ok" if ok else "FAILED", wpath))
             money.add(cost, wpath)
             if money.unknown:           # before the failed warm-up: an unknown cost stops the whole run
@@ -979,7 +1017,7 @@ def run_model(cfg, model, tasks, versions, trusted_table, money):
                 print("%s not sent (cost cap reached)" % aid)
                 continue
         first = False
-        rec = build_record(cfg, tcfg, model, task, language, rung, repeat, versions, trusted_table)
+        rec = build_record(cfg, tcfg, model, task, language, rung, repeat, versions, trusted_table, money)
         A.write_record(rec_path, rec)
         rec = A.load_verified(rec_path)
         print("%s %s extraction=%s/%s wall=%ss ttft=%s" % (aid, rec["outcome"], rec["extraction"]["status"],

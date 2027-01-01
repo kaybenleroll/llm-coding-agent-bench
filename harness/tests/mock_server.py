@@ -103,6 +103,8 @@ class MockServer:
                     data = auth.encode() if echo == "body" else json.dumps(
                         step.get("error_body", {"error": {"message": "boom"}})).encode()
                     self.send_response(step.get("status", 500))
+                    for name, value in step.get("headers", {}).items():
+                        self.send_header(name, value)
                     self.send_header("Content-Length", str(len(data)))
                     self.end_headers()
                     self.wfile.write(data)

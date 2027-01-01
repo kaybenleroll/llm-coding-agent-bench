@@ -1,6 +1,7 @@
 """Relay tests (stdlib unittest, mock server only). Run: python3 -I harness/tests/test_relay.py
 Sockets and ledgers go to .scratch/rt/ (short names: a unix socket path holds at most 107 bytes)."""
 import argparse
+import contextlib
 import hashlib
 import http.client
 import json
@@ -13,6 +14,7 @@ import stat
 import sys
 import threading
 import time
+import types
 import unittest
 from unittest import mock
 
@@ -21,6 +23,7 @@ HARNESS = os.path.dirname(HERE)
 sys.path.insert(0, HARNESS)
 sys.path.insert(0, HERE)
 import prompt as P       # noqa: E402
+import client as C       # noqa: E402
 import relay as RL       # noqa: E402
 import run as R          # noqa: E402
 from mock_server import MockServer   # noqa: E402
@@ -29,6 +32,32 @@ WORK = os.path.join(P.REPO, ".scratch", "rt")
 KEY = "fake/key+not.real=x"       # not a secret, as in test_harness
 ASK = {"model": "agent", "messages": [{"role": "user", "content": "hello"}], "stream": True,
        "stream_options": {"include_usage": True}}
+
+
+def setUpModule():
+    # no test waits for real before a retry
+    unittest.addModuleCleanup(mock.patch.stopall)
+    mock.patch.object(C, "RETRY_WAITS", (0.0, 0.0, 0.0)).start()
+
+
+@contextlib.contextmanager
+def fake_waits():
+    """A wait before a retry returns at once and moves the relay's clock on. Yields the waits asked for."""
+    real, ahead, waits = time.monotonic, [0.0], []
+
+    class Flight(RL._Flight):
+        def __init__(self):
+            super().__init__()
+
+            def wait(seconds):
+                waits.append(seconds)
+                ahead[0] += seconds
+
+            self.stopped.wait = wait
+
+    clock = types.SimpleNamespace(monotonic=lambda: real() + ahead[0])
+    with mock.patch.object(RL, "_Flight", Flight), mock.patch.object(RL, "time", clock):
+        yield waits
 
 
 class UnixConnection(http.client.HTTPConnection):
@@ -889,11 +918,11 @@ class ErrorTests(RelayBase):
                            "type": "exceed_context_size_error"}}
         router = {"error": {"message": "This endpoint's maximum context length is 8 tokens.", "code": 400}}
         self.mock.script = [{"status": 400, "error_body": llama}, {"status": 400, "error_body": router},
-                            {"status": 400}, {"status": 500}]
+                            {"status": 400}, {"status": 404}]
         relay = self.relay(billing="per-request", budget=1.0)
-        self.assertEqual([self.post()[0] for _ in range(4)], [400, 400, 400, 500])
+        self.assertEqual([self.post()[0] for _ in range(4)], [400, 400, 400, 404])
         self.assertEqual([(e["kind"], e["status"]) for e in relay.upstream_errors],
-                         [("context-length", 400), ("context-length", 400), ("http", 400), ("http", 500)])
+                         [("context-length", 400), ("context-length", 400), ("http", 400), ("http", 404)])
         self.assertEqual([(x["usd"], x["cost_source"]) for x in self.lines("end")], [(0.0, "rejected")] * 4)
         self.assertIsNone(relay.money.unknown)
 
@@ -998,6 +1027,86 @@ class ErrorTests(RelayBase):
         self.assertEqual(relay.upstream_errors[0]["kind"], "connection")
         end = self.lines("end")[0]
         self.assertEqual((end["sent"], end["usd"], end["cost_source"]), (False, 0.0, "not-sent"))
+
+
+class RetryTests(RelayBase):
+    def test_a_429_then_a_reply_is_one_request_with_its_retry_in_the_end_line(self):
+        self.mock.script = [{"status": 429}, {"content": "hi", "cost": 0.25}]
+        relay = self.relay(billing="per-request", budget=1.0)
+        status, data = self.post()
+        self.assertEqual((status, joined(events(data))), (200, "hi"))
+        self.assertEqual((len(self.mock.requests), relay.requests, relay.upstream_errors), (2, 1, []))
+        self.assertEqual(self.mock.requests[0], self.mock.requests[1])
+        self.assertEqual([x["event"] for x in self.lines()], ["start", "end"])
+        end, = self.lines("end")
+        self.assertEqual((end["n"], end["upstream_status"], end["retries"], end["usd"], end["error"]),
+                         (1, 200, [{"status": 429, "wait_s": 0.0}], 0.25, None))
+        self.assertEqual(relay.retries, [{"n": 1, "status": 429, "wait_s": 0.0}])
+
+    def test_after_three_retries_the_failure_stands(self):
+        self.mock.script = [{"status": 429}] * 4
+        relay = self.relay(billing="per-request", budget=1.0)
+        with mock.patch.object(C, "RETRY_WAITS", (5.0, 20.0, 60.0)), fake_waits() as waits:
+            self.assertEqual(self.post()[0], 429)
+        self.assertEqual((len(self.mock.requests), waits), (4, [5.0, 20.0, 60.0]))
+        end, = self.lines("end")
+        self.assertEqual([r["wait_s"] for r in end["retries"]], [5.0, 20.0, 60.0])
+        self.assertEqual((end["usd"], end["cost_source"]), (0.0, "rejected"))
+        self.assertEqual([(e["kind"], e["status"]) for e in relay.upstream_errors], [("http", 429)])
+        self.assertTrue(85 <= relay.retry_wait_s() < 95, relay.retry_wait_s())
+
+    def test_a_retry_after_lengthens_the_wait(self):
+        self.mock.script = [{"status": 503, "headers": {"Retry-After": "30"}}, {"content": "ok"}]
+        self.relay()
+        with fake_waits() as waits:
+            self.assertEqual(self.post()[0], 200)
+        self.assertEqual(waits, [30])
+
+    def test_other_failures_are_not_retried(self):
+        self.mock.script = [{"status": 403}, {"reset": True}, {"error_usage": {"prompt_tokens": 1}}]
+        relay = self.relay()
+        self.assertEqual([self.post()[0] for _ in range(3)], [403, 502, 502])
+        self.assertEqual((len(self.mock.requests), relay.retries), (3, []))
+        self.assertEqual([x["retries"] for x in self.lines("end")], [[], [], []])
+        self.assertEqual(relay.retry_wait_s(), 0.0)
+
+    def test_the_budget_is_for_all_the_requests_of_a_run(self):
+        self.mock.script = [{"status": 500}, {"content": "a"}, {"status": 500}]
+        relay = self.relay()
+        with mock.patch.object(C, "RETRY_WAITS", (700.0, 700.0, 700.0)), fake_waits() as waits:
+            self.assertEqual([self.post()[0] for _ in range(2)], [200, 500])
+        self.assertEqual((waits, len(self.mock.requests), len(relay.retries)), ([700.0], 3, 1))
+
+    def test_no_retry_once_the_cap_is_reached(self):
+        self.mock.script = [{"status": 429}]
+        money = R.Money(argparse.Namespace(billing="free", budget_usd=None))
+        relay = self.relay(money=money)
+        with mock.patch.object(money, "may_send", side_effect=[True, False]):
+            self.assertEqual(self.post()[0], 429)
+        self.assertEqual((len(self.mock.requests), relay.retries), (1, []))
+
+    def waiting(self, stop):
+        """A wait of a minute, ended by `stop`: at once, and nothing more is sent."""
+        self.mock.script = [{"status": 429}]
+        relay = self.relay(billing="per-request", budget=1.0)
+        with mock.patch.object(C, "RETRY_WAITS", (60.0, 60.0, 60.0)):
+            conn = self.send()
+            until(lambda: relay._retry_since is not None, "the wait")
+            t0 = time.monotonic()
+            stop(relay, conn)
+            until(lambda: self.lines("end"), "the end line")
+        self.assertLess(time.monotonic() - t0, 3)
+        end, = self.lines("end")
+        self.assertEqual((end["cancelled"], end["retries"], end["upstream_status"], end["usd"]), (True, [], 429, 0.0))
+        self.assertEqual((len(self.mock.requests), relay.retries), (1, []))
+        self.assertIsNone(relay.money.unknown)
+        self.assertLess(relay.retry_wait_s(), 5)
+
+    def test_abort_ends_a_wait(self):
+        self.waiting(lambda relay, conn: relay.abort())
+
+    def test_a_client_that_goes_away_ends_a_wait(self):
+        self.waiting(lambda relay, conn: conn.sock.shutdown(socket.SHUT_RDWR))
 
 
 class CancelTests(RelayBase):

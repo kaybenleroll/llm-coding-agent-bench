@@ -364,6 +364,41 @@ def cut_off(rows):
     return lines
 
 
+def errors_of(rec):
+    """"<kind> <status>" for each upstream error of a void record; a single reply has one, named as the relay would."""
+    if rec.get("kind") == AGENT_KIND:
+        found = [(e["kind"], e["status"]) for e in rec.get("upstream_errors") or []]
+    else:
+        status = (rec.get("error") or {}).get("http_status")
+        found = [("connection" if status is None else "stream" if status == 200 else "http", status)]
+    return ["%s %s" % (kind, status) if status is not None else kind for kind, status in found] or ["no upstream error"]
+
+
+def void_attempts(rows):
+    """The table of the void attempts (endpoint errors) of each row, planner and scout rows too, with their errors by
+    kind and HTTP status and the requests that were retried, warm-ups included. No line if there is neither."""
+    out = []
+    for name in sorted(rows):
+        voids, errors, retried = 0, {}, 0
+        records = [a["rec"] for a in rows[name]["attempts"].values()]
+        try:
+            for rec in records:
+                if rec["outcome"] == R.ENDPOINT_ERROR:
+                    voids += 1
+                    for error in errors_of(rec):
+                        errors[error] = errors.get(error, 0) + 1
+            for rec in records + rows[name]["warmups"]:
+                retries = rec.get("retries") or []      # an agent record numbers the request of each
+                retried += len({r["n"] for r in retries}) if rec.get("kind") == AGENT_KIND else bool(retries)
+        except (KeyError, TypeError, AttributeError):
+            raise ReportError("cannot read the errors or retries of a record of %s" % name) from None
+        if voids or retried:
+            out.append([name, str(voids), ", ".join("%s: %d" % e for e in sorted(errors.items())) or "-", str(retried)])
+    if not out:
+        return []
+    return table("Void attempts", ["model", "void attempts", "errors by kind and HTTP status", "retried requests"], out)
+
+
 def settings_of(a):
     """(field, what it is specific to, value) of the settings behind one attempt."""
     rec, (task, level, language, repeat) = a["rec"], a["cell"]
@@ -538,7 +573,7 @@ def report(label, every):
     questions = questions_section(asked)
     if not models:
         head = "Results: %s" % label + ("" if asked else "   No marked runs.")
-        return "\n".join([head] + machine + cut_off(every) + questions + tail)
+        return "\n".join([head] + machine + cut_off(every) + void_attempts(every) + questions + tail)
     attempts = [a for m in models.values() for a in m["attempts"].values()]
     tasks, levels, languages, repeats = (sorted({a["cell"][i] for a in attempts}) for i in range(4))
     grid = set(itertools.product(tasks, levels, languages, repeats))
@@ -570,6 +605,7 @@ def report(label, every):
     lines += grouped("By language", "language", lambda cell: cell[2], str)
     lines += by_test_group(models)
     lines += cut_off(every)
+    lines += void_attempts(every)
     return "\n".join(lines + questions + tail + starting_code(models, grid))
 
 

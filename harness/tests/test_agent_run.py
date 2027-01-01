@@ -45,6 +45,12 @@ ANSWERS = "1: 4\n2: pot\n3: rooibos, assam\n4: assam\n"
 CONTEXT_ERROR = {"error": {"message": "This model's maximum context length is 10 tokens"}}
 
 
+def setUpModule():
+    # no test waits for real before a retry
+    unittest.addModuleCleanup(mock.patch.stopall)
+    mock.patch.object(C, "RETRY_WAITS", (0.0, 0.0, 0.0)).start()
+
+
 def call(name, **args):
     return {"tool_calls": [{"id": "c-" + name, "name": name, "arguments": args}]}
 
@@ -819,6 +825,33 @@ def says(text, **more):
     return dict({"content": text}, **more)
 
 
+class RetryTests(Base):
+    def test_a_retried_request_is_one_turn_and_is_recorded(self):
+        self.mock.script = [{"status": 429}, {"status": 503}, write(), DONE]
+        self.mock.turns = []
+        self.ran()
+        rec = self.record()
+        self.assertEqual((rec["outcome"], rec["turns"], rec["requests"], rec["upstream_errors"]), ("ok", 2, 2, []))
+        self.assertEqual(rec["retries"], [{"n": 1, "status": 429, "wait_s": 0.0}, {"n": 1, "status": 503, "wait_s": 0.0}])
+        self.assertGreaterEqual(rec["retry_wait_s"], 0)
+        lines = AR.read_ledger(self.path(suffix=".ledger.jsonl"))[0]
+        self.assertEqual([x["event"] for x in lines if x["event"] in ("start", "end")], ["start", "end"] * 2)
+        self.assertEqual([len(x["retries"]) for x in lines if x["event"] == "end"], [2, 0])
+
+    def test_a_run_with_no_retry_says_so(self):
+        self.ran()
+        self.assertEqual(self.record()["retry_wait_s"], 0)
+        self.assertNotIn("retries", self.record())
+
+    def test_only_the_last_failure_voids_the_run(self):
+        self.mock.turns = [{"status": 429}]
+        self.ran()
+        rec = self.record()
+        self.assertEqual((rec["outcome"], rec["requests"], len(rec["retries"])), (R.ENDPOINT_ERROR, 1, 3))
+        self.assertEqual([(e["kind"], e["status"]) for e in rec["upstream_errors"]], [("http", 429)])
+        self.assertEqual(len(self.mock.requests), 4)
+
+
 class RoleBase(Base):
     """Here the mock answers from its script, one reply for each request of whichever role."""
     PLANNER = "p/1"
@@ -933,26 +966,26 @@ class RoleTests(RoleBase):
         self.assertEqual((rec["plan"], rec["planner_record_id"]), ("MY OWN", "planner__m_1__tiny__python__r0__rep1"))
 
     def test_a_void_planner_run_means_the_worker_is_not_run_until_it_is_run_again(self):
-        self.mock.script = [{"status": 500}]
+        self.mock.script = [{"status": 500}] * 4
         out = self.chain()
         self.assertIn("not run (the planner's run is void", out)
         self.assertEqual(self.planner_record()["outcome"], R.ENDPOINT_ERROR)
         self.assertFalse(os.path.exists(self.at("worker__m_1__plan__p_1")))
         self.assertIn("1 not run for want of a plan", self.chain())
-        self.assertEqual((len(self.mock.requests), self.graded), (1, []))
+        self.assertEqual((len(self.mock.requests), self.graded), (4, []))
         self.mock.script = [says("PLAN"), write(), DONE]
         self.chain("--rerun-void")
         self.assertEqual((self.planner_record()["outcome"], self.planned_record()["plan"]), ("ok", "PLAN"))
         self.assertTrue(os.path.exists(self.at("planner__p_1", suffix=".void-1.ledger.jsonl")))
 
     def test_planner_errors_in_a_row_stop_and_an_answering_planner_does_not_hide_a_failing_worker(self):
-        self.mock.script = [{"status": 500}] * 3
+        self.mock.script = [{"status": 500}] * 12
         self.assertIn("3 consecutive", self.chain(repeats=4, status=5))
-        self.assertEqual(len(self.mock.requests), 3)
+        self.assertEqual(len(self.mock.requests), 12)
         self.archive = os.path.join(self.dir, "b")
-        self.mock.script = [says("PLAN"), {"status": 500}] * 3
+        self.mock.script = ([says("PLAN")] + [{"status": 500}] * 4) * 3
         self.assertIn("3 consecutive", self.chain(repeats=4, status=5))
-        self.assertEqual(len(self.mock.requests), 9)
+        self.assertEqual(len(self.mock.requests), 27)
 
     def test_a_capped_planner_leaves_no_plan_and_a_reply_cut_at_the_token_limit_is_one(self):
         self.mock.script = [dict(call("ls", path="."), content="Let me look."), says("unused"), write(), DONE]
@@ -1260,7 +1293,7 @@ class ReasoningTests(RoleBase):
                               script=[says("PLAN", **more), write(**more), dict(DONE, **more)])
                 self.assertEqual([x for x in out.split("\n") if x.startswith("warning: ")],
                                  [asked + aid for aid in warned])
-        out = self.go("--archive", os.path.join(self.dir, "void"), role=(), worker=self.HIGH, script=[{"status": 500}])
+        out = self.go("--archive", os.path.join(self.dir, "void"), role=(), worker=self.HIGH, script=[{"status": 500}] * 4)
         self.assertIn("endpoint-error", out)
         self.assertNotIn("warning: ", out)
 
@@ -2418,7 +2451,7 @@ class TranscriptRunTests(Base):
                   "open(sys.argv[1], 'w').write(str(left.pid))\n")
         self.addCleanup(lambda: os.kill(int(read(holder)), signal.SIGKILL))
         pair = T.open_pair(os.path.join(self.dir, "r0_rep1.json"), C._Redactor(SLASH_KEY), RL._host_scrubber())
-        relay = mock.Mock(**{"lookup_wait_s.return_value": 0.0})
+        relay = mock.Mock(**{"lookup_wait_s.return_value": 0.0, "retry_wait_s.return_value": 0.0})
         events = AR.drive([sys.executable, "-I", "-c", script, holder, SLASH_KEY], "name", *pair, relay, self.dir,
                           {"turns": 1, "wall_s": 60, "disk_mb": 1}, 100)[0]
         os.kill(int(read(holder)), 0)                   # it still holds the pipe
@@ -2434,7 +2467,7 @@ class TranscriptRunTests(Base):
                   "left = subprocess.Popen([sys.executable, '-c', sys.argv[2]])\n"
                   "open(sys.argv[1], 'w').write(str(left.pid))\n")
         pair = T.open_pair(os.path.join(self.dir, "r0_rep1.json"), C._Redactor(None), RL._host_scrubber())
-        relay = mock.Mock(**{"lookup_wait_s.return_value": 0.0})
+        relay = mock.Mock(**{"lookup_wait_s.return_value": 0.0, "retry_wait_s.return_value": 0.0})
         procs, real = [], subprocess.Popen
 
         def popen(*args, **kw):
@@ -2461,7 +2494,7 @@ class TranscriptRunTests(Base):
         """drive() on a command that says it has settled and then stays up; what it returns."""
         script = "import time\nprint('{\"type\": \"agent_settled\"}', flush=True)\ntime.sleep(60)\n"
         pair = T.open_pair(os.path.join(self.dir, "r0_rep1.json"), C._Redactor(None), RL._host_scrubber())
-        relay = mock.Mock(**{"lookup_wait_s.return_value": 0.0})
+        relay = mock.Mock(**{"lookup_wait_s.return_value": 0.0, "retry_wait_s.return_value": 0.0})
         with mock.patch.object(AR, "stop_container", lambda proc, *a: (proc.kill(), proc.wait())):
             return AR.drive([sys.executable, "-I", "-c", script], "name", *pair, relay, self.dir,
                             dict({"turns": 5, "wall_s": 60, "disk_mb": 1}, **limits), 100)
@@ -2477,6 +2510,13 @@ class TranscriptRunTests(Base):
             events, killed, status, seconds, _ = self.settled_then_silent()
         self.assertEqual((events.settled, killed), (True, AR.GRACE_KILL))
         self.assertLess(seconds, 20)
+
+    def test_waits_for_retries_are_left_out_of_the_wall_time_and_its_limit(self):
+        pair = T.open_pair(os.path.join(self.dir, "r0_rep1.json"), C._Redactor(None), RL._host_scrubber())
+        relay = mock.Mock(**{"lookup_wait_s.return_value": 0.0, "retry_wait_s.return_value": 1000.0})
+        _, killed, status, seconds, _ = AR.drive([sys.executable, "-I", "-c", "pass"], "name", *pair, relay, self.dir,
+                                                 {"turns": 5, "wall_s": 0.001, "disk_mb": 1}, 100)
+        self.assertEqual((killed, status, seconds), (None, 0, 0.0))
 
     def test_a_signal_loses_no_line_the_reader_had_not_yet_handed_on(self):
         printed = os.path.join(self.dir, "printed")

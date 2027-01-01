@@ -659,8 +659,8 @@ def drive(command, name, events_t, err_t, relay, work, limits, keep, events=None
     """Runs the agent to its end or to a limit. Returns (events, limit that stopped it or None, exit status, seconds,
     StderrLog.tail() of its last `keep` bytes of stderr).
 
-    The seconds are the harness's own, without the time the agent waited for cost lookups. All of stdout goes to the
-    transcript writer `events_t` and all of stderr to `err_t`, also after a limit or a signal; both are closed here.
+    The seconds are the harness's own, without the time the agent waited for cost lookups and retries.
+    All of stdout goes to the transcript writer `events_t` and all of stderr to `err_t`, also after a limit or a signal; both are closed here.
     """
     events, killed = events or Events(), None
     began = time.monotonic()
@@ -696,7 +696,7 @@ def drive(command, name, events_t, err_t, relay, work, limits, keep, events=None
             now = time.monotonic()
             running = proc.poll() is None
             if not running and ended is None:
-                ended, seconds = now, now - began - relay.lookup_wait_s()
+                ended, seconds = now, now - began - relay.lookup_wait_s() - relay.retry_wait_s()
             if stopper is None:
                 reason = None
                 if running and events.settled:
@@ -704,7 +704,7 @@ def drive(command, name, events_t, err_t, relay, work, limits, keep, events=None
                 if killed is None and events.turns > limits["turns"]:
                     reason = "turns"                    # whether or not the process is still there
                 elif running:
-                    if now - began - relay.lookup_wait_s() >= limits["wall_s"]:
+                    if now - began - relay.lookup_wait_s() - relay.retry_wait_s() >= limits["wall_s"]:
                         reason = "wall"
                     elif now >= next_disk:
                         next_disk = now + DISK_POLL_S
@@ -1035,8 +1035,10 @@ def run_attempt(cfg, tcfg, model, task, language, rung, repeat, versions, truste
     relayed = RL.Role(name=role, model=model, turns=limits["turns"], max_tokens=cfg.model_max_tokens[model], seed=seed,
                       temperature=cfg.temperature, reasoning=cfg.reasoning.get(model))
     name = "coding-agent-run-%d-%s" % (os.getpid(), secrets.token_hex(4))
-    # the container's own end, for a harness that dies: past the wall limit and every cost lookup
-    backstop = int(limits["wall_s"]) + 300 + (90 * limits["requests"] if cfg.billing == "per-request" else 0)
+    # the container's own end, for a harness that dies: past the wall limit, every cost lookup, the retry budget and one
+    # last try of up to the relay's idle limit
+    backstop = (int(limits["wall_s"]) + 300 + (90 * limits["requests"] if cfg.billing == "per-request" else 0)
+                + int(C.RETRY_BUDGET_S + RL.Role.idle_s))
     os.makedirs(cfg.socket_dir, exist_ok=True)
     started = R.utc_now()
     redact, scrub = C._Redactor(cfg.api_key), RL._host_scrubber()
@@ -1056,7 +1058,7 @@ def run_attempt(cfg, tcfg, model, task, language, rung, repeat, versions, truste
                 command, name, events_t, err_t, relay, work, limits, STDERR_TAIL + margin,
                 Events(ROLES[role]["tools"], MAX_ANSWER_TEXT if P.is_questions(tcfg) else MAX_TEXT))
         finished = R.utc_now()
-        lookup_s = relay.lookup_wait_s()
+        lookup_s, retry_s = relay.lookup_wait_s(), relay.retry_wait_s()
     finally:
         events_t.close()
         err_t.close()
@@ -1114,7 +1116,7 @@ def run_attempt(cfg, tcfg, model, task, language, rung, repeat, versions, truste
         "ledger": os.path.basename(ledger) if requests or relay.refusals else None,
         "tokens": tokens, "billing": cfg.billing, "cost": cost,
         "provider": {"pinned": cfg.pins.get(model), "served": served},
-        "wall_s": round(wall_s, 3), "lookup_wait_s": round(lookup_s, 3),
+        "wall_s": round(wall_s, 3), "lookup_wait_s": round(lookup_s, 3), "retry_wait_s": round(retry_s, 3),
         "agent_exit": status, "stderr_tail": stderr,
         "transcript": {kind: {"file": w.name, "cut": w.cut, "dropped_bytes": w.dropped, "late_bytes": w.late}
                        for kind, w in (("events", events_t), ("stderr", err_t))},
@@ -1122,6 +1124,8 @@ def run_attempt(cfg, tcfg, model, task, language, rung, repeat, versions, truste
         "extraction": extraction,
         "code": code, "started_utc": started, "finished_utc": finished,
     }
+    if relay.retries:
+        record["retries"] = relay.retries
     if "start" in pr:                       # tasks with starting code only
         record["start"] = pr["start"]
     if P.is_questions(tcfg):

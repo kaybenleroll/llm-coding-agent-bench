@@ -56,6 +56,15 @@ def have_sandbox():
     return subprocess.run(["podman", "image", "exists", image], capture_output=True).returncode == 0
 
 
+REAL_WAITS = C.RETRY_WAITS
+
+
+def setUpModule():
+    # no test waits for real before a retry
+    unittest.addModuleCleanup(mock.patch.stopall)
+    mock.patch.object(C, "RETRY_WAITS", (0.0, 0.0, 0.0)).start()
+
+
 class PromptTests(unittest.TestCase):
     def test_all_real_specs_all_languages(self):
         tasks = P.load_tasks()
@@ -273,6 +282,43 @@ class ClientTests(unittest.TestCase):
         self.assertLess(r["wall_s"], 6)
 
 
+class RetryPolicyTests(unittest.TestCase):
+    def setUp(self):
+        patch = mock.patch.object(C, "RETRY_WAITS", REAL_WAITS)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def test_the_numbers(self):
+        self.assertEqual((C.RETRY_WAITS, C.RETRY_AFTER_MAX_S, C.RETRY_BUDGET_S), ((5, 20, 60), 60, 600))
+        self.assertEqual([C.retry_wait(429, n, 0) for n in range(4)], [5, 20, 60, None])
+
+    def test_only_429_and_5xx(self):
+        for status in (429, 500, 502, 503, 599):
+            self.assertEqual(C.retry_wait(status, 0, 0), 5, status)
+        for status in (None, 200, 301, 400, 401, 403, 404, 408, 428, 430, 499, 600):
+            self.assertIsNone(C.retry_wait(status, 0, 0), status)
+
+    def test_a_retry_after_only_lengthens_a_wait_and_is_capped(self):
+        self.assertEqual([C.retry_wait(429, n, 0, 30) for n in range(3)], [30, 30, 60])
+        self.assertEqual(C.retry_wait(429, 0, 0, 3600), 60)
+        self.assertEqual(C.retry_wait(429, 0, 0, 0), 5)
+        self.assertEqual([C.retry_after_s(v) for v in ("7", " 12 ", None, "", "1.5", "-1",
+                                                       "Wed, 21 Oct 2015 07:28:00 GMT")], [7, 12] + [None] * 5)
+
+    def test_no_retry_starts_once_the_budget_is_spent(self):
+        self.assertEqual(C.retry_wait(503, 0, 599.9), 5)
+        self.assertIsNone(C.retry_wait(503, 0, 600))
+
+    def test_the_cost_of_a_request_is_the_sum_over_its_tries(self):
+        free = {"usd": 0.0, "source": "rejected", "lookups": 0}
+        paid = {"usd": 0.25, "source": "generation", "lookups": 2}
+        lost = {"usd": None, "source": "unknown", "lookups": 1}
+        self.assertEqual(R.summed_cost([paid]), paid)
+        self.assertEqual(R.summed_cost([free, paid, paid]), {"usd": 0.5, "source": "generation", "lookups": 4})
+        self.assertEqual(R.summed_cost([paid, lost]), {"usd": None, "source": "unknown", "lookups": 3})
+        self.assertEqual(R.summed_cost([lost, paid]), {"usd": None, "source": "unknown", "lookups": 3})
+
+
 class RunBase(unittest.TestCase):
     def setUp(self):
         self.dir = os.path.join(WORK, self.id().split(".")[-1])
@@ -416,16 +462,17 @@ class RunTests(RunBase):
 
     def test_error_record_and_no_retry(self):
         with MockServer() as s:
-            s.script = [{"status": 500}]
+            s.script = [{"status": 500}] * 4
             self.assertEqual(R.main(self.args(s, "--no-warmup")), 0)
             n = len(s.requests)
+            self.assertEqual(n, 4)                 # one request and its retries
             r = self.rec()
             self.assertEqual(r["outcome"], R.ENDPOINT_ERROR)
             self.assertEqual(r["extraction"]["branch"], R.ENDPOINT_ERROR)
             self.assertIn("HTTP 500", r["error"]["message"])
             g = A.load_verified(A.grade_path(A.record_path(self.dir, "mock/model:1", "tiny", "python", 0, 1)))
             self.assertEqual((g["status"], g["reason"]), ("not-graded", R.ENDPOINT_ERROR))
-            self.assertEqual(R.main(self.args(s, "--no-warmup")), 0)       # second run: the error record counts, no retry
+            self.assertEqual(R.main(self.args(s, "--no-warmup")), 0)       # second run: the error record counts
             self.assertEqual(len(s.requests), n)
 
     def test_consecutive_errors_abort(self):
@@ -433,7 +480,7 @@ class RunTests(RunBase):
             s.default = {"status": 500}
             rc = R.main(self.args(s, "--no-warmup", "--rungs", "0,1", "--repeats", "3"))
             self.assertEqual(rc, 5)
-            self.assertEqual(len(s.requests), 3)
+            self.assertEqual(len(s.requests), 12)       # 3 attempts of 4 tries
 
     def test_resume_skips_existing(self):
         with MockServer() as s:
@@ -480,9 +527,9 @@ class RunTests(RunBase):
 
     def test_warmup_failure(self):
         with MockServer() as s:
-            s.script = [{"status": 500}]
+            s.script = [{"status": 500}] * 4
             self.assertEqual(R.main(self.args(s)), 4)
-            self.assertEqual(len(s.requests), 1)
+            self.assertEqual(len(s.requests), 4)
 
     def test_dry_run_no_network(self):
         rc = R.main(["--base-url", "http://127.0.0.1:1/v1", "--billing", "free", "--model", "m", "--tasks", "tiny", "--languages", "python,go",
@@ -1047,24 +1094,24 @@ class SeveralModelsTests(ConfigBase):
 
     def test_a_failed_warm_up_goes_on_to_the_next_model(self):
         with MockServer() as s:
-            s.script = [{"status": 500}]
+            s.script = [{"status": 500}] * 4
             self.assertEqual(self.main(self.two(s))[0], 4)
-            self.assertEqual(len(s.requests), 3)
+            self.assertEqual(len(s.requests), 6)
         self.assertEqual(self.summary("m-one")["exit"], 4)
         self.assertEqual((self.summary("m-two")["exit"], len(self.summary("m-two")["attempted"])), (0, 1))
 
     def test_too_many_errors_go_on_to_the_next_model(self):
         with MockServer() as s:
-            s.script = [{"status": 500}] * 3
+            s.script = [{"status": 500}] * 12
             self.assertEqual(self.main(self.two(s, "--no-warmup", rungs=(0, 1), repeats=2))[0], 5)
-            self.assertEqual(len(s.requests), 7)
+            self.assertEqual(len(s.requests), 16)
         self.assertEqual((self.summary("m-one")["exit"], self.summary("m-one")["errors"]), (5, 3))
         self.assertEqual((self.summary("m-two")["exit"], len(self.summary("m-two")["attempted"])), (0, 4))
 
     def test_the_first_failure_is_the_exit_status(self):
         with MockServer() as s:
             s.default = {"status": 500}
-            s.script = [{"status": 500}, {"content": "OK"}]     # m-one: warm-up fails; m-two: warm-up, then errors
+            s.script = [{"status": 500}] * 4 + [{"content": "OK"}]     # m-one: warm-up fails; m-two: warm-up, then errors
             self.assertEqual(self.main(self.two(s, "--max-consecutive-errors", "1"))[0], 4)
         self.assertEqual(self.summary("m-two")["exit"], 5)
 
@@ -1619,7 +1666,7 @@ class StartingGradeTests(ConfigBase):
             self.assertNotIn("start", self.graded())
             os.rename(A.grade_path(self.path()), A.grade_path(self.path()) + ".aside")
             self.assertIn("grade-only not-graded", self.ran(s))
-            self.assertEqual(len(s.requests), 1)
+            self.assertEqual(len(s.requests), 4)
         self.assertEqual(self.graded()["reason"], "extraction-no-code")     # as it looks to a regrade
         self.assertNotIn("start", self.graded())
 
@@ -1852,7 +1899,7 @@ class QuestionTests(ConfigBase):
             s.script = [{"content": ANSWERS, "tool_calls": [{"name": "bash", "arguments": {"command": "ls"}},
                                                             {"name": "read", "arguments": {}}]}]
             self.assertIn("grade graded fail", self.ran(s))
-            s.script = [{"status": 500}]
+            s.script = [{"status": 500}] * 4
             self.ran(s, "--archive", os.path.join(self.dir, "other"), "--languages", "go")
         self.assertEqual(self.record()["forbidden_tool_calls"], 2)
         grade = self.graded()
@@ -2511,11 +2558,11 @@ class UnknownCostTests(CostBase):
 
     def test_a_rejected_request_costs_nothing_and_the_run_goes_on(self):
         with MockServer() as s:
-            s.script = [{"status": 429}]
+            s.script = [{"status": 429}] * 4
             s.default = {"cost": 0.1}
             rc, _, err = self.main(self.paid(s.base_url, repeats=2))
             self.assertEqual(rc, 0, err)
-            self.assertEqual(len(s.requests), 2)
+            self.assertEqual(len(s.requests), 5)
         self.assertEqual(self.rec()["cost"], {"usd": 0.0, "source": "rejected", "lookups": 0})
 
     def test_a_connect_failure_costs_nothing(self):
@@ -2595,16 +2642,116 @@ class UnknownCostTests(CostBase):
             self.assertEqual(self.main(self.paid(s.base_url))[0], 6)
         self.assertIsNone(self.rec()["cost"]["usd"])
 
-    def test_no_retry_of_a_failed_request(self):
+    def test_a_void_request_costs_what_its_tries_did(self):
         with MockServer() as s:
-            s.script = [{"status": 429}, {"status": 503}, {"error_usage": {"cost": 0.3}}]
+            s.script = [{"status": 429}] * 4 + [{"status": 503}] * 4 + [{"error_usage": {"cost": 0.3}}]
             rc, _, err = self.main(self.paid(s.base_url, "--max-consecutive-errors", "10", repeats=3))
             self.assertEqual(rc, 0, err)
-            self.assertEqual(len(s.requests), 3)
+            self.assertEqual(len(s.requests), 9)
             self.assertTrue(all(r["provider"]["allow_fallbacks"] is False for r in s.requests))
             self.assertEqual(s.gets, [])
         self.assertEqual(self.rec(rep=3)["outcome"], R.ENDPOINT_ERROR)
         self.assertEqual(self.rec(rep=3)["cost"], {"usd": 0.3, "source": "usage", "lookups": 0})
+
+
+class RetryTests(CostBase):
+    """The waits are patched and time.sleep is a stand-in that notes them."""
+
+    def setUp(self):
+        super().setUp()
+        for patch in (mock.patch.object(C, "RETRY_WAITS", REAL_WAITS), mock.patch.object(R.time, "sleep")):
+            self.sleep = patch.start()
+            self.addCleanup(patch.stop)
+
+    def waits(self):
+        return [c.args[0] for c in self.sleep.call_args_list if c.args[0]]
+
+    def test_a_429_then_a_reply_is_one_attempt_with_its_retry_recorded(self):
+        real, times = C.stream_chat, iter((100.0, 1.5))
+
+        def timed(*a, **kw):
+            return dict(real(*a, **kw), wall_s=next(times))
+
+        with MockServer() as s, mock.patch.object(C, "stream_chat", timed):
+            s.script = [{"status": 429}, {"content": "OK"}]
+            self.assertEqual(R.main(self.args(s, "--no-warmup")), 0)
+            self.assertEqual(len(s.requests), 2)
+            self.assertEqual(s.requests[0], s.requests[1])
+        rec = self.rec()
+        self.assertEqual((rec["outcome"], rec["raw_answer"], rec["error"]), ("ok", "OK", None))
+        self.assertEqual(rec["retries"], [{"status": 429, "wait_s": 5.0}])
+        self.assertEqual(rec["wall_s"], 1.5)                # the last try's: not the first's 100 s, nor the wait
+        self.assertEqual(self.waits(), [5.0])
+
+    def test_a_request_is_retried_three_times_and_then_void(self):
+        with MockServer() as s:
+            s.script = [{"status": 429}] * 4
+            self.assertEqual(R.main(self.args(s, "--no-warmup")), 0)
+            self.assertEqual(len(s.requests), 4)
+        rec = self.rec()
+        self.assertEqual((rec["outcome"], rec["error"]["http_status"]), (R.ENDPOINT_ERROR, 429))
+        self.assertEqual([r["wait_s"] for r in rec["retries"]], [5.0, 20.0, 60.0])
+        self.assertEqual(self.waits(), [5.0, 20.0, 60.0])
+
+    def test_a_retry_after_lengthens_the_wait(self):
+        with MockServer() as s:
+            s.script = [{"status": 503, "headers": {"Retry-After": "30"}}, {"content": "OK"}]
+            self.assertEqual(R.main(self.args(s, "--no-warmup")), 0)
+        self.assertEqual(self.rec()["retries"], [{"status": 503, "wait_s": 30}])
+        self.assertEqual(self.waits(), [30])
+
+    def test_other_failures_are_not_retried(self):
+        for step in ({"status": 403}, {"status": 400}, {"reset": True}, {"drop": True, "content": "partial"},
+                     {"error_usage": {"prompt_tokens": 1}}):
+            with self.subTest(step=step), MockServer() as s:
+                shutil.rmtree(self.dir)
+                os.makedirs(self.dir)
+                s.script = [step]
+                self.assertEqual(R.main(self.args(s, "--no-warmup")), 0)
+                self.assertEqual(len(s.requests), 1)
+                self.assertEqual(self.rec()["outcome"], R.ENDPOINT_ERROR)
+                self.assertNotIn("retries", self.rec())
+        self.assertEqual(self.waits(), [])
+
+    def test_no_retry_once_the_budget_is_spent(self):
+        with MockServer() as s, mock.patch.object(C, "RETRY_BUDGET_S", 0.0):
+            s.script = [{"status": 500}]
+            self.assertEqual(R.main(self.args(s, "--no-warmup")), 0)
+            self.assertEqual(len(s.requests), 1)
+        self.assertNotIn("retries", self.rec())
+
+    def test_the_warm_up_is_retried_too(self):
+        with MockServer() as s:
+            s.script = [{"status": 503}, {"content": "OK"}, {"content": "OK"}]
+            self.assertEqual(R.main(self.args(s)), 0)
+            self.assertEqual(len(s.requests), 3)
+        folder = os.path.join(self.dir, "mock_model_1")
+        warm, = [n for n in os.listdir(folder) if n.startswith("warmup-")]
+        self.assertEqual(A.load_verified(os.path.join(folder, warm))["retries"], [{"status": 503, "wait_s": 5.0}])
+        self.assertNotIn("retries", self.rec())
+
+    def test_the_cost_of_the_tries_is_summed_and_an_unknown_one_stops_the_run(self):
+        with MockServer() as s:
+            s.script = [{"status": 429}, {"status": 503}, {"cost": 0.3}]
+            rc, _, err = self.main(self.paid(s.base_url))
+            self.assertEqual(rc, 0, err)
+        self.assertEqual(self.rec()["cost"], {"usd": 0.3, "source": "usage", "lookups": 0})
+        shutil.rmtree(self.dir)
+        os.makedirs(self.dir)
+        with MockServer() as s:
+            s.script = [{"status": 429}, {"content": "OK"}]
+            self.assertEqual(self.main(self.paid(s.base_url))[0], 6)
+        self.assertIsNone(self.rec()["cost"]["usd"])
+
+    def test_nothing_is_sent_again_once_the_cap_is_reached(self):
+        money = mock.Mock(**{"may_send.return_value": False})
+        cfg = mock.Mock(api_key=None, kind="openai", billing="free")
+        with MockServer() as s:
+            s.script = [{"status": 429}]
+            cfg.base_url = s.base_url
+            res, _, retries = R.send_retried(cfg, C.build_body("m", "p", 10, 1), 30, money)
+            self.assertEqual((res["http_status"], retries, len(s.requests)), (429, [], 1))
+        self.assertEqual(self.waits(), [])
 
 
 class OpenRouterTlsTests(TlsBase, CostBase):
@@ -2666,7 +2813,7 @@ class RedactionTests(RunBase):
 
     def test_echo_across_a_cut_leaves_no_part_of_the_key(self):
         # the key starts five characters before the cut: 500 for a body, 300 for a line and an error object
-        for name, step, cut, lead in (("body", {"echo": "body", "status": 500}, 500, ""),
+        for name, step, cut, lead in (("body", {"echo": "body", "status": 401}, 500, ""),
                                       ("error_line", {"echo": "error_line"}, 300, "error: "),
                                       ("error_object", {"echo": "error_object"}, 300, "{'message': '")):
             with self.subTest(name=name):

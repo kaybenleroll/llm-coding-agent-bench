@@ -79,7 +79,7 @@ The folders `tests/T1` to `tests/T4` hold the test files for `recurrence`, `aggr
 
    With a run file: `python3 -I harness/run.py --run-file run.local.json --machine-factor FACTOR`. An endpoint with a key needs a key file, never a command line option.
 
-   The command line says `--rungs`; a rung is a level. One model and one attempt at a time. Nothing is retried: a request that fails is saved as an endpoint error, which is not a failure of the model, and an attempt that already has a record is skipped, so a stopped run can be started again.
+   The command line says `--rungs`; a rung is a level. One model and one attempt at a time. A request answered with HTTP 429 or 500 to 599 is sent again, up to 3 times, and each retry is recorded ([retries](harness/README.md#retries)); a request that still fails, or fails in any other way, is saved as an endpoint error, which is not a failure of the model. An attempt that already has a record is skipped, so a stopped run can be started again.
 
    **A run through OpenRouter** costs money. Make a key with a credit limit (the backstop for what the harness cannot count), put it in the key file `~/.config/llm-coding-agent-bench/keys/openrouter` (mode 600, folder mode 700), copy `harness/run.example.json` to `run.local.json` and set the model, the full provider slug (the copy button on the model's page, or the `tag` field of `GET https://openrouter.ai/api/v1/models/{author}/{slug}/endpoints`) and `budget_usd`. Then look, and run:
 
