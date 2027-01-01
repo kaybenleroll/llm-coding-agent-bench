@@ -74,7 +74,7 @@ A busy machine runs programs more slowly, so the load is checked against a thres
 - `tools/time_machine` reads it before it times, and above the threshold measures nothing (exit 2). `--allow-load` measures all the same. The result holds it as `load_1m`.
 - Marking waits, if the load is above the threshold, for up to 3 minutes for it to fall, so that the run's own builds are not counted. It then marks the program whatever the load is, with a warning if it is still above. The marking holds `load_1m` and `load_wait_s`; the wait is not part of `grade_wall_s`. The [report](#report) lists the attempts marked above the threshold.
 
-To mark an attempt again, on an idle machine move its `.grade.json` out of the way (keep it) and run the same command with `--stop-at 2000-01-01T00:00:00Z`. The stored program is marked, with the same machine factor, and no request is sent to a model. Without that flag the command would also run any attempt that is missing, which may cost money.
+To mark an attempt again, on an idle machine move its `.grade.json` out of the way (keep it) and run the same command with `--stop-at 2000-01-01T00:00:00Z` ([stopping at a time](#stopping-at-a-time)). The stored program is marked, with the same machine factor, and no request is sent to a model; the exit status is 8 if any attempt is missing. Without that flag the command would also run any attempt that is missing, which may cost money.
 
 Under WSL the load average probably does not include what the Windows host is doing (inferred, not checked): make sure that it is idle too.
 
@@ -172,6 +172,19 @@ A request answered with HTTP 429 or 500 to 599 is sent again: such a reply comes
 - Every retry is recorded, as `retries`: a list of `{"status", "wait_s"}` in the record of a single reply or warm-up (absent if there were none). An [agent run](#agent-runs) retries inside one forwarded request, so `turns` and the request cap do not change: the request's `end` line in the ledger holds its `retries`, and the record lists them all, each with its request number `n`, and gives `retry_wait_s`, the time of the waits and of the failed tries before them.
 - Time: `wall_s` of a single reply is that of the last try alone. `wall_s` of an agent run, and its `wall_s` limit, leave out `retry_wait_s`. So the times of a throttled model understate how long it took.
 - Cost: that of a request is the sum over its tries, unknown if any of them is. A reply with a status other than 200 and no usage counts as 0, so a provider that bills one is under-counted.
+
+## Stopping at a time
+
+`run.py` and `agent_run.py` take `--stop-at TIME`, a UTC time as `2027-01-31T18:00:00Z` (`+00:00` does for `Z`; a time without either is refused). It is the way to end a run on time without leaving a request of unknown cost.
+
+- From that time on no warm-up and no attempt is started. In an [agent run](#agent-runs) that goes for each run of a role: of a worker with a plan, neither the planner nor the worker.
+- What has started is finished, its retries and marking included, so the run ends after the time given: by up to the longest attempt and its marking.
+- The marking of [starting programs](#starting-code) before the first attempt is not interrupted.
+- The run goes on through the other attempts: each one missing is reported as `not started (--stop-at reached)`, and each record without a marking is still marked. A void run is not set aside for `--rerun-void`.
+- The exit status is 8 if anything was not started, else as without the flag. A 4, 5 or 6 that the run has earned is given instead.
+- A later run without the flag, or with a later time, does what is left. With a time already past, a run marks what it can and sends no request to a model.
+
+Ctrl-C or a signal is not such a stop: a request under way may then be billed and not counted (`run.py` writes no record of it) or be left with an unknown cost, which [stops a later run](#records-resume-and-cost).
 
 ## Agent runs
 
@@ -343,7 +356,7 @@ The list is kept in the marking, not in the record or its fingerprint, so a wron
 2. Move the `.grade.json` files of the task out of the way. Do not delete them: you may need to put them back.
 3. Run again with the same options. Each record without a marking is marked again from its stored program; the records do not change and no request is sent for them.
 
-This works only while the kernel, the WSL version, the machine factor and the limits file are as they were: otherwise the run is refused as one with [other settings](#records), and the markings must be moved back. A run that still has attempts without a record sends requests for those.
+This works only while the kernel, the WSL version, the machine factor and the limits file are as they were: otherwise the run is refused as one with [other settings](#records), and the markings must be moved back. A run that still has attempts without a record sends requests for those, unless it has a [`--stop-at`](#stopping-at-a-time) time already past.
 
 ## Marking one program by hand
 
@@ -366,7 +379,7 @@ A marking holds the hash of each test's input and expected output. A run that ma
 
 An existing record counts as done, an endpoint error included: [retries](#retries) happen before a record is written, never to one that is there. To try an attempt again, remove its record **and** its `.grade.json`.
 
-Exit codes of `run.py`: 0 done, 2 usage or configuration error, a refusal, a corrupt archive, records made with other settings, test files that do not match the list or the markings, a list of failing tests that is not what the starting program does, 3 the gate command failed, 4 the warm-up request failed, 5 too many endpoint errors in a row, 6 a request was held back because recorded spend had reached the cost cap, or the cost of a request could not be found. If the last request of the matrix is the one that crosses the cap, the run exits 0, so 0 does not by itself mean that spend is within the cap. A warm-up that failed and whose cost is unknown gives 6. With several models, 2 and 3 stop the run, and so does an unknown cost; at the cap nothing more is sent, but the marking still finishes for all models; 4 and 5 end that model only. The exit status is the code that stopped the run, else the first per-model failure.
+Exit codes of `run.py`: 0 done, 2 usage or configuration error, a refusal, a corrupt archive, records made with other settings, test files that do not match the list or the markings, a list of failing tests that is not what the starting program does, 3 the gate command failed, 4 the warm-up request failed, 5 too many endpoint errors in a row, 6 a request was held back because recorded spend had reached the cost cap, or the cost of a request could not be found, 8 an attempt was not started because of [`--stop-at`](#stopping-at-a-time) (a 4, 5 or 6 is given instead). If the last request of the matrix is the one that crosses the cap, the run exits 0, so 0 does not by itself mean that spend is within the cap. A warm-up that failed and whose cost is unknown gives 6. With several models, 2 and 3 stop the run, and so does an unknown cost; at the cap nothing more is sent, but the marking still finishes for all models; 4 and 5 end that model only. The exit status is the code that stopped the run, else the first per-model failure.
 
 ## Report
 

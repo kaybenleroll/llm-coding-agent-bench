@@ -3,6 +3,7 @@ and Pi, talks to the real relay, and the mock server answers as the model. No po
 Run: python3 -I harness/tests/test_agent_run.py     Work goes to .scratch/agent-run-tests/."""
 import base64
 import contextlib
+import datetime
 import errno
 import glob
 import gzip
@@ -1177,6 +1178,61 @@ class PlannerPinTests(RoleBase):
         self.assertIn("a provider pin is only for an openrouter endpoint", out)
         self.assertEqual(self.mock.requests, [])
         self.assertFalse(os.path.exists(self.archive))
+
+
+STOP_AT = "2030-01-01T00:00:00Z"
+PAST = "2000-01-01T00:00:00Z"
+
+
+class StopAtTests(RoleBase):
+    """--stop-at: no run of a role is started from that time on. The clock is a stand-in and nothing waits for it."""
+
+    def clock(self, requests):
+        """The time passes once the fake model has had this many requests."""
+        at = R.utc_time(STOP_AT)
+        return mock.patch.object(R, "utc_clock", lambda: at + datetime.timedelta(
+            seconds=1 if len(self.mock.requests) >= requests else -1))
+
+    def test_the_time_passing_during_a_request_finishes_the_run_and_a_resume_does_the_rest(self):
+        turns = [write(cost=0.25), dict(DONE, cost=0.25)]
+        self.mock.script = [dict(turns[0], delay_before=0.05), turns[1]]
+        argv = ("--budget-usd", "5")
+        with self.clock(1):
+            out = self.ran(*argv, "--stop-at", STOP_AT, status=8, billing="per-request", repeats=2)
+        self.assertIn("r0__rep2 not started (--stop-at reached)", out)
+        self.assertIn("time limit reached (--stop-at)", out)
+        self.assertEqual((self.record()["outcome"], self.record()["cost"]["usd"], len(self.mock.requests)),
+                         ("ok", 0.5, 2))
+        self.assertFalse(os.path.exists(self.path(2)))
+        self.mock.script = list(turns)
+        self.ran(*argv, billing="per-request", repeats=2)
+        self.assertEqual((self.record(2)["cost"]["usd"], len(self.mock.requests)), (0.5, 4))
+
+    def test_the_time_passing_during_the_planner_holds_the_worker_back(self):
+        self.mock.script = [says("PLAN")]
+        with self.clock(1):
+            out = self.chain("--stop-at", STOP_AT, status=8)
+        self.assertIn("worker__m_1__plan__p_1__tiny__python__r0__rep1 not started (--stop-at reached)", out)
+        self.assertEqual(self.planner_record()["outcome"], "ok")
+        self.assertFalse(os.path.exists(self.at("worker__m_1__plan__p_1")))
+        self.mock.script = [write(), DONE]
+        self.chain()
+        self.assertEqual((self.planned_record()["plan"], len(self.mock.requests)), ("PLAN", 3))
+
+    def test_a_past_time_marks_what_is_stored_and_leaves_a_void_run_in_place(self):
+        self.mock.script = [write(), DONE, {"status": 403}]
+        self.ran(repeats=2)
+        self.assertEqual(self.record(2)["outcome"], R.ENDPOINT_ERROR)
+        os.unlink(self.path(suffix=".grade.json"))
+        sent, launched, before = len(self.mock.requests), len(self.launches()), read(self.path(2))
+        out = self.ran("--stop-at", PAST, "--rerun-void", status=8, repeats=2)
+        self.assertIn("r0__rep1 grade-only graded", out)
+        self.assertIn("r0__rep2 not started (--stop-at reached)", out)
+        self.assertEqual((len(self.mock.requests), len(self.launches()), read(self.path(2))), (sent, launched, before))
+        self.assertFalse(os.path.exists(self.path(2, ".void-1.json")))
+        os.unlink(self.path(suffix=".grade.json"))
+        self.ran("--stop-at", PAST)                 # nothing is left out, so not 8
+        self.assertTrue(os.path.exists(self.path(suffix=".grade.json")))
 
 
 def counted(reasoning):

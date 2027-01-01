@@ -81,6 +81,8 @@ The folders `tests/T1` to `tests/T4` hold the test files for `recurrence`, `aggr
 
    The command line says `--rungs`; a rung is a level. One model and one attempt at a time. A request answered with HTTP 429 or 500 to 599 is sent again, up to 3 times, and each retry is recorded ([retries](harness/README.md#retries)); a request that still fails, or fails in any other way, is saved as an endpoint error, which is not a failure of the model. An attempt that already has a record is skipped, so a stopped run can be started again.
 
+   **To stop at a time**, give `--stop-at` with a UTC time, as `--stop-at 2027-01-31T18:00:00Z`: from then on nothing new is started, what has started is finished and marked, and the run exits 8 if attempts are left ([stopping at a time](harness/README.md#stopping-at-a-time)). Ctrl-C during a request can lose track of what it cost.
+
    **A run through OpenRouter** costs money. Make a key with a credit limit (the backstop for what the harness cannot count), put it in the key file `~/.config/llm-coding-agent-bench/keys/openrouter` (mode 600, folder mode 700), copy `harness/run.example.json` to `run.local.json` and set the model, the full provider slug (the copy button on the model's page, or the `tag` field of `GET https://openrouter.ai/api/v1/models/{author}/{slug}/endpoints`) and `budget_usd`. Then look, and run:
 
        python3 -I harness/run.py --run-file run.local.json --machine-factor FACTOR --dry-run

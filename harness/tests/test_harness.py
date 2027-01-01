@@ -2,6 +2,7 @@
 Work files go to .scratch/harness-tests/. The sandbox end-to-end test needs podman and the python image of the
 current container version (containers/build python); it is skipped otherwise."""
 import contextlib
+import datetime
 import functools
 import http.client
 import importlib.machinery
@@ -2824,6 +2825,69 @@ class RetryTests(CostBase):
             res, _, retries = R.send_retried(cfg, C.build_body("m", "p", 10, 1), 30, money)
             self.assertEqual((res["http_status"], retries, len(s.requests)), (429, [], 1))
         self.assertEqual(self.waits(), [])
+
+
+def clock(passed):
+    """In place of run.py's clock: before STOP_AT until `passed()` is true, then after it."""
+    at = R.utc_time(STOP_AT)
+    return mock.patch.object(R, "utc_clock", lambda: at + datetime.timedelta(seconds=1 if passed() else -1))
+
+
+STOP_AT = "2030-01-01T00:00:00Z"
+PAST = "2000-01-01T00:00:00Z"
+
+
+class StopAtTests(CostBase):
+    """--stop-at: nothing new is started from that time on. The clock is a stand-in and nothing waits for it."""
+
+    def test_the_time_passing_during_a_request_finishes_it_and_a_resume_does_the_rest(self):
+        with MockServer() as s:
+            s.default = {"content": "OK", "cost": 0.1, "delay_before": 0.05}
+            argv = self.paid(s.base_url, repeats=3)
+            with clock(lambda: s.requests):             # the time passes once the first request is under way
+                rc, out, err = self.main(argv + ["--stop-at", STOP_AT])
+            self.assertEqual((rc, len(s.requests)), (8, 1), err)
+            self.assertEqual(out.count("not started (--stop-at reached)"), 2, out)
+            self.assertIn("time limit reached (--stop-at)", err)
+            self.assertEqual((self.rec()["outcome"], self.rec()["cost"]["usd"]), ("ok", 0.1))
+            self.assertEqual(self.exit_of(), [8])
+            rc, _, err = self.main(argv)
+            self.assertEqual((rc, len(s.requests)), (0, 3), err)
+        self.assertEqual([r["cost"]["usd"] for r in self.records(prefix="r0_")], [0.1] * 3)
+
+    def test_a_past_time_marks_what_is_stored_and_sends_nothing(self):
+        marked = {"status": "graded", "all_pass": True, "tests": []}
+        with MockServer() as s:
+            s.default = {"content": fence(GOOD), "cost": 0.1}
+            self.assertEqual(self.main(self.paid(s.base_url))[0], 0)
+            sent = len(s.requests)
+            with mock.patch.object(R, "grade_attempt", return_value=marked) as grade:
+                argv = self.paid(s.base_url, "--stop-at", PAST, warm=True, grade=True)
+                rc, out, err = self.main(argv)
+                self.assertEqual((rc, grade.call_count), (0, 1), err)       # nothing was left out, so not 8
+                self.assertIn("grade-only graded", out)
+                os.unlink(A.grade_path(A.record_path(self.dir, "mock/model:1", "tiny", "python", 0, 1)))
+                rc, out, err = self.main(self.paid(s.base_url, "--stop-at", PAST, repeats=2, warm=True, grade=True))
+                self.assertEqual((rc, grade.call_count), (8, 2), err)
+                self.assertIn("grade-only graded", out)
+            self.assertEqual(len(s.requests), sent)             # no attempt, and no warm-up for one
+        self.assertEqual(self.records(prefix="warmup-"), [])
+
+    def test_the_time_passing_during_the_warm_up_holds_the_attempt_back(self):
+        with MockServer() as s:
+            s.default = {"content": "OK", "cost": 0.1}
+            with clock(lambda: s.requests):
+                rc, out, err = self.main(self.paid(s.base_url, "--stop-at", STOP_AT, warm=True))
+            self.assertEqual((rc, len(s.requests)), (8, 1), err)
+        self.assertEqual(self.warm_record()["cost"]["usd"], 0.1)
+        self.assertEqual(self.records(prefix="r0_"), [])
+
+    def test_only_a_utc_time_is_taken(self):
+        self.assertEqual(R.utc_time("2030-01-01T00:00:00+00:00"), R.utc_time(STOP_AT))
+        for value in ("2030-01-01T00:00:00", "2030-01-01T01:00:00+01:00", "soon", ""):
+            with self.subTest(value), MockServer() as s:
+                rc, _, err = self.main(self.args(s, "--stop-at", value))
+                self.assertEqual((rc, err.strip(), s.requests), (2, "usage: bad value for --stop-at", []))
 
 
 class OpenRouterTlsTests(TlsBase, CostBase):

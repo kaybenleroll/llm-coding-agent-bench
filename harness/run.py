@@ -5,7 +5,7 @@
     python3 -I harness/run.py --base-url http://HOST:PORT/v1 --billing free --model NAME \
         --tasks recurrence,graph --languages python,go --rungs 0,1,2 --repeats 3 \
         [--archive DIR] [--gate-cmd CMD] [--max-tokens N] [--temperature T] [--cap-s 1200] [--budget-usd X] [--dry-run]
-        [--tasks-file FILE] [--report-style NAME]
+        [--tasks-file FILE] [--report-style NAME] [--stop-at 2027-01-31T18:00:00Z]
 
 The endpoint comes from the catalogue (endpoints.json) through a run file, or from --base-url. A key is read from a key
 file, never from the command line. One model at a time, one attempt at a time, no concurrency. A request answered with
@@ -25,9 +25,13 @@ to be those the task lists.
 An endpoint that bills per request needs a budget in USD. The cost of every request, warm-ups included, is added to the
 cost already recorded under the archive; at the budget nothing more is sent. A request may overshoot it.
 
+--stop-at TIME (UTC) starts no warm-up or attempt from that time on. One already started is finished, and every
+record without a marking is still marked.
+
 Exit codes: 0 done, 2 usage, configuration, corrupt record, fingerprint or test file mismatch or a wrong list of failing
 tests, 3 gate command failed (clean abort, nothing written for that attempt), 4 warm-up failed, 5 too many consecutive
-endpoint errors, 6 a request held back at the cost cap or the cost of a request not found. If the last request of the matrix crosses the cap, nothing is held back and the run exits 0, so 0
+endpoint errors, 6 a request held back at the cost cap or the cost of a request not found, 8 an attempt not started
+because of --stop-at (a 4, 5 or 6 is given instead). If the last request of the matrix crosses the cap, nothing is held back and the run exits 0, so 0
 does not by itself mean that spend is within the cap; a later run that needs a request exits 6. With several models 2, 3
 and 6 stop the run (at the cap, only the sending stops: records without a grade are still graded); 4 and 5 end that model
 only, and the exit status is the stopping code, else the first of them.
@@ -71,10 +75,30 @@ WARMUP_TOKENS = 16
 WARMUP_REASONING_TOKENS = 2048
 LOAD_WAIT_S = 180   # the longest a marking waits for a busy machine to settle; see load.py
 LOOKUP_DELAYS = (1, 2, 4, 8, 15, 30)   # seconds between the (at most 7) cost lookups of one reply, 60 in all
+STOPPED = 8         # exit status: --stop-at was reached and an attempt was not started
+NOT_STARTED = "not started (--stop-at reached)"
+STOP_NOTE = "time limit reached (--stop-at): not every attempt was started; run again without it, or with a later time"
+
+
+def utc_clock():
+    return datetime.datetime.now(datetime.timezone.utc)
 
 
 def utc_now():
-    return datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="milliseconds")
+    return utc_clock().isoformat(timespec="milliseconds")
+
+
+def utc_time(text):
+    """The time given to --stop-at: ISO 8601 that says it is UTC (Z or +00:00). ValueError otherwise."""
+    when = datetime.datetime.fromisoformat(text[:-1] + "+00:00" if text.endswith("Z") else text)
+    if when.utcoffset() != datetime.timedelta(0):
+        raise ValueError("not a UTC time")
+    return when
+
+
+def past(stop_at):
+    """Whether the time of --stop-at has come: then no warm-up or attempt is started."""
+    return stop_at is not None and utc_clock() >= stop_at
 
 
 def file_stamp():
@@ -807,6 +831,8 @@ def parse_args(argv):
     ap.add_argument("--cap-s", type=float, default=None, help="wall-clock cap per attempt, seconds (default 1200)")
     ap.add_argument("--budget-usd", type=float, default=None,
                     help="cost cap in USD, required when the endpoint bills per request")
+    ap.add_argument("--stop-at", type=utc_time, default=None, metavar="TIME",
+                    help="UTC time, as 2027-01-31T18:00:00Z, from which no warm-up or attempt is started (exit 8)")
     ap.add_argument("--no-warmup", action="store_true")
     ap.add_argument("--gate-cmd", default=None, help="run before each attempt (and the warm-up); non-zero exit aborts the run")
     ap.add_argument("--no-grade", action="store_true")
@@ -930,16 +956,21 @@ def main(argv=None):
         code = add_recorded_costs(cfg, money)
         if code:
             return code
-    failure = 0
+    failure, stopped = 0, False
     for model in cfg.models:
         code = run_model(cfg, model, tasks, versions, trusted_table, money)
         if code in (2, 3) or money.unknown:
             return code
-        if code != 6:               # at the cap the other models still get their grade-only work done
+        if code == STOPPED:
+            stopped = True
+        elif code != 6:             # at the cap the other models still get their grade-only work done
             failure = failure or code
     if money.refused:
         print("cost cap reached: %.6g USD spent of %.6g; nothing more was sent" % (money.spent(), money.cap), file=sys.stderr)
         return 6
+    if stopped:
+        print(STOP_NOTE, file=sys.stderr)
+        return failure or STOPPED
     return failure
 
 
@@ -972,6 +1003,7 @@ def run_model(cfg, model, tasks, versions, trusted_table, money):
     done, skipped, regraded, errors, consecutive = [], [], [], 0, 0
     first = True
     capped_out = False          # a request of this model was not sent because of the cap
+    stopped = False             # an attempt of this model was not started because of --stop-at
 
     def finish(code):
         summ = A.seal({"kind": "run-summary", "harness_version": A.HARNESS_VERSION, "model": model,
@@ -1009,6 +1041,10 @@ def run_model(cfg, model, tasks, versions, trusted_table, money):
             capped_out = True
             print("%s not sent (cost cap reached)" % aid)
             continue
+        if past(cfg.stop_at):
+            stopped = True
+            print("%s %s" % (aid, NOT_STARTED))
+            continue
         if not run_gate(cfg.gate_cmd):
             print("ABORT: gate command failed before %s; nothing written for it" % aid, file=sys.stderr)
             return 3
@@ -1025,6 +1061,10 @@ def run_model(cfg, model, tasks, versions, trusted_table, money):
             if not money.may_send():
                 capped_out = True
                 print("%s not sent (cost cap reached)" % aid)
+                continue
+            if past(cfg.stop_at):           # the warm-up took the run past the time
+                stopped = True
+                print("%s %s" % (aid, NOT_STARTED))
                 continue
         first = False
         rec = build_record(cfg, tcfg, model, task, language, rung, repeat, versions, trusted_table, money)
@@ -1054,7 +1094,7 @@ def run_model(cfg, model, tasks, versions, trusted_table, money):
         if money.unknown:               # after the grade, which needs no request
             unknown_cost(rec_path)
             return finish(6)
-    return finish(6 if capped_out else 0)
+    return finish(6 if capped_out else STOPPED if stopped else 0)
 
 
 def grade_one(cfg, task, tcfg, rec, rec_path, language, rung):

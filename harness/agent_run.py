@@ -4,6 +4,7 @@
     python3 -I harness/agent_run.py --run-file run.local.json [--model NAME] [--rerun-void] [--dry-run]
     python3 -I harness/agent_run.py --base-url http://HOST:PORT/v1 --billing free --model NAME \
         --tasks recurrence --languages python --rungs 0 --repeats 1
+    python3 -I harness/agent_run.py --run-file run.local.json --stop-at 2027-01-31T18:00:00Z
     python3 -I harness/agent_run.py --run-file run.local.json --role planner|scout
     python3 -I harness/agent_run.py --run-file run.local.json --planner NAME
 
@@ -17,6 +18,8 @@ attempt at a time. The agent has no network: its requests go through harness/rel
 request cap and the budget, and writes a ledger beside each record (<record>.ledger.jsonl). Its socket is in a new folder
 under .scratch/ar in the repository, or under --socket-dir.
 
+--stop-at TIME (UTC), as in run.py, starts no planner, worker or scout run from that time on. A started one is finished.
+
 Records go to results-agent/<role>__<model>/<task>/<language>/r<rung>_rep<repeat>.json, and those of a worker with
 a plan to worker__<model>__plan__<planner model>/. An existing record is
 skipped. A run whose outcome is endpoint-error is void: --rerun-void renames its record and ledger to .void-<n> and
@@ -26,8 +29,9 @@ Exit codes: 0 done, 2 usage, configuration, corrupt record or settings mismatch,
 container is still running (or podman cannot say), Pi did not start (no event and no request) or a transcript could not
 be opened (no record written for that attempt; transcript files, possibly header-only, may remain beside it), 5 too many
 consecutive endpoint errors, 6 a request held back at the cost cap or a cost unknown, 7 a transcript write failed
-part-way (the record is kept and says so; the batch stops), and 129, 130 or 143 (128 + the signal) when stopped by
-SIGHUP, SIGINT or SIGTERM: the agent container is stopped on the way out.
+part-way (the record is kept and says so; the batch stops), 8 a run not started because of --stop-at (a 5 or 6 is
+given instead), and 129, 130 or 143 (128 + the signal) when stopped by SIGHUP, SIGINT or SIGTERM: the agent container
+is stopped on the way out.
 """
 import argparse
 import errno
@@ -1337,6 +1341,8 @@ def run_model(cfg, model, tasks, versions, trusted_table, money, tried):
     done, skipped, regraded, unplanned, errors = [], [], [], [], 0
     consecutive = dict.fromkeys(ROLES, 0)       # per role: a planner that answers must not hide a worker that does not
     capped_out = False
+    stopped = False             # a run of this model was not started because of --stop-at
+    held = None                 # why the last attempt() started nothing
 
     def finish(code):
         summ = A.seal({"kind": "run-summary", "harness_version": A.HARNESS_VERSION, "model": model, "role": cfg.role,
@@ -1349,14 +1355,18 @@ def run_model(cfg, model, tasks, versions, trusted_table, money, tried):
         return code
 
     def attempt(cell, role, model, rec_path, aid, rerun, plan_record=None):
-        """Makes, records and marks one run. Returns (record, None), (None, None) if the cost cap holds it back, or
-        (None, the exit code that ends this model)."""
-        nonlocal errors, capped_out
+        """Makes, records and marks one run. Returns (record, None), (None, None) if the cost cap or --stop-at holds it
+        back (`held` then says which), or (None, the exit code that ends this model)."""
+        nonlocal errors, capped_out, stopped, held
         task, language, rung, repeat = cell
         tcfg = tasks[task]
         if not money.may_send():
-            capped_out = True
-            print("%s not sent (cost cap reached)" % aid)
+            capped_out, held = True, "not sent (cost cap reached)"
+            print("%s %s" % (aid, held))
+            return None, None
+        if R.past(cfg.stop_at):             # before a void record or a cut-off ledger is set aside
+            stopped, held = True, R.NOT_STARTED
+            print("%s %s" % (aid, held))
             return None, None
         if not R.run_gate(cfg.gate_cmd):
             print("ABORT: gate command failed before %s; nothing written for it" % aid, file=sys.stderr)
@@ -1463,8 +1473,8 @@ def run_model(cfg, model, tasks, versions, trusted_table, money, tried):
                 plan_record, code = attempt(cell, "planner", cfg.planner, plan_path, plan_aid, void)
                 if code is not None:
                     return code
-                if plan_record is None:         # the cost cap holds the planner back, and so the worker
-                    print("%s not sent (cost cap reached)" % aid)
+                if plan_record is None:         # the planner is held back, and so is the worker
+                    print("%s %s" % (aid, held))
                     continue
                 tried.add(plan_path)
             if plan_record["outcome"] == R.ENDPOINT_ERROR:
@@ -1474,7 +1484,7 @@ def run_model(cfg, model, tasks, versions, trusted_table, money, tried):
         code = attempt(cell, cfg.role, model, rec_path, aid, rerun, plan_record)[1]
         if code is not None:
             return code
-    return finish(6 if capped_out else 0)
+    return finish(6 if capped_out else R.STOPPED if stopped else 0)
 
 
 def parse_args(argv):
@@ -1495,6 +1505,8 @@ def parse_args(argv):
     ap.add_argument("--tasks-file", default=P.TASKS_PATH)
     ap.add_argument("--report-style", default=None)
     ap.add_argument("--no-grade", action="store_true")
+    ap.add_argument("--stop-at", type=R.utc_time, default=None, metavar="TIME",
+                    help="UTC time, as 2027-01-31T18:00:00Z, from which no run of a role is started (exit 8)")
     ap.add_argument("--limits-json", default=R.DEFAULT_LIMITS)
     ap.add_argument("--machine-factor", type=float, default=1.0)
     ap.add_argument("--tests-list", default=None)
@@ -1665,16 +1677,21 @@ def main(argv=None):
         code = add_recorded_costs(cfg, money)
         if code:
             return code
-    failure, tried = 0, set()
+    failure, stopped, tried = 0, False, set()
     for model in cfg.models:
         code = run_model(cfg, model, tasks, versions, trusted_table, money, tried)
         if code in (2, 3, 7) or money.unknown:
             return code
-        if code != 6:
+        if code == R.STOPPED:
+            stopped = True
+        elif code != 6:
             failure = failure or code
     if money.refused:
         print("cost cap reached: %.6g USD spent of %.6g; nothing more was sent" % (money.spent(), money.cap), file=sys.stderr)
         return 6
+    if stopped:
+        print(R.STOP_NOTE, file=sys.stderr)
+        return failure or R.STOPPED
     return failure
 
 
