@@ -370,6 +370,40 @@ class Reasoning(Base):
         self.assertNotIn("Settings differ: extra_body", out)
 
 
+class CutOffs(Base):
+    def test_cut_off_counted_attempts_by_task_and_row(self):
+        length, stop = {"finish_reason": "length"}, {"finish_reason": "stop"}
+        self.attempt("alder", **length)                                     # cut off and passed
+        self.attempt("alder", repeat=2, passed=0, **length)
+        self.attempt("alder", repeat=3, grade="extraction-no-code", **length)
+        self.attempt("alder", repeat=4, **stop)
+        self.attempt("alder", repeat=5, grade=None, **length)               # not counted
+        self.attempt("birch", task="other", **stop)
+        # an agent run: the relay's reason, whatever Pi said
+        self.agent("alder", relay_finish_reason="length", passed=0, finish_reason="stop")
+        self.agent("alder", repeat=2, relay_finish_reason="stop", finish_reason="length")
+        self.agent("birch", finish_reason="length")                         # made before the relay's reason
+        self.agent("alder", "planner", relay_finish_reason="length", grade=None)
+        out = self.report()
+        self.assertEqual(self.section("Cut off at the length limit", out), [
+            "| task | model | cut off (of which failed) |",
+            "| graph | alder | 3 (2) |",
+            "| graph | worker__alder | 1 (1) |",
+            "| graph | worker__birch | 1 (0) [1] |",
+            "| other | birch | 0 (0) |"])
+        self.assertIn("\n[1] 1 counted agent attempts were recorded without the relay's finish reason", out)
+
+    def test_another_effort_or_planner_limit_is_flagged(self):
+        high, low = ({"extra_body": {"reasoning": {"effort": e}}} for e in ("high", "low"))
+        self.attempt("alder", fingerprint=high)
+        self.attempt("birch", fingerprint=low)
+        self.assertIn("\nSettings differ: extra_body (", self.report())
+        plan = {"planner_model": "p"}
+        self.agent("alder", folder="worker__alder__plan__p", fingerprint=plan)
+        self.agent("birch", folder="worker__birch__plan__p", fingerprint=dict(plan, planner_max_tokens=50))
+        self.assertIn("\nSettings differ: planner_max_tokens (alder: 100", self.report().replace("worker__", ""))
+
+
 class CodeQuestions(Base):
     def asked(self, model="alder", role=None, **kw):
         """A single-reply record of a task that asks questions, or with a role an agent record, and its grade."""

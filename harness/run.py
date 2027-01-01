@@ -348,7 +348,7 @@ def attempt_request(cfg, tcfg, model, language, rung, repeat, versions):
     if P.is_questions(tcfg):        # nothing runs, so neither the limits nor the containers are part of the result
         versions = dict(versions, **dict.fromkeys(CONTAINER_FIELDS))
     pr = P.build_prompt(tcfg, rung, language) if tcfg else None
-    body = C.build_body(model, pr["prompt"] if pr else "", cfg.max_tokens, seed, cfg.temperature,
+    body = C.build_body(model, pr["prompt"] if pr else "", cfg.model_max_tokens[model], seed, cfg.temperature,
                         provider=cfg.pins.get(model), reasoning=cfg.reasoning.get(model))
     fp = fingerprint(cfg, model, seed, pr and pr["prompt_sha256"], tcfg and tcfg.get("tests_version"), versions, body)
     return pr, seed, body, fp
@@ -693,7 +693,7 @@ def warmup(cfg, model, seed):
     """Send the warm-up and save its record. Returns (ok, record path, cost)."""
     asked = cfg.reasoning.get(model)
     reasons = asked is not None and asked["effort"] != "none"
-    max_tokens = min(WARMUP_REASONING_TOKENS, cfg.max_tokens) if reasons else WARMUP_TOKENS
+    max_tokens = min(WARMUP_REASONING_TOKENS, cfg.model_max_tokens[model]) if reasons else WARMUP_TOKENS
     body = C.build_body(model, WARMUP_PROMPT, max_tokens, seed, cfg.temperature, provider=cfg.pins.get(model),
                         reasoning=asked)
     res = C.stream_chat(cfg.base_url, body, min(cfg.cap_s, 300), cfg.api_key, extra_headers=extra_headers(cfg))

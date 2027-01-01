@@ -150,12 +150,14 @@ def load_run_file(path):
                 if name == "rungs":
                     check_number(name, item)
                 elif name == "models" and isinstance(item, dict):
-                    _fields(item, ("model", "provider", "reasoning"), "run file model")
+                    _fields(item, ("model", "provider", "reasoning", "max_tokens"), "run file model")
                     _text(item.get("model"), "run file model: model")
                     if "provider" in item:
                         _text(item["provider"], "run file model: provider")
                     if "reasoning" in item:
                         check_reasoning(item["reasoning"])
+                    if "max_tokens" in item:
+                        check_number("max_tokens", item["max_tokens"])
                 else:
                     _text(item, "run file: each of %s" % name)
         else:
@@ -253,7 +255,8 @@ def resolve(args, run_file, catalogue):
     """Fill `args` in place: command line, then run file, then catalogue (endpoint fields only), then default.
 
     Sets base_url, kind, billing, key_name, models, pins ({model: provider slug or None}), reasoning ({model: the
-    "reasoning" object of its entry in the run file, or None}) and every option that the run file may also hold.
+    "reasoning" object of its entry in the run file, or None}), model_max_tokens ({model: the "max_tokens" of its entry,
+    or else the run-wide one}) and every option that the run file may also hold.
     """
     run_file = run_file or {}
     typed = args.base_url is not None           # read now: args.base_url is filled in below
@@ -313,6 +316,9 @@ def resolve(args, run_file, catalogue):
             continue
         for item in value if name == "rungs" else [value]:
             check_number(name, item)
+    # by name, as reasoning: a model's own limit wins over the run-wide one, --max-tokens included
+    args.model_max_tokens = {name: (None if typed else model_entry(run_file, name).get("max_tokens")) or args.max_tokens
+                             for name in args.models}
     if args.billing == "per-request" and args.budget_usd is None and not args.dry_run:
         raise ConfigError("an endpoint that bills per request needs a budget: budget_usd in the run file or --budget-usd")
     if args.budget_usd is not None:

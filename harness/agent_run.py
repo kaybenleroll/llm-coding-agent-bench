@@ -150,14 +150,14 @@ def pi_version():
         return re.search(r"/earendil-works/pi/releases/download/v([\d.]+)/", fh.read()).group(1)
 
 
-def pi_config(cfg):
+def pi_config(cfg, model):
     """(models.json, settings.json) of a run."""
     models = {"providers": {PI_PROVIDER: {
         "baseUrl": "http://127.0.0.1:8080/v1", "api": "openai-completions", "apiKey": "dummy",
         "compat": {"maxTokensField": "max_tokens", "supportsStore": False, "supportsDeveloperRole": False,
                    "supportsReasoningEffort": False},
         "models": [{"id": PI_MODEL, "reasoning": False, "contextWindow": cfg.agent["context_window"],
-                    "maxTokens": cfg.max_tokens}]}}}
+                    "maxTokens": cfg.model_max_tokens[model]}]}}}
     settings = {"compaction": {"enabled": False},
                 "retry": {"enabled": False, "maxRetries": 0, "provider": {"maxRetries": 0}},
                 "cacheWarming": "off", "defaultThinkingLevel": "off"}
@@ -405,7 +405,7 @@ def workspace_files(tcfg, rung, language, task_text):
     return files
 
 
-def prepare_workspace(run_dir, cfg, tcfg, rung, language, pr):
+def prepare_workspace(run_dir, cfg, model, tcfg, rung, language, pr):
     """Fresh work and agent-config folders under run_dir. Returns their paths."""
     remove_tree(run_dir)
     work, config = os.path.join(run_dir, "work"), os.path.join(run_dir, "cfg")
@@ -419,7 +419,7 @@ def prepare_workspace(run_dir, cfg, tcfg, rung, language, pr):
 
     for name, data in workspace_files(tcfg, rung, language, pr["task_text"]).items():
         write(os.path.join(work, name), data)
-    for name, data in zip(("models.json", "settings.json"), pi_config(cfg)):
+    for name, data in zip(("models.json", "settings.json"), pi_config(cfg, model)):
         write(os.path.join(config, name), (json.dumps(data, indent=1) + "\n").encode("utf-8"))
     return work, config
 
@@ -962,15 +962,17 @@ def agent_limits(cfg, role=ROLE):
             "command_s": cfg.agent["command_s"], "disk_mb": cfg.agent["disk_mb"]}
 
 
-def fingerprint(cfg, model, tcfg, language, rung, repeat, versions, role=ROLE, planner=None, planner_reasoning=None):
+def fingerprint(cfg, model, tcfg, language, rung, repeat, versions, role=ROLE, planner=None, planner_reasoning=None,
+                planner_max_tokens=None):
     """What has to be the same for two records to stand side by side. A resume compares it (preflight). Without a
     task (tcfg None) there is no prompt and no test version. What only marking uses is None for a role that is not
     marked, and what only running a program uses for a role that writes none. The prompt of a worker with a plan is
     hashed without it: each plan is in its own record. "extra_body" holds the model's reasoning setting, if it has one,
-    and for a worker with a plan that of the planner record (planner_reasoning), which is not sent."""
+    and for a worker with a plan that of the planner record (planner_reasoning), which is not sent. Likewise
+    "planner_max_tokens", the planner record's limit, is there only if it is not the worker's."""
     limits, graded = agent_limits(cfg, role), ROLES[role]["graded"]
     pr = build_prompt(tcfg, rung, language, limits["command_s"], role) if tcfg else None
-    models, settings = pi_config(cfg)
+    models, settings = pi_config(cfg, model)
     pi = json.dumps([models, settings, pi_command("", role)], sort_keys=True)
     extra = {}
     if cfg.reasoning.get(model):
@@ -978,7 +980,7 @@ def fingerprint(cfg, model, tcfg, language, rung, repeat, versions, role=ROLE, p
     if planner is not None and planner_reasoning:
         extra["planner_reasoning"] = planner_reasoning
     fp = {"url": cfg.base_url.rstrip("/"), "provider": cfg.pins.get(model), "model": model, "role": role,
-          "max_tokens": cfg.max_tokens, "temperature": cfg.temperature, "seed": cfg.seed_base + repeat,
+          "max_tokens": cfg.model_max_tokens[model], "temperature": cfg.temperature, "seed": cfg.seed_base + repeat,
           "extra_body": extra, "cap_s": limits["wall_s"], "turns": limits["turns"], "command_s": limits["command_s"],
           "disk_mb": limits["disk_mb"], "context_window": cfg.agent["context_window"],
           "tools": list(ROLES[role]["tools"]), "pi_settings_sha256": P.sha256_text(pi),
@@ -997,6 +999,8 @@ def fingerprint(cfg, model, tcfg, language, rung, repeat, versions, role=ROLE, p
         fp.update(planner_model=planner, planner_turns=other["turns"], planner_cap_s=other["cap_s"],
                   planner_prompt_sha256=other["prompt_sha256"], planner_template_sha256=other["template_sha256"],
                   plan_template_sha256=P.sha256_file(PLAN_TEMPLATE_PATH))
+        if planner_max_tokens not in (None, fp["max_tokens"]):
+            fp["planner_max_tokens"] = planner_max_tokens
     return fp
 
 
@@ -1023,11 +1027,12 @@ def run_attempt(cfg, tcfg, model, task, language, rung, repeat, versions, truste
     plan, cut = (None, False) if plan_record is None else plan_of(plan_record, C._Redactor(cfg.api_key))
     pr = build_prompt(tcfg, rung, language, limits["command_s"], role, plan)
     fp = fingerprint(cfg, model, tcfg, language, rung, repeat, versions, role, planner,
-                     None if plan_record is None else reasoning_of(plan_record))
+                     None if plan_record is None else reasoning_of(plan_record),
+                     None if plan_record is None else max_tokens_of(plan_record))
     run_dir = os.path.join(cfg.archive, ".work", attempt_id)
-    work, config = prepare_workspace(run_dir, cfg, tcfg, rung, language, pr)
+    work, config = prepare_workspace(run_dir, cfg, model, tcfg, rung, language, pr)
     ledger = ledger_path(rec_path)
-    relayed = RL.Role(name=role, model=model, turns=limits["turns"], max_tokens=cfg.max_tokens, seed=seed,
+    relayed = RL.Role(name=role, model=model, turns=limits["turns"], max_tokens=cfg.model_max_tokens[model], seed=seed,
                       temperature=cfg.temperature, reasoning=cfg.reasoning.get(model))
     name = "coding-agent-run-%d-%s" % (os.getpid(), secrets.token_hex(4))
     # the container's own end, for a harness that dies: past the wall limit and every cost lookup
@@ -1074,7 +1079,8 @@ def run_attempt(cfg, tcfg, model, task, language, rung, repeat, versions, truste
             code, branch = None, R.ENDPOINT_ERROR
         extraction = {"rule_version": X.EXTRACT_VERSION, "status": "ok" if code is not None else "no-code",
                       "branch": branch, "code": code}
-    models, settings = pi_config(cfg)
+    models, settings = pi_config(cfg, model)
+    last_end = requests[-1]["end"] if requests else None
     record = {
         "kind": "agent-attempt", "record_schema": A.AGENT_RECORD_SCHEMA, "harness_version": A.HARNESS_VERSION,
         "attempt_id": attempt_id, "role": role, "role_slug": slug, "model": model, "task": task, "language": language,
@@ -1084,7 +1090,7 @@ def run_attempt(cfg, tcfg, model, task, language, rung, repeat, versions, truste
         "limits": limits, "tools": list(ROLES[role]["tools"]), "extensions": list(EXTENSIONS),
         "pi_version": pi_version(),
         "agent_version": versions["agent_version"],
-        "settings": {"models": models, "settings": settings, "max_tokens": cfg.max_tokens,
+        "settings": {"models": models, "settings": settings, "max_tokens": cfg.model_max_tokens[model],
                      "temperature_sent": cfg.temperature,
                      "thinking_control_sent": bool(cfg.reasoning.get(model))},
         "command": pi_command("", role)[:-1],
@@ -1094,6 +1100,8 @@ def run_attempt(cfg, tcfg, model, task, language, rung, repeat, versions, truste
         "versions": dict(versions, test_version=tcfg.get("tests_version")), "fingerprint": fp,
         "outcome": outcome, "capped": outcome == "capped", "cap_limit": cap_limit,
         "finish_reason": events.stop_reason, "final_calls_tools": events.final_calls_tools,
+        # of the last request's reply, as the relay saw it: unlike finish_reason it is not taken from Pi's events
+        "relay_finish_reason": last_end.get("finish_reason") if last_end else None,
         "error": scrub(events.error_message),
         "turns": min(len(requests), limits["turns"]), "events_turns": events.turns,
         "events_mismatch": events.turns > len(requests) + len(relay.refusals) + 1 or len(requests) > events.turns,
@@ -1187,21 +1195,37 @@ def reasoning_of(rec):
     return rec["fingerprint"]["extra_body"].get("reasoning")
 
 
-def planner_reasoning_of(cfg, task, language, rung, repeat):
-    """The planner's reasoning setting for one worker record: that of the planner's record, and without one that can be
-    read, the setting a new one would be made with. (preflight names a planner record that is corrupt.)"""
+def max_tokens_of(rec):
+    """The output limit in a record's fingerprint."""
+    return rec["fingerprint"]["max_tokens"]
+
+
+def from_planner_record(cfg, of, without, task, language, rung, repeat):
+    """of(the planner's record) for one worker record, and without a record that can be read `without`, the setting a
+    new one would be made with. (preflight names a planner record that is corrupt.)"""
     path = A.record_path(cfg.archive, role_slug(cfg.planner, "planner"), task, language, rung, repeat)
     if os.path.exists(path):
         try:
-            return reasoning_of(A.load_verified(path))
+            return of(A.load_verified(path))
         except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
             pass
-    return cfg.reasoning.get(cfg.planner)
+    return without
 
 
-def differences(cfg, tcfg, old, model, language, rung, repeat, versions, role, planner=None, planner_reasoning=None):
+def planner_reasoning_of(cfg, task, language, rung, repeat):
+    """The planner's reasoning setting for one worker record."""
+    return from_planner_record(cfg, reasoning_of, cfg.reasoning.get(cfg.planner), task, language, rung, repeat)
+
+
+def planner_max_tokens_of(cfg, task, language, rung, repeat):
+    """The planner's output limit for one worker record."""
+    return from_planner_record(cfg, max_tokens_of, cfg.model_max_tokens[cfg.planner], task, language, rung, repeat)
+
+
+def differences(cfg, tcfg, old, model, language, rung, repeat, versions, role, planner=None, planner_reasoning=None,
+                planner_max_tokens=None):
     """The names of the settings in which the fingerprint `old` is not that of this invocation."""
-    where = (language, rung, repeat, versions, role, planner, planner_reasoning)
+    where = (language, rung, repeat, versions, role, planner, planner_reasoning, planner_max_tokens)
     try:
         new = fingerprint(cfg, model, tcfg, *where)
     except (OSError, ValueError, KeyError):         # the prompt can no longer be built, so it is not the same
@@ -1214,7 +1238,10 @@ def differences(cfg, tcfg, old, model, language, rung, repeat, versions, role, p
             new.pop(name, None)
     if role == ROLE and planner is None and "template_sha256" not in old:
         del new["template_sha256"]                  # a worker record made before the roles: its prompt hash stands
-    return {k for k in new if k not in old or old[k] != new[k]}
+    differing = {k for k in new if k not in old or old[k] != new[k]}
+    if "planner_max_tokens" in old and "planner_max_tokens" not in new:     # there only where the limits differ
+        differing.add("planner_max_tokens")
+    return differing
 
 
 # A planner's record may have been made by another invocation, on another endpoint, kernel or WSL version: a worker
@@ -1245,7 +1272,8 @@ def preflight(cfg, tasks, versions):
                 tcfg = P.recorded_start(tasks.get(task), task, cfg.tasks, rec)
                 where = (rec["language"], rec["rung"], rec["repeat"], versions)
                 effort = None if planner is None else planner_reasoning_of(cfg, task, *where[:3])
-                differing = differences(cfg, tcfg, old, model, *where, role, planner, effort) - ignored
+                limit = None if planner is None else planner_max_tokens_of(cfg, task, *where[:3])
+                differing = differences(cfg, tcfg, old, model, *where, role, planner, effort, limit) - ignored
                 if tcfg is None and rec.get("task_kind") == P.QUESTIONS:
                     differing.discard("template_sha256")    # its instructions are of a kind of task no longer known
             except (ValueError, KeyError, TypeError, AttributeError, RecursionError):
@@ -1535,6 +1563,7 @@ def main(argv=None):
             effort = cfg.reasoning.setdefault(cfg.planner, None if typed else own.get("reasoning"))
             if effort and cfg.kind != "openrouter":
                 raise CF.ConfigError("a reasoning setting is only for an openrouter endpoint")
+            cfg.model_max_tokens.setdefault(cfg.planner, (None if typed else own.get("max_tokens")) or cfg.max_tokens)
     except R.UsageError as exc:
         print("usage: %s" % exc, file=sys.stderr)
         return 2

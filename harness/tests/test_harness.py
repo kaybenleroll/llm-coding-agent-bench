@@ -2178,6 +2178,58 @@ class ReasoningTests(CostBase):
                                          asked + A.attempt_id("mock/model:1", "tiny", "python", 0, 1)] if warned else [])
 
 
+class ModelLimitTests(CostBase):
+    """The "max_tokens" of a model's entry: which forms are taken, what is sent and recorded, and resume."""
+
+    def entry_of(self, name, limit):
+        return name if limit is None else {"model": name, "max_tokens": limit}
+
+    def test_a_bad_limit_is_refused_before_anything(self):
+        with MockServer() as s:
+            for value in (0, -1, 1.5, True, "100", None):
+                with self.subTest(value=value):
+                    argv = self.paid(s.base_url, models=(self.entry_of("one", 100) | {"max_tokens": value},), warm=True)
+                    self.assertIn("max_tokens must be a whole number, at least 1", self.refused(s, argv))
+
+    def test_each_model_is_sent_and_recorded_with_its_own_limit(self):
+        models = (self.entry_of("one", 100), "two")
+        for extra, sent in (((), [100, 100, 32768, 32768]), (("--max-tokens", "55"), [100, 100, 55, 55]),
+                            (("--model", "one"), [100, 100])):
+            with self.subTest(extra=extra), MockServer() as s:
+                s.default = {"content": fence(GOOD), "cost": 0.0}
+                shutil.rmtree(self.dir)
+                # a reasoning setting, so that the warm-up takes the limit of its model
+                entries = [dict({"model": m} if isinstance(m, str) else m, reasoning={"effort": "low"}) for m in models]
+                rc, _, err = self.main(self.paid(s.base_url, *extra, models=entries, warm=True))
+                self.assertEqual(rc, 0, err)
+                self.assertEqual([r["max_tokens"] for r in s.requests], [min(n, 2048) if i % 2 == 0 else n
+                                                                          for i, n in enumerate(sent)])
+                (rec,) = self.records("one", "r0")
+                self.assertEqual((rec["settings"]["max_tokens"], rec["fingerprint"]["max_tokens"]), (100, 100))
+
+    def test_a_typed_endpoint_drops_it(self):
+        with MockServer() as s:
+            s.default = {"content": fence(GOOD)}
+            self.catalogue(mock=self.entry(s.base_url))
+            path = self.run_file("mock", models=[self.entry_of("mock/model:1", 100)])
+            rc, _, err = self.main(self.start(path, "--base-url", s.base_url, "--billing", "free"))
+            self.assertEqual(rc, 0, err)
+            self.assertEqual([r["max_tokens"] for r in s.requests], [32768])
+
+    def test_a_resume_compares_the_limit_of_each_model(self):
+        for number, (first, then, status) in enumerate((
+                (None, None, 0), (None, 32768, 0), (100, 100, 0), (None, 100, 2), (100, None, 2))):
+            with self.subTest(first=first, then=then), MockServer() as s:
+                s.default = {"content": fence(GOOD), "cost": 0.0}
+                shutil.rmtree(self.dir, ignore_errors=True)
+                self.assertEqual(self.main(self.paid(s.base_url, models=(self.entry_of("one", first), "two")))[0], 0)
+                sent = len(s.requests)
+                rc, _, err = self.main(self.paid(s.base_url, models=(self.entry_of("one", then), "two")))
+                self.assertEqual((rc, len(s.requests)), (status, sent), err)
+                if status:
+                    self.assertIn("differing: max_tokens)", err)
+
+
 class BudgetTests(CostBase):
     def test_a_per_request_endpoint_needs_a_cap(self):
         with MockServer() as s:

@@ -1265,6 +1265,86 @@ class ReasoningTests(RoleBase):
         self.assertNotIn("warning: ", out)
 
 
+class LimitTests(RoleBase):
+    """The "max_tokens" of a model's entry in the agent runs (worker w/1, planner p/1), and why a reply ended."""
+
+    def go(self, *extra, worker=None, planner=None, role=("--planner", "p/1"), script=None, status=0):
+        """Everything printed by a run whose run file gives these limits."""
+        models = [dict({"model": name}, **({"max_tokens": value} if value else {}))
+                  for name, value in (("w/1", worker), ("p/1", planner))]
+        path = os.path.join(self.dir, "run.local.json")
+        with open(path, "w") as fh:
+            json.dump({"endpoint": "mock", "models": models}, fh)
+        catalogue = {"mock": {"base_url": self.mock.base_url, "billing": "free", "kind": "openai"}}
+        argv = ["--run-file", path, "--model", "w/1", *role, "--tasks", "tiny", "--tasks-file",
+                os.path.join(TINY, "tasks.json"), "--languages", "python", "--rungs", "0", "--repeats", "1",
+                "--archive", self.archive, "--limits-json", os.path.join(TINY, "limits.json")]
+        self.mock.requests.clear()
+        if script is None:
+            script = ([says("PLAN")] if "--planner" in role else []) + [write(), DONE]
+        self.mock.script = list(script)
+        out = io.StringIO()
+        with mock.patch.object(CF, "load_catalogue", lambda: catalogue), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+            code = AR.main(argv + list(extra))
+        self.assertEqual(code, status, out.getvalue())
+        return out.getvalue()
+
+    def sent(self):
+        return [(r["model"], r["max_tokens"]) for r in self.mock.requests]
+
+    def rec(self, slug="worker__w_1__plan__p_1"):
+        return A.load_verified(self.at(slug))
+
+    def test_each_role_has_the_limit_of_its_own_model(self):
+        self.go(worker=200, planner=100)
+        self.assertEqual(self.sent(), [("p/1", 100), ("w/1", 200), ("w/1", 200)])
+        for slug, limit in (("planner__p_1", 100), ("worker__w_1__plan__p_1", 200)):
+            rec = self.rec(slug)
+            self.assertEqual((rec["fingerprint"]["max_tokens"], rec["settings"]["max_tokens"],
+                              rec["settings"]["models"]["providers"]["relay"]["models"][0]["maxTokens"]),
+                             (limit, limit, limit))
+        self.assertEqual(self.rec()["fingerprint"]["planner_max_tokens"], 100)
+        self.assertNotIn("planner_max_tokens", self.rec("planner__p_1")["fingerprint"])
+        self.assertIn("skip (record exists)", self.go(worker=200, planner=100, script=[]))
+
+    def test_unset_or_equal_limits_leave_the_fingerprint_as_it_was(self):
+        self.go()
+        first = self.rec()["fingerprint"]
+        self.assertNotIn("planner_max_tokens", first)
+        self.assertIn("skip (record exists)", self.go(worker=32768, planner=32768, script=[]))
+
+    def test_another_limit_is_refused_also_when_the_planner_record_is_gone(self):
+        for number, (first, then) in enumerate((((None, None), (None, 100)), ((None, 100), (None, None)),
+                                                ((200, 100), (200, 200)))):
+            with self.subTest(first=first, then=then):
+                self.archive = os.path.join(self.dir, str(number))
+                self.go(worker=first[0], planner=first[1])
+                out = self.go(worker=then[0], planner=then[1], status=2, script=[])
+                self.assertIn("max_tokens", out)
+                os.unlink(self.at("planner__p_1"))
+                self.go(worker=first[0], planner=first[1], script=[])       # the worker's record alone still agrees
+                out = self.go(worker=then[0], planner=then[1], status=2, script=[])
+                self.assertIn("planner_max_tokens", out)
+                self.assertEqual(self.mock.requests, [])
+
+    def test_a_planner_outside_the_model_option_keeps_its_own_limit(self):
+        self.go(role=("--role", "planner", "--model", "p/1"), planner=100, script=[says("PLAN")])
+        self.go(planner=100, script=[write(), DONE])
+        self.assertEqual(self.sent(), [("w/1", 32768)] * 2)
+        self.assertEqual(self.rec()["fingerprint"]["planner_max_tokens"], 100)
+
+    def test_why_the_last_reply_ended_is_recorded_from_the_relay(self):
+        self.go(role=(), script=[write(), says("cut", finish="length")])
+        self.assertEqual(self.rec("worker__w_1")["relay_finish_reason"], "length")
+
+    def test_what_pi_reports_does_not_set_the_relays_reason(self):
+        with mock.patch.dict(os.environ, {"FAKE_MODE": "forge"}):
+            self.go(role=(), script=[says("x", finish="length")])
+        rec = self.rec("worker__w_1")
+        self.assertEqual((rec["finish_reason"], rec["relay_finish_reason"]), ("error", "length"))
+
+
 class StartingFilesTests(RoleBase):
     """The files the agent starts with are in the fingerprint."""
 
@@ -1942,7 +2022,7 @@ class SetupTests(unittest.TestCase):
     def test_the_workspace_and_prompt_hold_what_the_marker_uses_and_no_tests(self):
         tasks = P.load_tasks()
         task = tasks["aggregation"]
-        cfg = mock.Mock(agent=CF.agent_settings(None), max_tokens=99)
+        cfg = mock.Mock(agent=CF.agent_settings(None), model_max_tokens={"m/1": 99})
         build = {"go": {"go.mod", "go.sum"}, "rust": {"Cargo.toml", "Cargo.lock"}, "typescript": {"tsconfig.json"}}
         for language, entry in P.load_languages().items():
             with self.subTest(language):
@@ -1951,13 +2031,13 @@ class SetupTests(unittest.TestCase):
                 self.assertIn(AR.BUILD_COMMANDS[language].format(entry_file=entry["entry_file"]), pr["prompt"])
                 self.assertIn(pr["task_text"], pr["prompt"])
                 self.assertNotIn("{", pr["prompt"].split("## Environment")[1].replace("{fence}", ""))
-                work, config = AR.prepare_workspace(os.path.join(folder(self), language), cfg, task, 1, language, pr)
+                work, config = AR.prepare_workspace(os.path.join(folder(self), language), cfg, "m/1", task, 1, language, pr)
                 names = set(os.listdir(work))
                 self.assertEqual(names, {"TASK.md", "examples"} | build.get(language, set()))
                 self.assertEqual(sorted(os.listdir(os.path.join(work, "examples"))),
                                  ["r1_example.in", "r1_example.out"])
                 self.assertEqual(sorted(os.listdir(config)), ["models.json", "settings.json"])
-        models, settings = AR.pi_config(cfg)
+        models, settings = AR.pi_config(cfg, "m/1")
         self.assertEqual(models["providers"]["relay"]["models"][0]["maxTokens"], 99)
         self.assertEqual((settings["retry"]["enabled"], settings["compaction"]["enabled"], settings["cacheWarming"]),
                          (False, False, "off"))
