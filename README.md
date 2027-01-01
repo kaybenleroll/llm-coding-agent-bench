@@ -120,7 +120,7 @@ The folders `tests/T1` to `tests/T4` hold the test files for `recurrence`, `aggr
 
 ## Status
 
-Early. In place: the language containers and the program timing, the harness, the task texts and examples, and the tool that fetches and checks the test files. Also in place: the published limits, the trusted flags and the list of test files. Also in place: the published test archive (test version 1). The final checks of T1 to T4, a run from a fresh copy and a rebuild of test version 1, are done (issue #17). Not yet: publishing the task texts and starting programs of T5 to T8 (issue #112) and their tests as test version 2 (issue #88), a command here that runs all exercises as one suite, and a check that the whole benchmark runs from the published material alone (issue #113).
+Early. In place: the language containers and the program timing, the harness, the task texts and examples, and the tool that fetches and checks the test files. Also in place: the published limits, the trusted flags and the list of test files. Also in place: the published test archive (test version 1). The final checks of T1 to T4, a run from a fresh copy and a rebuild of test version 1, are done (issue #17). Not yet: publishing the task texts and starting programs of T5 to T8 (issue #112) and their hidden tests (issue #88), a command here that runs all exercises as one suite, and a check that the whole benchmark runs from the published material alone (issue #113).
 
 ## Maintainers
 
