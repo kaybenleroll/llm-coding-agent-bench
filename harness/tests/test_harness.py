@@ -2,6 +2,7 @@
 Work files go to .scratch/harness-tests/. The sandbox end-to-end test needs podman and the python image of the
 current container version (containers/build python); it is skipped otherwise."""
 import contextlib
+import datetime
 import functools
 import http.client
 import importlib.machinery
@@ -16,6 +17,7 @@ import ssl
 import subprocess
 import sys
 import time
+import types
 import unittest
 from unittest import mock
 
@@ -28,6 +30,7 @@ import client as C       # noqa: E402
 import config as CF      # noqa: E402
 import extract as X      # noqa: E402
 import limits as L       # noqa: E402
+import load as LOAD      # noqa: E402
 import prompt as P       # noqa: E402
 import run as R          # noqa: E402
 from mock_server import MockServer, make_certs   # noqa: E402
@@ -54,6 +57,16 @@ def have_sandbox():
         return False
     image = "localhost/coding-sandbox-python:" + version.stdout.strip()[:12]
     return subprocess.run(["podman", "image", "exists", image], capture_output=True).returncode == 0
+
+
+REAL_WAITS = C.RETRY_WAITS
+
+
+def setUpModule():
+    # no test waits for real before a retry, or for the machine these tests run on to be idle
+    unittest.addModuleCleanup(mock.patch.stopall)
+    mock.patch.object(C, "RETRY_WAITS", (0.0, 0.0, 0.0)).start()
+    mock.patch.object(LOAD, "load_1m", return_value=0.0).start()
 
 
 class PromptTests(unittest.TestCase):
@@ -273,6 +286,43 @@ class ClientTests(unittest.TestCase):
         self.assertLess(r["wall_s"], 6)
 
 
+class RetryPolicyTests(unittest.TestCase):
+    def setUp(self):
+        patch = mock.patch.object(C, "RETRY_WAITS", REAL_WAITS)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def test_the_numbers(self):
+        self.assertEqual((C.RETRY_WAITS, C.RETRY_AFTER_MAX_S, C.RETRY_BUDGET_S), ((5, 20, 60), 60, 600))
+        self.assertEqual([C.retry_wait(429, n, 0) for n in range(4)], [5, 20, 60, None])
+
+    def test_only_429_and_5xx(self):
+        for status in (429, 500, 502, 503, 599):
+            self.assertEqual(C.retry_wait(status, 0, 0), 5, status)
+        for status in (None, 200, 301, 400, 401, 403, 404, 408, 428, 430, 499, 600):
+            self.assertIsNone(C.retry_wait(status, 0, 0), status)
+
+    def test_a_retry_after_only_lengthens_a_wait_and_is_capped(self):
+        self.assertEqual([C.retry_wait(429, n, 0, 30) for n in range(3)], [30, 30, 60])
+        self.assertEqual(C.retry_wait(429, 0, 0, 3600), 60)
+        self.assertEqual(C.retry_wait(429, 0, 0, 0), 5)
+        self.assertEqual([C.retry_after_s(v) for v in ("7", " 12 ", None, "", "1.5", "-1",
+                                                       "Wed, 21 Oct 2015 07:28:00 GMT")], [7, 12] + [None] * 5)
+
+    def test_no_retry_starts_once_the_budget_is_spent(self):
+        self.assertEqual(C.retry_wait(503, 0, 599.9), 5)
+        self.assertIsNone(C.retry_wait(503, 0, 600))
+
+    def test_the_cost_of_a_request_is_the_sum_over_its_tries(self):
+        free = {"usd": 0.0, "source": "rejected", "lookups": 0}
+        paid = {"usd": 0.25, "source": "generation", "lookups": 2}
+        lost = {"usd": None, "source": "unknown", "lookups": 1}
+        self.assertEqual(R.summed_cost([paid]), paid)
+        self.assertEqual(R.summed_cost([free, paid, paid]), {"usd": 0.5, "source": "generation", "lookups": 4})
+        self.assertEqual(R.summed_cost([paid, lost]), {"usd": None, "source": "unknown", "lookups": 3})
+        self.assertEqual(R.summed_cost([lost, paid]), {"usd": None, "source": "unknown", "lookups": 3})
+
+
 class RunBase(unittest.TestCase):
     def setUp(self):
         self.dir = os.path.join(WORK, self.id().split(".")[-1])
@@ -416,16 +466,17 @@ class RunTests(RunBase):
 
     def test_error_record_and_no_retry(self):
         with MockServer() as s:
-            s.script = [{"status": 500}]
+            s.script = [{"status": 500}] * 4
             self.assertEqual(R.main(self.args(s, "--no-warmup")), 0)
             n = len(s.requests)
+            self.assertEqual(n, 4)                 # one request and its retries
             r = self.rec()
             self.assertEqual(r["outcome"], R.ENDPOINT_ERROR)
             self.assertEqual(r["extraction"]["branch"], R.ENDPOINT_ERROR)
             self.assertIn("HTTP 500", r["error"]["message"])
             g = A.load_verified(A.grade_path(A.record_path(self.dir, "mock/model:1", "tiny", "python", 0, 1)))
             self.assertEqual((g["status"], g["reason"]), ("not-graded", R.ENDPOINT_ERROR))
-            self.assertEqual(R.main(self.args(s, "--no-warmup")), 0)       # second run: the error record counts, no retry
+            self.assertEqual(R.main(self.args(s, "--no-warmup")), 0)       # second run: the error record counts
             self.assertEqual(len(s.requests), n)
 
     def test_consecutive_errors_abort(self):
@@ -433,7 +484,7 @@ class RunTests(RunBase):
             s.default = {"status": 500}
             rc = R.main(self.args(s, "--no-warmup", "--rungs", "0,1", "--repeats", "3"))
             self.assertEqual(rc, 5)
-            self.assertEqual(len(s.requests), 3)
+            self.assertEqual(len(s.requests), 12)       # 3 attempts of 4 tries
 
     def test_resume_skips_existing(self):
         with MockServer() as s:
@@ -480,9 +531,9 @@ class RunTests(RunBase):
 
     def test_warmup_failure(self):
         with MockServer() as s:
-            s.script = [{"status": 500}]
+            s.script = [{"status": 500}] * 4
             self.assertEqual(R.main(self.args(s)), 4)
-            self.assertEqual(len(s.requests), 1)
+            self.assertEqual(len(s.requests), 4)
 
     def test_dry_run_no_network(self):
         rc = R.main(["--base-url", "http://127.0.0.1:1/v1", "--billing", "free", "--model", "m", "--tasks", "tiny", "--languages", "python,go",
@@ -859,6 +910,9 @@ class TimeMachineTests(unittest.TestCase):
         self.tool = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
         with mock.patch.object(sys, "path", list(sys.path)), mock.patch.object(sys, "dont_write_bytecode", True):
             loader.exec_module(self.tool)
+        patch = mock.patch.object(self.tool.LOAD, "load_1m", return_value=0.5)
+        self.load = patch.start()
+        self.addCleanup(patch.stop)
 
     def run_tool(self, *args):
         out, err = io.StringIO(), io.StringIO()
@@ -873,13 +927,28 @@ class TimeMachineTests(unittest.TestCase):
         status, out, err, _ = self.run_tool()
         self.assertEqual(status, 0, err)
         self.assertEqual(json.loads(out), {"result_s": 3.0, "published_s": published,
-                                           "factor": round(3.0 / published, 6)})
+                                           "factor": round(3.0 / published, 6), "load_1m": 0.5})
 
     def test_the_flag_overrides_the_limits_file(self):
         with mock.patch.object(self.tool, "LIMITS_PATH", os.path.join(WORK, "no-such-limits.json")):
             status, out, err, _ = self.run_tool("--published", "2")
         self.assertEqual(status, 0, err)
-        self.assertEqual(json.loads(out), {"result_s": 3.0, "published_s": 2.0, "factor": 1.5})
+        self.assertEqual(json.loads(out), {"result_s": 3.0, "published_s": 2.0, "factor": 1.5, "load_1m": 0.5})
+
+    def test_a_busy_machine_is_not_timed_unless_the_load_is_allowed(self):
+        self.load.return_value = LOAD.LIMIT + 0.01
+        status, out, err, timed = self.run_tool("--published", "2")
+        self.assertEqual((status, out, timed), (2, "", False))
+        self.assertIn("the 1-minute load is 2.01, above 2.0", err)
+        self.assertIn("--allow-load", err)
+        status, out, err, timed = self.run_tool("--published", "2", "--allow-load")
+        self.assertEqual((status, timed, json.loads(out)["load_1m"]), (0, True, 2.01))
+        self.assertIn("warning: the 1-minute load is 2.01", err)
+
+    def test_a_load_at_the_threshold_is_not_busy(self):
+        self.load.return_value = LOAD.LIMIT
+        status, _, err, timed = self.run_tool("--published", "2")
+        self.assertEqual((status, err, timed), (0, "", True))
 
     def test_a_missing_or_unreadable_limits_file_is_an_error(self):
         os.makedirs(WORK, exist_ok=True)
@@ -896,6 +965,57 @@ class TimeMachineTests(unittest.TestCase):
                     status, out, err, timed = self.run_tool()
                 self.assertEqual((status, out, timed), (2, "", False))
                 self.assertIn("cannot read the published result (or give --published)", err)
+
+
+class FakeClock:
+    """In place of the time module: a sleep moves the clock at once."""
+
+    def __init__(self):
+        self.now, self.slept = 100.0, []
+
+    def monotonic(self):
+        return self.now
+
+    def sleep(self, seconds):
+        self.slept.append(seconds)
+        self.now += seconds
+
+
+class LoadTests(unittest.TestCase):
+    """The wait for a busy machine, and what a marking says of it. No load is read and nothing sleeps."""
+
+    def settle(self, loads, wait_s=600):
+        clock = FakeClock()
+        with mock.patch.object(LOAD, "load_1m", side_effect=loads), mock.patch.object(LOAD, "time", clock):
+            return LOAD.settle(wait_s), clock.slept
+
+    def test_an_idle_machine_is_not_waited_for(self):
+        self.assertEqual(self.settle([LOAD.LIMIT]), ((LOAD.LIMIT, 0.0), []))
+
+    def test_the_wait_ends_when_the_load_has_fallen_or_the_time_is_up(self):
+        self.assertEqual(self.settle([3.0, 2.5, 1.5]), ((1.5, 10.0), [5.0, 5.0]))
+        self.assertEqual(self.settle([3.0, 2.9, 2.8, 2.7], wait_s=12), ((2.7, 12.0), [5.0, 5.0, 2.0]))
+
+    def marked(self, loads):
+        """(the grade, what was printed) of a program marked with these loads; nothing is compiled or run."""
+        cfg = types.SimpleNamespace(limits_json=os.path.join(TINY, "limits.json"), machine_factor=1.0,
+                                    sandbox_mem_mb=None, sandbox_cpus=None, compile_timeout_s=60)
+        tcfg = {"tests_dir": os.path.join(TINY, "tests"), "rung_policy": "own"}
+        out = io.StringIO()
+        with mock.patch.object(LOAD, "load_1m", side_effect=loads), mock.patch.object(LOAD, "time", FakeClock()), \
+                mock.patch.object(R.G, "grade_dir", return_value={"all_pass": True}), contextlib.redirect_stdout(out):
+            grade = R.grade_attempt(cfg, "tiny", tcfg, "python", 0, GOOD, os.path.join(WORK, "load-marking"))
+        return grade, out.getvalue()
+
+    def test_a_marking_holds_the_load_and_the_wait_which_is_not_marking_time(self):
+        grade, out = self.marked([2.6, 1.9])
+        self.assertEqual((grade["status"], grade["load_1m"], grade["load_wait_s"], out), ("graded", 1.9, 5.0, ""))
+        self.assertLess(grade["grade_wall_s"], 5)
+
+    def test_a_machine_that_stays_busy_is_marked_all_the_same_with_a_warning(self):
+        grade, out = self.marked([2.5] * 100)
+        self.assertEqual((grade["status"], grade["load_1m"], grade["load_wait_s"]), ("graded", 2.5, R.LOAD_WAIT_S))
+        self.assertIn("warning: marking with a 1-minute load of 2.50, above 2.0", out)
 
 
 class CommittedConfigTests(unittest.TestCase):
@@ -1047,24 +1167,24 @@ class SeveralModelsTests(ConfigBase):
 
     def test_a_failed_warm_up_goes_on_to_the_next_model(self):
         with MockServer() as s:
-            s.script = [{"status": 500}]
+            s.script = [{"status": 500}] * 4
             self.assertEqual(self.main(self.two(s))[0], 4)
-            self.assertEqual(len(s.requests), 3)
+            self.assertEqual(len(s.requests), 6)
         self.assertEqual(self.summary("m-one")["exit"], 4)
         self.assertEqual((self.summary("m-two")["exit"], len(self.summary("m-two")["attempted"])), (0, 1))
 
     def test_too_many_errors_go_on_to_the_next_model(self):
         with MockServer() as s:
-            s.script = [{"status": 500}] * 3
+            s.script = [{"status": 500}] * 12
             self.assertEqual(self.main(self.two(s, "--no-warmup", rungs=(0, 1), repeats=2))[0], 5)
-            self.assertEqual(len(s.requests), 7)
+            self.assertEqual(len(s.requests), 16)
         self.assertEqual((self.summary("m-one")["exit"], self.summary("m-one")["errors"]), (5, 3))
         self.assertEqual((self.summary("m-two")["exit"], len(self.summary("m-two")["attempted"])), (0, 4))
 
     def test_the_first_failure_is_the_exit_status(self):
         with MockServer() as s:
             s.default = {"status": 500}
-            s.script = [{"status": 500}, {"content": "OK"}]     # m-one: warm-up fails; m-two: warm-up, then errors
+            s.script = [{"status": 500}] * 4 + [{"content": "OK"}]     # m-one: warm-up fails; m-two: warm-up, then errors
             self.assertEqual(self.main(self.two(s, "--max-consecutive-errors", "1"))[0], 4)
         self.assertEqual(self.summary("m-two")["exit"], 5)
 
@@ -1530,9 +1650,10 @@ class StartingGradeTests(ConfigBase):
         self.write_limits("tiny", "fix")
         self.write_tasks(self.FAILS)
         self.markings = []
-        patch = mock.patch.object(R.G, "grade_dir", self.grade_dir)
-        patch.start()
-        self.addCleanup(patch.stop)
+        for patch in (mock.patch.object(R.G, "grade_dir", self.grade_dir),
+                      mock.patch.object(R.timing, "require_image")):        # a cached pass asks for the image
+            patch.start()
+            self.addCleanup(patch.stop)
 
     def put(self, name, content):
         with open(os.path.join(self.private, name), "w", encoding="utf-8", newline="") as fh:
@@ -1619,7 +1740,7 @@ class StartingGradeTests(ConfigBase):
             self.assertNotIn("start", self.graded())
             os.rename(A.grade_path(self.path()), A.grade_path(self.path()) + ".aside")
             self.assertIn("grade-only not-graded", self.ran(s))
-            self.assertEqual(len(s.requests), 1)
+            self.assertEqual(len(s.requests), 4)
         self.assertEqual(self.graded()["reason"], "extraction-no-code")     # as it looks to a regrade
         self.assertNotIn("start", self.graded())
 
@@ -1704,6 +1825,151 @@ class StartingGradeTests(ConfigBase):
             rc, _, err = self.main(self.argv(s, "--gate-cmd", "false"))
             self.assertEqual((rc, s.requests, self.markings, os.listdir(self.dir)), (3, [], [], []), err)
         self.assertIn("gate failed before marking a starting program", err)
+
+    def test_the_time_of_the_start_checks_is_printed_once_also_when_the_run_stops_there(self):
+        with MockServer() as s:
+            for extra, status in ((["--model", "m-two"], 0), (["--gate-cmd", "false"], 3)):
+                with self.subTest(extra):
+                    rc, out, err = self.main(self.argv(s, *extra))
+                    self.assertEqual(rc, status, err)
+                    self.assertEqual(len(re.findall(r"^start checks: \d+\.\d s$", out, re.M)), 1, out)
+            self.write_tasks({"python": ["r0_b"]})          # a wrong list
+            rc, out, err = self.main(self.argv(s))
+            self.assertEqual(rc, 2, err)
+            self.assertEqual(out.count("start checks: "), 1, out)
+
+    MARKS = "task fix, python: marking the starting program"
+    CACHED = "task fix, python: starting program: cached pass"
+
+    def cache_entries(self):
+        folder = os.path.join(self.side_dir(), "start-cache")
+        return sorted(os.listdir(folder)) if os.path.isdir(folder) else []
+
+    def with_cache(self, s, *extra, status=0, archive="a"):
+        """(whether the starting program was marked, whether a cached pass was taken) of a run with --start-cache."""
+        rc, out, err = self.main(self.argv(s, "--start-cache", os.path.join(self.side_dir(), "start-cache"), "--archive",
+                                           os.path.join(self.dir, archive), *extra))
+        self.assertEqual(rc, status, err)
+        self.assertEqual(out.count("start checks: "), 1, out)
+        return self.MARKS in out.splitlines(), self.CACHED in out.splitlines()
+
+    def test_a_passed_check_is_not_made_again_nor_the_gate_or_the_load_asked_about_it(self):
+        with MockServer() as s:
+            s.default = {"content": fence(self.FULLY)}
+            self.assertEqual(self.with_cache(s), (True, False))
+            self.assertEqual(len(self.cache_entries()), 1)
+            self.markings.clear()
+            with mock.patch.object(LOAD, "settle", side_effect=AssertionError("the load was waited for")):
+                self.assertEqual(self.with_cache(s, "--gate-cmd", "false"), (False, True))      # a resume: nothing to do
+            self.assertEqual(self.markings, [])
+            with mock.patch.object(LOAD, "load_1m", return_value=9.0), mock.patch.object(R, "LOAD_WAIT_S", 0):
+                self.assertEqual(self.with_cache(s, archive="b"), (False, True))        # the load is no part of the key
+        self.assertEqual(len(self.cache_entries()), 1)
+
+    def test_a_cached_pass_without_the_image_is_refused_before_anything_is_sent(self):
+        with MockServer() as s:
+            s.default = {"content": fence(self.FULLY)}
+            self.with_cache(s)
+            sent = len(s.requests)
+            with mock.patch.object(R.timing, "require_image", side_effect=R.timing.MeasureError("no image")):
+                rc, out, err = self.main(self.argv(s, "--start-cache", os.path.join(self.side_dir(), "start-cache"),
+                                                   "--archive", os.path.join(self.dir, "b")))
+            self.assertEqual((rc, len(s.requests)), (2, sent), err)
+        self.assertIn("task fix, python: the starting program cannot be marked: no image", err)
+        self.assertNotIn(self.CACHED, out)
+
+    def test_a_change_to_anything_that_decides_the_check_marks_the_program_again(self):
+        def changed_file(name, edit):
+            path = os.path.join(self.private, name)
+            with open(path, "rb") as fh:
+                before = fh.read()
+
+            @contextlib.contextmanager
+            def change():
+                with open(path, "wb") as fh:
+                    fh.write(edit(before))
+                try:
+                    yield
+                finally:
+                    with open(path, "wb") as fh:
+                        fh.write(before)
+            return change()
+
+        def same():
+            return contextlib.nullcontext()
+
+        host = R.host_versions()
+        cases = [
+            ("program", changed_file("start.py", lambda b: b + b"# more\n"), []),
+            ("test input", changed_file(os.path.join("tests", "r0_a.in"), lambda b: b + b"\n"), []),
+            ("expected output", changed_file(os.path.join("tests", "r0_b.out"), lambda b: b + b"\n"), []),
+            ("limits", changed_file("limits.json", lambda b: b.replace(b"5.0", b"6.0")), []),
+            ("machine factor", same(), ["--machine-factor", "2"]),
+            ("memory", same(), ["--sandbox-mem-mb", "2000"]),
+            ("processors", same(), ["--sandbox-cpus", "2"]),
+            ("compile timeout", same(), ["--compile-timeout-s", "60"]),
+            ("container version", mock.patch.object(R.timing, "container_version", return_value="0" * 64), []),
+            ("kernel", mock.patch.object(R, "host_versions", return_value=dict(host, kernel="9.9-other")), []),
+            ("WSL version", mock.patch.object(R, "host_versions", return_value=dict(host, wsl_version="9.9.9")), []),
+            ("harness code", mock.patch.object(R, "harness_hashes", return_value={"grade.py": "0" * 64}), []),
+        ]
+        with MockServer() as s:
+            s.default = {"content": fence(self.FULLY)}
+            self.ran(s, "--no-grade", "--start-cache", os.path.join(self.side_dir(), "start-cache"), "--archive",
+                     os.path.join(self.dir, "unmarked"))
+            self.assertEqual(self.cache_entries(), [])                  # nothing is checked, so nothing is kept
+            self.assertEqual(self.with_cache(s), (True, False))
+            for number, (label, change, extra) in enumerate(cases):
+                with self.subTest(label):
+                    with change:
+                        self.assertEqual(self.with_cache(s, *extra, archive=str(number)), (True, False))
+            self.assertEqual(self.with_cache(s, archive="again"), (False, True))
+        self.assertEqual(len(self.cache_entries()), len(cases) + 1)
+
+    def test_a_changed_list_of_failing_tests_is_checked_and_a_failed_check_is_not_kept(self):
+        with MockServer() as s:
+            s.default = {"content": fence(self.FULLY)}
+            self.with_cache(s)
+            kept = self.cache_entries()
+            self.write_tasks({"python": ["r0_a"]})          # as good at level 0, but another list: checked again
+            self.assertEqual(self.with_cache(s), (True, False))
+            kept = self.cache_entries()
+            self.assertEqual(len(kept), 2)
+            self.write_tasks({"python": ["r0_b"]})          # wrong
+            for _ in range(2):
+                self.assertEqual(self.with_cache(s, status=2), (True, False))
+            self.assertEqual(self.cache_entries(), kept)
+            self.write_tasks(self.FAILS)
+            self.write_limits("tiny")                       # none for "fix": it cannot be marked
+            self.assertEqual(self.with_cache(s, status=2, archive="b"), (True, False))
+        self.assertEqual(self.cache_entries(), kept)
+
+    def test_the_cache_is_left_alone_when_bypassed_or_the_wsl_version_is_unknown(self):
+        unknown = dict(R.host_versions(), wsl_version="unknown")
+        with MockServer() as s:
+            s.default = {"content": fence(self.FULLY)}
+            for _ in range(2):
+                self.assertEqual(self.with_cache(s, "--no-start-cache"), (True, False))
+                with mock.patch.object(R, "host_versions", return_value=unknown):
+                    self.assertEqual(self.with_cache(s, archive="b"), (True, False))
+            self.assertEqual(self.cache_entries(), [])
+            self.with_cache(s)
+            self.assertEqual(self.with_cache(s, "--no-start-cache"), (True, False))
+
+    def test_a_damaged_entry_is_marked_again_and_a_cache_that_cannot_be_written_does_not_stop_the_run(self):
+        with MockServer() as s:
+            s.default = {"content": fence(self.FULLY)}
+            self.with_cache(s)
+            entry = os.path.join(self.side_dir(), "start-cache", self.cache_entries()[0])
+            for damage in (b"{", b"[]", b"{}"):
+                with self.subTest(damage):
+                    with open(entry, "wb") as fh:
+                        fh.write(damage)
+                    self.assertEqual(self.with_cache(s), (True, False))
+                    self.assertEqual(self.with_cache(s), (False, True))
+            rc, _, err = self.main(self.argv(s, "--start-cache", entry))        # a file, not a folder
+        self.assertEqual(rc, 0, err)
+        self.assertIn("warning: the starting-program cache cannot be written", err)
 
     def resume(self, s, status, *extra):
         sent = len(s.requests)
@@ -1840,7 +2106,7 @@ class QuestionTests(ConfigBase):
             s.script = [{"content": ANSWERS, "tool_calls": [{"name": "bash", "arguments": {"command": "ls"}},
                                                             {"name": "read", "arguments": {}}]}]
             self.assertIn("grade graded fail", self.ran(s))
-            s.script = [{"status": 500}]
+            s.script = [{"status": 500}] * 4
             self.ran(s, "--archive", os.path.join(self.dir, "other"), "--languages", "go")
         self.assertEqual(self.record()["forbidden_tool_calls"], 2)
         grade = self.graded()
@@ -2166,6 +2432,58 @@ class ReasoningTests(CostBase):
                                          asked + A.attempt_id("mock/model:1", "tiny", "python", 0, 1)] if warned else [])
 
 
+class ModelLimitTests(CostBase):
+    """The "max_tokens" of a model's entry: which forms are taken, what is sent and recorded, and resume."""
+
+    def entry_of(self, name, limit):
+        return name if limit is None else {"model": name, "max_tokens": limit}
+
+    def test_a_bad_limit_is_refused_before_anything(self):
+        with MockServer() as s:
+            for value in (0, -1, 1.5, True, "100", None):
+                with self.subTest(value=value):
+                    argv = self.paid(s.base_url, models=(self.entry_of("one", 100) | {"max_tokens": value},), warm=True)
+                    self.assertIn("max_tokens must be a whole number, at least 1", self.refused(s, argv))
+
+    def test_each_model_is_sent_and_recorded_with_its_own_limit(self):
+        models = (self.entry_of("one", 100), "two")
+        for extra, sent in (((), [100, 100, 32768, 32768]), (("--max-tokens", "55"), [100, 100, 55, 55]),
+                            (("--model", "one"), [100, 100])):
+            with self.subTest(extra=extra), MockServer() as s:
+                s.default = {"content": fence(GOOD), "cost": 0.0}
+                shutil.rmtree(self.dir)
+                # a reasoning setting, so that the warm-up takes the limit of its model
+                entries = [dict({"model": m} if isinstance(m, str) else m, reasoning={"effort": "low"}) for m in models]
+                rc, _, err = self.main(self.paid(s.base_url, *extra, models=entries, warm=True))
+                self.assertEqual(rc, 0, err)
+                self.assertEqual([r["max_tokens"] for r in s.requests], [min(n, 2048) if i % 2 == 0 else n
+                                                                          for i, n in enumerate(sent)])
+                (rec,) = self.records("one", "r0")
+                self.assertEqual((rec["settings"]["max_tokens"], rec["fingerprint"]["max_tokens"]), (100, 100))
+
+    def test_a_typed_endpoint_drops_it(self):
+        with MockServer() as s:
+            s.default = {"content": fence(GOOD)}
+            self.catalogue(mock=self.entry(s.base_url))
+            path = self.run_file("mock", models=[self.entry_of("mock/model:1", 100)])
+            rc, _, err = self.main(self.start(path, "--base-url", s.base_url, "--billing", "free"))
+            self.assertEqual(rc, 0, err)
+            self.assertEqual([r["max_tokens"] for r in s.requests], [32768])
+
+    def test_a_resume_compares_the_limit_of_each_model(self):
+        for number, (first, then, status) in enumerate((
+                (None, None, 0), (None, 32768, 0), (100, 100, 0), (None, 100, 2), (100, None, 2))):
+            with self.subTest(first=first, then=then), MockServer() as s:
+                s.default = {"content": fence(GOOD), "cost": 0.0}
+                shutil.rmtree(self.dir, ignore_errors=True)
+                self.assertEqual(self.main(self.paid(s.base_url, models=(self.entry_of("one", first), "two")))[0], 0)
+                sent = len(s.requests)
+                rc, _, err = self.main(self.paid(s.base_url, models=(self.entry_of("one", then), "two")))
+                self.assertEqual((rc, len(s.requests)), (status, sent), err)
+                if status:
+                    self.assertIn("differing: max_tokens)", err)
+
+
 class BudgetTests(CostBase):
     def test_a_per_request_endpoint_needs_a_cap(self):
         with MockServer() as s:
@@ -2447,11 +2765,11 @@ class UnknownCostTests(CostBase):
 
     def test_a_rejected_request_costs_nothing_and_the_run_goes_on(self):
         with MockServer() as s:
-            s.script = [{"status": 429}]
+            s.script = [{"status": 429}] * 4
             s.default = {"cost": 0.1}
             rc, _, err = self.main(self.paid(s.base_url, repeats=2))
             self.assertEqual(rc, 0, err)
-            self.assertEqual(len(s.requests), 2)
+            self.assertEqual(len(s.requests), 5)
         self.assertEqual(self.rec()["cost"], {"usd": 0.0, "source": "rejected", "lookups": 0})
 
     def test_a_connect_failure_costs_nothing(self):
@@ -2531,16 +2849,179 @@ class UnknownCostTests(CostBase):
             self.assertEqual(self.main(self.paid(s.base_url))[0], 6)
         self.assertIsNone(self.rec()["cost"]["usd"])
 
-    def test_no_retry_of_a_failed_request(self):
+    def test_a_void_request_costs_what_its_tries_did(self):
         with MockServer() as s:
-            s.script = [{"status": 429}, {"status": 503}, {"error_usage": {"cost": 0.3}}]
+            s.script = [{"status": 429}] * 4 + [{"status": 503}] * 4 + [{"error_usage": {"cost": 0.3}}]
             rc, _, err = self.main(self.paid(s.base_url, "--max-consecutive-errors", "10", repeats=3))
             self.assertEqual(rc, 0, err)
-            self.assertEqual(len(s.requests), 3)
+            self.assertEqual(len(s.requests), 9)
             self.assertTrue(all(r["provider"]["allow_fallbacks"] is False for r in s.requests))
             self.assertEqual(s.gets, [])
         self.assertEqual(self.rec(rep=3)["outcome"], R.ENDPOINT_ERROR)
         self.assertEqual(self.rec(rep=3)["cost"], {"usd": 0.3, "source": "usage", "lookups": 0})
+
+
+class RetryTests(CostBase):
+    """The waits are patched and time.sleep is a stand-in that notes them."""
+
+    def setUp(self):
+        super().setUp()
+        for patch in (mock.patch.object(C, "RETRY_WAITS", REAL_WAITS), mock.patch.object(R.time, "sleep")):
+            self.sleep = patch.start()
+            self.addCleanup(patch.stop)
+
+    def waits(self):
+        return [c.args[0] for c in self.sleep.call_args_list if c.args[0]]
+
+    def test_a_429_then_a_reply_is_one_attempt_with_its_retry_recorded(self):
+        real, times = C.stream_chat, iter((100.0, 1.5))
+
+        def timed(*a, **kw):
+            return dict(real(*a, **kw), wall_s=next(times))
+
+        with MockServer() as s, mock.patch.object(C, "stream_chat", timed):
+            s.script = [{"status": 429}, {"content": "OK"}]
+            self.assertEqual(R.main(self.args(s, "--no-warmup")), 0)
+            self.assertEqual(len(s.requests), 2)
+            self.assertEqual(s.requests[0], s.requests[1])
+        rec = self.rec()
+        self.assertEqual((rec["outcome"], rec["raw_answer"], rec["error"]), ("ok", "OK", None))
+        self.assertEqual(rec["retries"], [{"status": 429, "wait_s": 5.0}])
+        self.assertEqual(rec["wall_s"], 1.5)                # the last try's: not the first's 100 s, nor the wait
+        self.assertEqual(self.waits(), [5.0])
+
+    def test_a_request_is_retried_three_times_and_then_void(self):
+        with MockServer() as s:
+            s.script = [{"status": 429}] * 4
+            self.assertEqual(R.main(self.args(s, "--no-warmup")), 0)
+            self.assertEqual(len(s.requests), 4)
+        rec = self.rec()
+        self.assertEqual((rec["outcome"], rec["error"]["http_status"]), (R.ENDPOINT_ERROR, 429))
+        self.assertEqual([r["wait_s"] for r in rec["retries"]], [5.0, 20.0, 60.0])
+        self.assertEqual(self.waits(), [5.0, 20.0, 60.0])
+
+    def test_a_retry_after_lengthens_the_wait(self):
+        with MockServer() as s:
+            s.script = [{"status": 503, "headers": {"Retry-After": "30"}}, {"content": "OK"}]
+            self.assertEqual(R.main(self.args(s, "--no-warmup")), 0)
+        self.assertEqual(self.rec()["retries"], [{"status": 503, "wait_s": 30}])
+        self.assertEqual(self.waits(), [30])
+
+    def test_other_failures_are_not_retried(self):
+        for step in ({"status": 403}, {"status": 400}, {"reset": True}, {"drop": True, "content": "partial"},
+                     {"error_usage": {"prompt_tokens": 1}}):
+            with self.subTest(step=step), MockServer() as s:
+                shutil.rmtree(self.dir)
+                os.makedirs(self.dir)
+                s.script = [step]
+                self.assertEqual(R.main(self.args(s, "--no-warmup")), 0)
+                self.assertEqual(len(s.requests), 1)
+                self.assertEqual(self.rec()["outcome"], R.ENDPOINT_ERROR)
+                self.assertNotIn("retries", self.rec())
+        self.assertEqual(self.waits(), [])
+
+    def test_no_retry_once_the_budget_is_spent(self):
+        with MockServer() as s, mock.patch.object(C, "RETRY_BUDGET_S", 0.0):
+            s.script = [{"status": 500}]
+            self.assertEqual(R.main(self.args(s, "--no-warmup")), 0)
+            self.assertEqual(len(s.requests), 1)
+        self.assertNotIn("retries", self.rec())
+
+    def test_the_warm_up_is_retried_too(self):
+        with MockServer() as s:
+            s.script = [{"status": 503}, {"content": "OK"}, {"content": "OK"}]
+            self.assertEqual(R.main(self.args(s)), 0)
+            self.assertEqual(len(s.requests), 3)
+        folder = os.path.join(self.dir, "mock_model_1")
+        warm, = [n for n in os.listdir(folder) if n.startswith("warmup-")]
+        self.assertEqual(A.load_verified(os.path.join(folder, warm))["retries"], [{"status": 503, "wait_s": 5.0}])
+        self.assertNotIn("retries", self.rec())
+
+    def test_the_cost_of_the_tries_is_summed_and_an_unknown_one_stops_the_run(self):
+        with MockServer() as s:
+            s.script = [{"status": 429}, {"status": 503}, {"cost": 0.3}]
+            rc, _, err = self.main(self.paid(s.base_url))
+            self.assertEqual(rc, 0, err)
+        self.assertEqual(self.rec()["cost"], {"usd": 0.3, "source": "usage", "lookups": 0})
+        shutil.rmtree(self.dir)
+        os.makedirs(self.dir)
+        with MockServer() as s:
+            s.script = [{"status": 429}, {"content": "OK"}]
+            self.assertEqual(self.main(self.paid(s.base_url))[0], 6)
+        self.assertIsNone(self.rec()["cost"]["usd"])
+
+    def test_nothing_is_sent_again_once_the_cap_is_reached(self):
+        money = mock.Mock(**{"may_send.return_value": False})
+        cfg = mock.Mock(api_key=None, kind="openai", billing="free")
+        with MockServer() as s:
+            s.script = [{"status": 429}]
+            cfg.base_url = s.base_url
+            res, _, retries = R.send_retried(cfg, C.build_body("m", "p", 10, 1), 30, money)
+            self.assertEqual((res["http_status"], retries, len(s.requests)), (429, [], 1))
+        self.assertEqual(self.waits(), [])
+
+
+def clock(passed):
+    """In place of run.py's clock: before STOP_AT until `passed()` is true, then after it."""
+    at = R.utc_time(STOP_AT)
+    return mock.patch.object(R, "utc_clock", lambda: at + datetime.timedelta(seconds=1 if passed() else -1))
+
+
+STOP_AT = "2030-01-01T00:00:00Z"
+PAST = "2000-01-01T00:00:00Z"
+
+
+class StopAtTests(CostBase):
+    """--stop-at: nothing new is started from that time on. The clock is a stand-in and nothing waits for it."""
+
+    def test_the_time_passing_during_a_request_finishes_it_and_a_resume_does_the_rest(self):
+        with MockServer() as s:
+            s.default = {"content": "OK", "cost": 0.1, "delay_before": 0.05}
+            argv = self.paid(s.base_url, repeats=3)
+            with clock(lambda: s.requests):             # the time passes once the first request is under way
+                rc, out, err = self.main(argv + ["--stop-at", STOP_AT])
+            self.assertEqual((rc, len(s.requests)), (8, 1), err)
+            self.assertEqual(out.count("not started (--stop-at reached)"), 2, out)
+            self.assertIn("time limit reached (--stop-at)", err)
+            self.assertEqual((self.rec()["outcome"], self.rec()["cost"]["usd"]), ("ok", 0.1))
+            self.assertEqual(self.exit_of(), [8])
+            rc, _, err = self.main(argv)
+            self.assertEqual((rc, len(s.requests)), (0, 3), err)
+        self.assertEqual([r["cost"]["usd"] for r in self.records(prefix="r0_")], [0.1] * 3)
+
+    def test_a_past_time_marks_what_is_stored_and_sends_nothing(self):
+        marked = {"status": "graded", "all_pass": True, "tests": []}
+        with MockServer() as s:
+            s.default = {"content": fence(GOOD), "cost": 0.1}
+            self.assertEqual(self.main(self.paid(s.base_url))[0], 0)
+            sent = len(s.requests)
+            with mock.patch.object(R, "grade_attempt", return_value=marked) as grade:
+                argv = self.paid(s.base_url, "--stop-at", PAST, warm=True, grade=True)
+                rc, out, err = self.main(argv)
+                self.assertEqual((rc, grade.call_count), (0, 1), err)       # nothing was left out, so not 8
+                self.assertIn("grade-only graded", out)
+                os.unlink(A.grade_path(A.record_path(self.dir, "mock/model:1", "tiny", "python", 0, 1)))
+                rc, out, err = self.main(self.paid(s.base_url, "--stop-at", PAST, repeats=2, warm=True, grade=True))
+                self.assertEqual((rc, grade.call_count), (8, 2), err)
+                self.assertIn("grade-only graded", out)
+            self.assertEqual(len(s.requests), sent)             # no attempt, and no warm-up for one
+        self.assertEqual(self.records(prefix="warmup-"), [])
+
+    def test_the_time_passing_during_the_warm_up_holds_the_attempt_back(self):
+        with MockServer() as s:
+            s.default = {"content": "OK", "cost": 0.1}
+            with clock(lambda: s.requests):
+                rc, out, err = self.main(self.paid(s.base_url, "--stop-at", STOP_AT, warm=True))
+            self.assertEqual((rc, len(s.requests)), (8, 1), err)
+        self.assertEqual(self.warm_record()["cost"]["usd"], 0.1)
+        self.assertEqual(self.records(prefix="r0_"), [])
+
+    def test_only_a_utc_time_is_taken(self):
+        self.assertEqual(R.utc_time("2030-01-01T00:00:00+00:00"), R.utc_time(STOP_AT))
+        for value in ("2030-01-01T00:00:00", "2030-01-01T01:00:00+01:00", "soon", ""):
+            with self.subTest(value), MockServer() as s:
+                rc, _, err = self.main(self.args(s, "--stop-at", value))
+                self.assertEqual((rc, err.strip(), s.requests), (2, "usage: bad value for --stop-at", []))
 
 
 class OpenRouterTlsTests(TlsBase, CostBase):
@@ -2602,7 +3083,7 @@ class RedactionTests(RunBase):
 
     def test_echo_across_a_cut_leaves_no_part_of_the_key(self):
         # the key starts five characters before the cut: 500 for a body, 300 for a line and an error object
-        for name, step, cut, lead in (("body", {"echo": "body", "status": 500}, 500, ""),
+        for name, step, cut, lead in (("body", {"echo": "body", "status": 401}, 500, ""),
                                       ("error_line", {"echo": "error_line"}, 300, "error: "),
                                       ("error_object", {"echo": "error_object"}, 300, "{'message': '")):
             with self.subTest(name=name):

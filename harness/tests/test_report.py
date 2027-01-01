@@ -35,7 +35,7 @@ class Base(unittest.TestCase):
 
     def attempt(self, model="alder", task="graph", level=0, language="go", repeat=1, passed=4, grade="graded",
                 wall_s=10, billing="per-request", usd=0.01, fingerprint=(), grader="3", folder=None, block=None,
-                tests=None, **more):
+                tests=None, load=None, **more):
         """A record and its grade. passed is out of 4 tests; grade is a status, a not-graded reason or None."""
         cost = {"usd": usd, "source": "usage" if usd is not None else "unknown"}
         if billing != "per-request":
@@ -64,6 +64,8 @@ class Base(unittest.TestCase):
             made["start"] = block
         if tests is not None:       # {test name: whether it passed}
             made["tests"] = [{"test": n, "status": "pass" if ok else "wrong-answer"} for n, ok in tests.items()]
+        if load is not None:
+            made["load_1m"] = load
         A.write_record(A.grade_path(path), made)
         return path
 
@@ -99,6 +101,58 @@ class Base(unittest.TestCase):
         """The table lines of one section, without the separator."""
         body = (text or self.report()).split("## %s\n\n" % title)[1].split("\n\n")[0].strip().split("\n")
         return [body[0]] + body[2:]
+
+
+class Load(Base):
+    def test_the_attempts_marked_on_a_busy_machine_are_named(self):
+        self.attempt(repeat=1, load=2.5, attempt_id="busy-one")
+        self.attempt(repeat=2, load=2.0, attempt_id="at-the-threshold")
+        self.attempt(repeat=3)                                  # marked before the load was recorded
+        self.attempt(repeat=4, grade="extraction-no-code")      # nothing was run
+        self.agent("birch", load=3.0, attempt_id="busy-agent")
+        self.assertIn("\ngraded with load above 2.0: 2 of 4 (busy-agent, busy-one); load not recorded: 1\n", self.report())
+
+    def test_all_recorded_and_none_busy(self):
+        self.attempt(load=0.4)
+        self.assertIn("\ngraded with load above 2.0: 0 of 1\n", self.report())
+
+    def test_no_line_without_a_marking_of_a_program(self):
+        self.attempt(grade=None)
+        self.assertNotIn("graded with load", self.report())
+
+
+class VoidTests(Base):
+    def void(self, model="alder", repeat=1, status=429, **kw):
+        return self.attempt(model, repeat=repeat, outcome="endpoint-error", grade="endpoint-error",
+                            error={"message": "x", "http_status": status}, **kw)
+
+    def test_void_attempts_by_kind_and_status_and_the_retried_requests(self):
+        retry = {"status": 429, "wait_s": 5.0}
+        self.void(repeat=1, retries=[retry] * 3)
+        self.void(repeat=2)
+        self.void(repeat=3, status=200)
+        self.void(repeat=4, status=None)
+        self.attempt("alder", repeat=5, retries=[retry])
+        self.attempt("birch")
+        A.write_record(os.path.join(self.dir, "birch", "warmup-1.json"),
+                       {"kind": "warmup", "model": "birch", "billing": "free", "retries": [retry]})
+        self.agent("cedar", repeat=1, outcome="endpoint-error", grade="endpoint-error",
+                   upstream_errors=[{"kind": "http", "status": 503, "message": "x"}],
+                   retries=[dict(retry, n=1), dict(retry, n=1), dict(retry, n=4)])
+        self.agent("cedar", repeat=2, outcome="endpoint-error", grade="endpoint-error", upstream_errors=[])
+        self.agent("cedar", "scout", grade=None, repeat=1, outcome="endpoint-error",
+                   upstream_errors=[{"kind": "connection", "status": None, "message": "x"}])
+        self.attempt("fir")
+        self.assertEqual(self.section("Void attempts"), [
+            "| model | void attempts | errors by kind and HTTP status | retried requests |",
+            "| alder | 4 | connection: 1, http 429: 2, stream 200: 1 | 2 |",
+            "| birch | 0 | - | 1 |",
+            "| scout__cedar | 1 | connection: 1 | 0 |",
+            "| worker__cedar | 2 | http 503: 1, no upstream error: 1 | 2 |"])
+
+    def test_no_table_without_a_void_attempt_or_a_retry(self):
+        self.attempt()
+        self.assertNotIn("Void attempts", self.report())
 
 
 class Tables(Base):
@@ -368,6 +422,40 @@ class Reasoning(Base):
         self.assertIn('Settings differ: planner_reasoning (worker__birch__plan__p: {"effort": "high"}; '
                       'worker__cedar__plan__p: null)', out)
         self.assertNotIn("Settings differ: extra_body", out)
+
+
+class CutOffs(Base):
+    def test_cut_off_counted_attempts_by_task_and_row(self):
+        length, stop = {"finish_reason": "length"}, {"finish_reason": "stop"}
+        self.attempt("alder", **length)                                     # cut off and passed
+        self.attempt("alder", repeat=2, passed=0, **length)
+        self.attempt("alder", repeat=3, grade="extraction-no-code", **length)
+        self.attempt("alder", repeat=4, **stop)
+        self.attempt("alder", repeat=5, grade=None, **length)               # not counted
+        self.attempt("birch", task="other", **stop)
+        # an agent run: the relay's reason, whatever Pi said
+        self.agent("alder", relay_finish_reason="length", passed=0, finish_reason="stop")
+        self.agent("alder", repeat=2, relay_finish_reason="stop", finish_reason="length")
+        self.agent("birch", finish_reason="length")                         # made before the relay's reason
+        self.agent("alder", "planner", relay_finish_reason="length", grade=None)
+        out = self.report()
+        self.assertEqual(self.section("Cut off at the length limit", out), [
+            "| task | model | cut off (of which failed) |",
+            "| graph | alder | 3 (2) |",
+            "| graph | worker__alder | 1 (1) |",
+            "| graph | worker__birch | 1 (0) [1] |",
+            "| other | birch | 0 (0) |"])
+        self.assertIn("\n[1] 1 counted agent attempts were recorded without the relay's finish reason", out)
+
+    def test_another_effort_or_planner_limit_is_flagged(self):
+        high, low = ({"extra_body": {"reasoning": {"effort": e}}} for e in ("high", "low"))
+        self.attempt("alder", fingerprint=high)
+        self.attempt("birch", fingerprint=low)
+        self.assertIn("\nSettings differ: extra_body (", self.report())
+        plan = {"planner_model": "p"}
+        self.agent("alder", folder="worker__alder__plan__p", fingerprint=plan)
+        self.agent("birch", folder="worker__birch__plan__p", fingerprint=dict(plan, planner_max_tokens=50))
+        self.assertIn("\nSettings differ: planner_max_tokens (alder: 100", self.report().replace("worker__", ""))
 
 
 class CodeQuestions(Base):

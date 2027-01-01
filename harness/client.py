@@ -1,8 +1,8 @@
 """Streaming chat-completion client for llama-server (OpenAI-compatible), stdlib only.
 
-One request, no retries. Errors are captured into the returned dict, never raised, with one exception: a refused URL or API
-key raises ValueError before any connection. The wall-clock cap is enforced by a watchdog that shuts the socket down at the
-deadline (a plain socket timeout would only bound silence), keeping the partial output.
+One request for each call: the caller retries, as retry_wait() says. Errors are captured into the returned dict, never
+raised, with one exception: a refused URL or API key raises ValueError before any connection. The wall-clock cap is
+enforced by a watchdog that shuts the socket down at the deadline (a plain socket timeout would only bound silence), keeping the partial output.
 """
 import http.client
 import ipaddress
@@ -70,6 +70,32 @@ LOOKUP_S = 30.0             # wall-clock bound of one cost lookup
 LOOKUP_BYTES = 1 << 20
 NAME_CHARS = 200            # longest provider name taken from a lookup
 MAX_COUNT = 10 ** 12        # largest token count taken from a lookup
+
+# The retry policy, for single replies and warm-ups (run.py) and for the relay (relay.py). The numbers are a design
+# choice, not measured, and no option changes them.
+RETRY_WAITS = (5.0, 20.0, 60.0)     # before the first, second and third retry of a request
+RETRY_AFTER_MAX_S = 60.0            # the longest wait that a Retry-After can ask for
+RETRY_BUDGET_S = 600.0              # for one attempt: waits and failed tries; once spent, no further retry starts
+
+
+def retry_wait(status, retries, spent_s, retry_after=None):
+    """Seconds to wait before a request is sent again, or None if it is not to be.
+
+    Only a reply of status 429 or 500 to 599 is retried: it comes before anything of a reply is streamed. `retries` is
+    how many this request has had, `spent_s` what the attempt has spent on waits and failed tries, this one included,
+    and `retry_after` the server's Retry-After in seconds, which can only lengthen the wait.
+    """
+    if type(status) is not int or not (status == 429 or 500 <= status <= 599):
+        return None
+    if retries >= len(RETRY_WAITS) or spent_s >= RETRY_BUDGET_S:
+        return None
+    return max(RETRY_WAITS[retries], min(retry_after or 0, RETRY_AFTER_MAX_S))
+
+
+def retry_after_s(value):
+    """A Retry-After header given in seconds, as a number; None if it is absent or a date."""
+    text = (value or "").strip()
+    return int(text) if re.fullmatch(r"[0-9]{1,9}", text) else None
 
 
 def is_loopback(host):
@@ -248,7 +274,8 @@ def stream_chat(base_url, body, cap_s, api_key=None, now=time.perf_counter, conn
 
     `sent` says whether the request went out (a failure while sending counts). `id`, `response_model` and `router`
     (openrouter_metadata) are what the server says about the reply, when it says anything. `tool_calls` counts the
-    tool calls in the reply: no tool is ever offered here.
+    tool calls in the reply: no tool is ever offered here. `retry_after` is the Retry-After of a reply that is not 200,
+    in seconds (retry_after_s).
 
     An API key the server sends back is replaced by [api-key] throughout, and `redactions` (present only then) counts
     the replacements.
@@ -257,7 +284,8 @@ def stream_chat(base_url, body, cap_s, api_key=None, now=time.perf_counter, conn
     redact = _Redactor(api_key)
     out = {"http_status": None, "error": None, "capped": False, "content": "", "reasoning": "", "finish_reason": None,
            "usage": None, "timings": None, "ttft_s": None, "ttft_content_s": None, "wall_s": None, "n_chunks": 0,
-           "done_marker": False, "sent": False, "id": None, "response_model": None, "router": None, "tool_calls": 0}
+           "done_marker": False, "sent": False, "id": None, "response_model": None, "router": None, "tool_calls": 0,
+           "retry_after": None}
     calls = set()
     u = urllib.parse.urlparse(base_url.rstrip("/") + "/chat/completions")
     headers = {"Content-Type": "application/json", "Accept": "text/event-stream"}
@@ -279,6 +307,7 @@ def stream_chat(base_url, body, cap_s, api_key=None, now=time.perf_counter, conn
             resp = conn.getresponse()
             out["http_status"] = resp.status
             if resp.status != 200:
+                out["retry_after"] = retry_after_s(resp.getheader("Retry-After"))
                 out["error"] = "HTTP %d: %s" % (resp.status, _error_body(resp, sock, redact))
             else:
                 for raw in resp:

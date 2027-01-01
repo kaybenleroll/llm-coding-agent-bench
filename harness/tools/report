@@ -24,6 +24,7 @@ sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import archive as A     # noqa: E402
 import client as C      # noqa: E402
+import load as LOAD     # noqa: E402
 import run as R         # noqa: E402
 
 NOT_COUNTED_BILLING = {"free": "free", "time": "time-billed"}
@@ -66,12 +67,17 @@ def read_attempt(path):
     try:
         a = {"rec": rec, "name": row_name(rec), "cell": (rec["task"], rec["rung"], rec["language"], rec["repeat"]),
              "status": "not graded", "passed": False, "share": 0.0, "no_code": False, "grader_version": None,
-             "tests": None, "asked": rec.get("task_kind") == "questions", "marks": None}
+             "tests": None, "asked": rec.get("task_kind") == "questions", "marks": None,
+             "ran": False, "load": None, "busy": False}     # of a marking that ran a program
         # "served": there was a reply to look at; a void run, a refusal or a cap before any reply leaves none
         extra = (rec.get("fingerprint") or {}).get("extra_body") or {}
         a.update(effort=(extra.get("reasoning") or {}).get("effort"),
                  served=rec["outcome"] != R.ENDPOINT_ERROR and C.got_reply(rec),
                  reasoned=C.reasoning_seen((rec.get("tokens") or {}).get("reasoning"), rec.get("reasoning_text")))
+        # why the last reply ended: for an agent run as the relay saw it; a record made before that has only Pi's word
+        relayed = rec.get("kind") == AGENT_KIND and "relay_finish_reason" in rec
+        a.update(cut=rec.get("relay_finish_reason" if relayed else "finish_reason") == "length",
+                 pi_reason=rec.get("kind") == AGENT_KIND and not relayed)
         if rec["outcome"] == R.ENDPOINT_ERROR:
             a["status"] = "endpoint error"
         elif grade.get("attempt_record_sha256") != rec[A.CHECKSUM_FIELD]:
@@ -82,6 +88,9 @@ def read_attempt(path):
                      grader_version=summary["grader_version"])
             if a["asked"]:
                 a["marks"] = {k: grade[k] for k in ("correct", "total", "format_failures", "forbidden_attempts")}
+            else:
+                marked_at = grade.get("load_1m")        # None in a marking made before the load was recorded
+                a.update(ran=True, load=marked_at, busy=marked_at is not None and marked_at > LOAD.LIMIT)
             if "tests" in grade:
                 a["tests"] = {t["test"]: t["status"] == "pass" for t in grade["tests"]}
         elif grade["status"] == "not-graded" and grade["reason"].startswith("extraction-"):
@@ -335,6 +344,66 @@ def role_of(model):
     return None
 
 
+def cut_off(rows):
+    """The table of the counted attempts whose last reply ended at the length limit, by task and row; planner and scout
+    runs are left out. No line without a counted attempt."""
+    cells, old = {}, 0
+    for name, m in rows.items():
+        if role_of(m):
+            continue
+        for cell, a in m["attempts"].items():
+            if a["status"] == "counted":
+                cells.setdefault((cell[0], name), []).append(a)
+                old += a["pi_reason"]
+    if not cells:
+        return []
+    out = []
+    for (task, name), attempts in sorted(cells.items()):
+        cut = [a for a in attempts if a["cut"]]
+        out.append([task, name, "%d (%d)%s" % (len(cut), sum(not a["passed"] for a in cut),
+                                               " [1]" if any(a["pi_reason"] for a in attempts) else "")])
+    lines = table("Cut off at the length limit", ["task", "model", "cut off (of which failed)"], out)
+    if old:
+        lines += ["", "[1] %d counted agent attempts were recorded without the relay's finish reason: for them it is what "
+                      "Pi reported, which a command in the container can forge." % old]
+    return lines
+
+
+def errors_of(rec):
+    """"<kind> <status>" for each upstream error of a void record; a single reply has one, named as the relay would."""
+    if rec.get("kind") == AGENT_KIND:
+        found = [(e["kind"], e["status"]) for e in rec.get("upstream_errors") or []]
+    else:
+        status = (rec.get("error") or {}).get("http_status")
+        found = [("connection" if status is None else "stream" if status == 200 else "http", status)]
+    return ["%s %s" % (kind, status) if status is not None else kind for kind, status in found] or ["no upstream error"]
+
+
+def void_attempts(rows):
+    """The table of the void attempts (endpoint errors) of each row, planner and scout rows too, with their errors by
+    kind and HTTP status and the requests that were retried, warm-ups included. No line if there is neither."""
+    out = []
+    for name in sorted(rows):
+        voids, errors, retried = 0, {}, 0
+        records = [a["rec"] for a in rows[name]["attempts"].values()]
+        try:
+            for rec in records:
+                if rec["outcome"] == R.ENDPOINT_ERROR:
+                    voids += 1
+                    for error in errors_of(rec):
+                        errors[error] = errors.get(error, 0) + 1
+            for rec in records + rows[name]["warmups"]:
+                retries = rec.get("retries") or []      # an agent record numbers the request of each
+                retried += len({r["n"] for r in retries}) if rec.get("kind") == AGENT_KIND else bool(retries)
+        except (KeyError, TypeError, AttributeError):
+            raise ReportError("cannot read the errors or retries of a record of %s" % name) from None
+        if voids or retried:
+            out.append([name, str(voids), ", ".join("%s: %d" % e for e in sorted(errors.items())) or "-", str(retried)])
+    if not out:
+        return []
+    return table("Void attempts", ["model", "void attempts", "errors by kind and HTTP status", "retried requests"], out)
+
+
 def settings_of(a):
     """(field, what it is specific to, value) of the settings behind one attempt."""
     rec, (task, level, language, repeat) = a["rec"], a["cell"]
@@ -356,6 +425,7 @@ def settings_of(a):
         for field in ("planner_turns", "planner_cap_s", "planner_template_sha256", "plan_template_sha256"):
             yield field, "", fp.get(field)
         yield "planner_reasoning", "", extra.get("planner_reasoning")
+        yield "planner_max_tokens", "", fp.get("planner_max_tokens", fp.get("max_tokens"))    # absent: the worker's
     seed = fp.get("seed")
     yield "seed_base", "", seed - repeat if isinstance(seed, int) else None
     yield "test_version", task, fp.get("test_version")
@@ -418,6 +488,22 @@ def reasoning_lines(models):
         lines.append("reasoning: %s, seen in %d of %d served attempts (asked: %s)"
                      % (name, sum(a["reasoned"] for a in served), len(served), ", ".join(asked)))
     return lines
+
+
+def load_lines(models):
+    """How many of the markings that ran a program were made above the load limit, which attempts those are, and how
+    many do not say. No line without such a marking."""
+    ran = [a for name in sorted(models) for a in models[name]["attempts"].values() if a["ran"]]
+    if not ran:
+        return []
+    busy = sorted(str(a["rec"].get("attempt_id")) for a in ran if a["busy"])
+    unrecorded = sum(a["load"] is None for a in ran)
+    line = "graded with load above %.1f: %d of %d" % (LOAD.LIMIT, len(busy), len(ran))
+    if busy:
+        line += " (%s)" % ", ".join(busy)
+    if unrecorded:
+        line += "; load not recorded: %d" % unrecorded
+    return ["", line]
 
 
 def mode_of(a):
@@ -505,10 +591,11 @@ def report(label, every):
         tail += unmarked(others)
     # for every row, of programs and questions alike
     machine = [x for line in settings_lines(every, host=True) + reasoning_lines(every) for x in ("", line)]
+    machine += load_lines(every)
     questions = questions_section(asked)
     if not models:
         head = "Results: %s" % label + ("" if asked else "   No marked runs.")
-        return "\n".join([head] + machine + questions + tail)
+        return "\n".join([head] + machine + cut_off(every) + void_attempts(every) + questions + tail)
     attempts = [a for m in models.values() for a in m["attempts"].values()]
     tasks, levels, languages, repeats = (sorted({a["cell"][i] for a in attempts}) for i in range(4))
     grid = set(itertools.product(tasks, levels, languages, repeats))
@@ -539,6 +626,8 @@ def report(label, every):
     lines += grouped("By task and level", "task, level", lambda cell: cell[:2], lambda g: "%s %s" % g)
     lines += grouped("By language", "language", lambda cell: cell[2], str)
     lines += by_test_group(models)
+    lines += cut_off(every)
+    lines += void_attempts(every)
     return "\n".join(lines + questions + tail + starting_code(models, grid))
 
 

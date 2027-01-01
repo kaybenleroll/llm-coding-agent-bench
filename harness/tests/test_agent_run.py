@@ -3,6 +3,7 @@ and Pi, talks to the real relay, and the mock server answers as the model. No po
 Run: python3 -I harness/tests/test_agent_run.py     Work goes to .scratch/agent-run-tests/."""
 import base64
 import contextlib
+import datetime
 import errno
 import glob
 import gzip
@@ -32,6 +33,7 @@ import agent_run as AR   # noqa: E402
 import archive as A      # noqa: E402
 import client as C       # noqa: E402
 import config as CF      # noqa: E402
+import load as LOAD      # noqa: E402
 import prompt as P       # noqa: E402
 import relay as RL       # noqa: E402
 import run as R          # noqa: E402
@@ -43,6 +45,13 @@ TINY = os.path.join(HERE, "tiny_task")
 ASKS = os.path.join(HERE, "tiny_questions")      # a made-up task that asks questions
 ANSWERS = "1: 4\n2: pot\n3: rooibos, assam\n4: assam\n"
 CONTEXT_ERROR = {"error": {"message": "This model's maximum context length is 10 tokens"}}
+
+
+def setUpModule():
+    # no test waits for real before a retry, or for the machine these tests run on to be idle
+    unittest.addModuleCleanup(mock.patch.stopall)
+    mock.patch.object(C, "RETRY_WAITS", (0.0, 0.0, 0.0)).start()
+    mock.patch.object(LOAD, "load_1m", return_value=0.0).start()
 
 
 def call(name, **args):
@@ -819,6 +828,33 @@ def says(text, **more):
     return dict({"content": text}, **more)
 
 
+class RetryTests(Base):
+    def test_a_retried_request_is_one_turn_and_is_recorded(self):
+        self.mock.script = [{"status": 429}, {"status": 503}, write(), DONE]
+        self.mock.turns = []
+        self.ran()
+        rec = self.record()
+        self.assertEqual((rec["outcome"], rec["turns"], rec["requests"], rec["upstream_errors"]), ("ok", 2, 2, []))
+        self.assertEqual(rec["retries"], [{"n": 1, "status": 429, "wait_s": 0.0}, {"n": 1, "status": 503, "wait_s": 0.0}])
+        self.assertGreaterEqual(rec["retry_wait_s"], 0)
+        lines = AR.read_ledger(self.path(suffix=".ledger.jsonl"))[0]
+        self.assertEqual([x["event"] for x in lines if x["event"] in ("start", "end")], ["start", "end"] * 2)
+        self.assertEqual([len(x["retries"]) for x in lines if x["event"] == "end"], [2, 0])
+
+    def test_a_run_with_no_retry_says_so(self):
+        self.ran()
+        self.assertEqual(self.record()["retry_wait_s"], 0)
+        self.assertNotIn("retries", self.record())
+
+    def test_only_the_last_failure_voids_the_run(self):
+        self.mock.turns = [{"status": 429}]
+        self.ran()
+        rec = self.record()
+        self.assertEqual((rec["outcome"], rec["requests"], len(rec["retries"])), (R.ENDPOINT_ERROR, 1, 3))
+        self.assertEqual([(e["kind"], e["status"]) for e in rec["upstream_errors"]], [("http", 429)])
+        self.assertEqual(len(self.mock.requests), 4)
+
+
 class RoleBase(Base):
     """Here the mock answers from its script, one reply for each request of whichever role."""
     PLANNER = "p/1"
@@ -933,26 +969,26 @@ class RoleTests(RoleBase):
         self.assertEqual((rec["plan"], rec["planner_record_id"]), ("MY OWN", "planner__m_1__tiny__python__r0__rep1"))
 
     def test_a_void_planner_run_means_the_worker_is_not_run_until_it_is_run_again(self):
-        self.mock.script = [{"status": 500}]
+        self.mock.script = [{"status": 500}] * 4
         out = self.chain()
         self.assertIn("not run (the planner's run is void", out)
         self.assertEqual(self.planner_record()["outcome"], R.ENDPOINT_ERROR)
         self.assertFalse(os.path.exists(self.at("worker__m_1__plan__p_1")))
         self.assertIn("1 not run for want of a plan", self.chain())
-        self.assertEqual((len(self.mock.requests), self.graded), (1, []))
+        self.assertEqual((len(self.mock.requests), self.graded), (4, []))
         self.mock.script = [says("PLAN"), write(), DONE]
         self.chain("--rerun-void")
         self.assertEqual((self.planner_record()["outcome"], self.planned_record()["plan"]), ("ok", "PLAN"))
         self.assertTrue(os.path.exists(self.at("planner__p_1", suffix=".void-1.ledger.jsonl")))
 
     def test_planner_errors_in_a_row_stop_and_an_answering_planner_does_not_hide_a_failing_worker(self):
-        self.mock.script = [{"status": 500}] * 3
+        self.mock.script = [{"status": 500}] * 12
         self.assertIn("3 consecutive", self.chain(repeats=4, status=5))
-        self.assertEqual(len(self.mock.requests), 3)
+        self.assertEqual(len(self.mock.requests), 12)
         self.archive = os.path.join(self.dir, "b")
-        self.mock.script = [says("PLAN"), {"status": 500}] * 3
+        self.mock.script = ([says("PLAN")] + [{"status": 500}] * 4) * 3
         self.assertIn("3 consecutive", self.chain(repeats=4, status=5))
-        self.assertEqual(len(self.mock.requests), 9)
+        self.assertEqual(len(self.mock.requests), 27)
 
     def test_a_capped_planner_leaves_no_plan_and_a_reply_cut_at_the_token_limit_is_one(self):
         self.mock.script = [dict(call("ls", path="."), content="Let me look."), says("unused"), write(), DONE]
@@ -1144,6 +1180,61 @@ class PlannerPinTests(RoleBase):
         self.assertFalse(os.path.exists(self.archive))
 
 
+STOP_AT = "2030-01-01T00:00:00Z"
+PAST = "2000-01-01T00:00:00Z"
+
+
+class StopAtTests(RoleBase):
+    """--stop-at: no run of a role is started from that time on. The clock is a stand-in and nothing waits for it."""
+
+    def clock(self, requests):
+        """The time passes once the fake model has had this many requests."""
+        at = R.utc_time(STOP_AT)
+        return mock.patch.object(R, "utc_clock", lambda: at + datetime.timedelta(
+            seconds=1 if len(self.mock.requests) >= requests else -1))
+
+    def test_the_time_passing_during_a_request_finishes_the_run_and_a_resume_does_the_rest(self):
+        turns = [write(cost=0.25), dict(DONE, cost=0.25)]
+        self.mock.script = [dict(turns[0], delay_before=0.05), turns[1]]
+        argv = ("--budget-usd", "5")
+        with self.clock(1):
+            out = self.ran(*argv, "--stop-at", STOP_AT, status=8, billing="per-request", repeats=2)
+        self.assertIn("r0__rep2 not started (--stop-at reached)", out)
+        self.assertIn("time limit reached (--stop-at)", out)
+        self.assertEqual((self.record()["outcome"], self.record()["cost"]["usd"], len(self.mock.requests)),
+                         ("ok", 0.5, 2))
+        self.assertFalse(os.path.exists(self.path(2)))
+        self.mock.script = list(turns)
+        self.ran(*argv, billing="per-request", repeats=2)
+        self.assertEqual((self.record(2)["cost"]["usd"], len(self.mock.requests)), (0.5, 4))
+
+    def test_the_time_passing_during_the_planner_holds_the_worker_back(self):
+        self.mock.script = [says("PLAN")]
+        with self.clock(1):
+            out = self.chain("--stop-at", STOP_AT, status=8)
+        self.assertIn("worker__m_1__plan__p_1__tiny__python__r0__rep1 not started (--stop-at reached)", out)
+        self.assertEqual(self.planner_record()["outcome"], "ok")
+        self.assertFalse(os.path.exists(self.at("worker__m_1__plan__p_1")))
+        self.mock.script = [write(), DONE]
+        self.chain()
+        self.assertEqual((self.planned_record()["plan"], len(self.mock.requests)), ("PLAN", 3))
+
+    def test_a_past_time_marks_what_is_stored_and_leaves_a_void_run_in_place(self):
+        self.mock.script = [write(), DONE, {"status": 403}]
+        self.ran(repeats=2)
+        self.assertEqual(self.record(2)["outcome"], R.ENDPOINT_ERROR)
+        os.unlink(self.path(suffix=".grade.json"))
+        sent, launched, before = len(self.mock.requests), len(self.launches()), read(self.path(2))
+        out = self.ran("--stop-at", PAST, "--rerun-void", status=8, repeats=2)
+        self.assertIn("r0__rep1 grade-only graded", out)
+        self.assertIn("r0__rep2 not started (--stop-at reached)", out)
+        self.assertEqual((len(self.mock.requests), len(self.launches()), read(self.path(2))), (sent, launched, before))
+        self.assertFalse(os.path.exists(self.path(2, ".void-1.json")))
+        os.unlink(self.path(suffix=".grade.json"))
+        self.ran("--stop-at", PAST)                 # nothing is left out, so not 8
+        self.assertTrue(os.path.exists(self.path(suffix=".grade.json")))
+
+
 def counted(reasoning):
     """A usage block with this count of reasoning tokens."""
     return {"prompt_tokens": 10, "completion_tokens": 5, "completion_tokens_details": {"reasoning_tokens": reasoning}}
@@ -1260,9 +1351,89 @@ class ReasoningTests(RoleBase):
                               script=[says("PLAN", **more), write(**more), dict(DONE, **more)])
                 self.assertEqual([x for x in out.split("\n") if x.startswith("warning: ")],
                                  [asked + aid for aid in warned])
-        out = self.go("--archive", os.path.join(self.dir, "void"), role=(), worker=self.HIGH, script=[{"status": 500}])
+        out = self.go("--archive", os.path.join(self.dir, "void"), role=(), worker=self.HIGH, script=[{"status": 500}] * 4)
         self.assertIn("endpoint-error", out)
         self.assertNotIn("warning: ", out)
+
+
+class LimitTests(RoleBase):
+    """The "max_tokens" of a model's entry in the agent runs (worker w/1, planner p/1), and why a reply ended."""
+
+    def go(self, *extra, worker=None, planner=None, role=("--planner", "p/1"), script=None, status=0):
+        """Everything printed by a run whose run file gives these limits."""
+        models = [dict({"model": name}, **({"max_tokens": value} if value else {}))
+                  for name, value in (("w/1", worker), ("p/1", planner))]
+        path = os.path.join(self.dir, "run.local.json")
+        with open(path, "w") as fh:
+            json.dump({"endpoint": "mock", "models": models}, fh)
+        catalogue = {"mock": {"base_url": self.mock.base_url, "billing": "free", "kind": "openai"}}
+        argv = ["--run-file", path, "--model", "w/1", *role, "--tasks", "tiny", "--tasks-file",
+                os.path.join(TINY, "tasks.json"), "--languages", "python", "--rungs", "0", "--repeats", "1",
+                "--archive", self.archive, "--limits-json", os.path.join(TINY, "limits.json")]
+        self.mock.requests.clear()
+        if script is None:
+            script = ([says("PLAN")] if "--planner" in role else []) + [write(), DONE]
+        self.mock.script = list(script)
+        out = io.StringIO()
+        with mock.patch.object(CF, "load_catalogue", lambda: catalogue), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+            code = AR.main(argv + list(extra))
+        self.assertEqual(code, status, out.getvalue())
+        return out.getvalue()
+
+    def sent(self):
+        return [(r["model"], r["max_tokens"]) for r in self.mock.requests]
+
+    def rec(self, slug="worker__w_1__plan__p_1"):
+        return A.load_verified(self.at(slug))
+
+    def test_each_role_has_the_limit_of_its_own_model(self):
+        self.go(worker=200, planner=100)
+        self.assertEqual(self.sent(), [("p/1", 100), ("w/1", 200), ("w/1", 200)])
+        for slug, limit in (("planner__p_1", 100), ("worker__w_1__plan__p_1", 200)):
+            rec = self.rec(slug)
+            self.assertEqual((rec["fingerprint"]["max_tokens"], rec["settings"]["max_tokens"],
+                              rec["settings"]["models"]["providers"]["relay"]["models"][0]["maxTokens"]),
+                             (limit, limit, limit))
+        self.assertEqual(self.rec()["fingerprint"]["planner_max_tokens"], 100)
+        self.assertNotIn("planner_max_tokens", self.rec("planner__p_1")["fingerprint"])
+        self.assertIn("skip (record exists)", self.go(worker=200, planner=100, script=[]))
+
+    def test_unset_or_equal_limits_leave_the_fingerprint_as_it_was(self):
+        self.go()
+        first = self.rec()["fingerprint"]
+        self.assertNotIn("planner_max_tokens", first)
+        self.assertIn("skip (record exists)", self.go(worker=32768, planner=32768, script=[]))
+
+    def test_another_limit_is_refused_also_when_the_planner_record_is_gone(self):
+        for number, (first, then) in enumerate((((None, None), (None, 100)), ((None, 100), (None, None)),
+                                                ((200, 100), (200, 200)))):
+            with self.subTest(first=first, then=then):
+                self.archive = os.path.join(self.dir, str(number))
+                self.go(worker=first[0], planner=first[1])
+                out = self.go(worker=then[0], planner=then[1], status=2, script=[])
+                self.assertIn("max_tokens", out)
+                os.unlink(self.at("planner__p_1"))
+                self.go(worker=first[0], planner=first[1], script=[])       # the worker's record alone still agrees
+                out = self.go(worker=then[0], planner=then[1], status=2, script=[])
+                self.assertIn("planner_max_tokens", out)
+                self.assertEqual(self.mock.requests, [])
+
+    def test_a_planner_outside_the_model_option_keeps_its_own_limit(self):
+        self.go(role=("--role", "planner", "--model", "p/1"), planner=100, script=[says("PLAN")])
+        self.go(planner=100, script=[write(), DONE])
+        self.assertEqual(self.sent(), [("w/1", 32768)] * 2)
+        self.assertEqual(self.rec()["fingerprint"]["planner_max_tokens"], 100)
+
+    def test_why_the_last_reply_ended_is_recorded_from_the_relay(self):
+        self.go(role=(), script=[write(), says("cut", finish="length")])
+        self.assertEqual(self.rec("worker__w_1")["relay_finish_reason"], "length")
+
+    def test_what_pi_reports_does_not_set_the_relays_reason(self):
+        with mock.patch.dict(os.environ, {"FAKE_MODE": "forge"}):
+            self.go(role=(), script=[says("x", finish="length")])
+        rec = self.rec("worker__w_1")
+        self.assertEqual((rec["finish_reason"], rec["relay_finish_reason"]), ("error", "length"))
 
 
 class StartingFilesTests(RoleBase):
@@ -1468,6 +1639,9 @@ class StartingGradeTests(StartingCodeBase):
         super().setUp()
         self.put("start.py", self.START)
         self.write_tasks({"python": ["r1_a", "r0_a"]})
+        patch = mock.patch.object(R.timing, "require_image")            # a cached pass asks for the image
+        patch.start()
+        self.addCleanup(patch.stop)
 
     def grade_path(self, task="fix", rung=0):
         return os.path.join(self.archive, "worker__m_1", task, "python", "r%d_rep1.grade.json" % rung)
@@ -1494,6 +1668,35 @@ class StartingGradeTests(StartingCodeBase):
                 self.assertEqual(self.graded_as(rung=0)["start"], self.block(2, *level0))
                 self.assertEqual(self.graded_as(rung=1)["start"], self.block(3, *level1))
         self.assertEqual(self.graded_as()["status"], "not-graded")
+
+    def test_the_time_of_the_start_checks_is_printed_once_also_when_the_run_stops_there(self):
+        self.mock.turns = [write(), DONE]
+        out = self.go("--report-style", "symptoms", "--model", "m/2")
+        self.assertEqual(len(re.findall(r"^start checks: \d+\.\d s$", out, re.M)), 1, out)
+        out = self.go("--report-style", "symptoms", "--gate-cmd", "false", status=3)
+        self.assertEqual(out.count("start checks: "), 1, out)
+        self.write_tasks({"python": ["r0_b"]})          # a wrong list
+        out = self.go("--report-style", "symptoms", status=2)
+        self.assertEqual(out.count("start checks: "), 1, out)
+
+    def test_a_passed_check_is_cached_and_a_failed_one_is_not(self):
+        self.mock.turns = [write(), DONE]
+        cache, limits = os.path.join(self.dir, "start-cache"), os.path.join(self.dir, "limits.json")
+        with open(limits, "w", encoding="utf-8") as fh:             # the cache needs the limits of the marked tests
+            json.dump({"timing_program_s": 0.5, "limits": {"fix": {"0": {"python": 5.0}}}}, fh)
+        flags = ("--report-style", "symptoms", "--start-cache", cache, "--limits-json", limits)
+        marks, cached = "task fix, python: marking the starting program", "task fix, python: starting program: cached pass"
+        self.assertIn(marks, self.go(*flags).splitlines())
+        marked = len(self.graded)
+        out = self.go(*flags)
+        self.assertIn(cached, out.splitlines())
+        self.assertNotIn(marks, out)
+        self.assertEqual(len(self.graded), marked)
+        self.assertIn(marks, self.go(*flags, "--no-start-cache").splitlines())
+        self.write_tasks({"python": ["r0_b"]})          # wrong
+        for _ in range(2):
+            self.assertIn(marks, self.go(*flags, status=2).splitlines())
+        self.assertEqual(len(os.listdir(cache)), 1)
 
     def test_no_block_without_starting_code(self):
         self.mock.turns = [write(), DONE]
@@ -1932,7 +2135,7 @@ class SetupTests(unittest.TestCase):
     def test_the_workspace_and_prompt_hold_what_the_marker_uses_and_no_tests(self):
         tasks = P.load_tasks()
         task = tasks["aggregation"]
-        cfg = mock.Mock(agent=CF.agent_settings(None), max_tokens=99)
+        cfg = mock.Mock(agent=CF.agent_settings(None), model_max_tokens={"m/1": 99})
         build = {"go": {"go.mod", "go.sum"}, "rust": {"Cargo.toml", "Cargo.lock"}, "typescript": {"tsconfig.json"}}
         for language, entry in P.load_languages().items():
             with self.subTest(language):
@@ -1941,13 +2144,13 @@ class SetupTests(unittest.TestCase):
                 self.assertIn(AR.BUILD_COMMANDS[language].format(entry_file=entry["entry_file"]), pr["prompt"])
                 self.assertIn(pr["task_text"], pr["prompt"])
                 self.assertNotIn("{", pr["prompt"].split("## Environment")[1].replace("{fence}", ""))
-                work, config = AR.prepare_workspace(os.path.join(folder(self), language), cfg, task, 1, language, pr)
+                work, config = AR.prepare_workspace(os.path.join(folder(self), language), cfg, "m/1", task, 1, language, pr)
                 names = set(os.listdir(work))
                 self.assertEqual(names, {"TASK.md", "examples"} | build.get(language, set()))
                 self.assertEqual(sorted(os.listdir(os.path.join(work, "examples"))),
                                  ["r1_example.in", "r1_example.out"])
                 self.assertEqual(sorted(os.listdir(config)), ["models.json", "settings.json"])
-        models, settings = AR.pi_config(cfg)
+        models, settings = AR.pi_config(cfg, "m/1")
         self.assertEqual(models["providers"]["relay"]["models"][0]["maxTokens"], 99)
         self.assertEqual((settings["retry"]["enabled"], settings["compaction"]["enabled"], settings["cacheWarming"]),
                          (False, False, "off"))
@@ -2328,7 +2531,7 @@ class TranscriptRunTests(Base):
                   "open(sys.argv[1], 'w').write(str(left.pid))\n")
         self.addCleanup(lambda: os.kill(int(read(holder)), signal.SIGKILL))
         pair = T.open_pair(os.path.join(self.dir, "r0_rep1.json"), C._Redactor(SLASH_KEY), RL._host_scrubber())
-        relay = mock.Mock(**{"lookup_wait_s.return_value": 0.0})
+        relay = mock.Mock(**{"lookup_wait_s.return_value": 0.0, "retry_wait_s.return_value": 0.0})
         events = AR.drive([sys.executable, "-I", "-c", script, holder, SLASH_KEY], "name", *pair, relay, self.dir,
                           {"turns": 1, "wall_s": 60, "disk_mb": 1}, 100)[0]
         os.kill(int(read(holder)), 0)                   # it still holds the pipe
@@ -2344,7 +2547,7 @@ class TranscriptRunTests(Base):
                   "left = subprocess.Popen([sys.executable, '-c', sys.argv[2]])\n"
                   "open(sys.argv[1], 'w').write(str(left.pid))\n")
         pair = T.open_pair(os.path.join(self.dir, "r0_rep1.json"), C._Redactor(None), RL._host_scrubber())
-        relay = mock.Mock(**{"lookup_wait_s.return_value": 0.0})
+        relay = mock.Mock(**{"lookup_wait_s.return_value": 0.0, "retry_wait_s.return_value": 0.0})
         procs, real = [], subprocess.Popen
 
         def popen(*args, **kw):
@@ -2371,7 +2574,7 @@ class TranscriptRunTests(Base):
         """drive() on a command that says it has settled and then stays up; what it returns."""
         script = "import time\nprint('{\"type\": \"agent_settled\"}', flush=True)\ntime.sleep(60)\n"
         pair = T.open_pair(os.path.join(self.dir, "r0_rep1.json"), C._Redactor(None), RL._host_scrubber())
-        relay = mock.Mock(**{"lookup_wait_s.return_value": 0.0})
+        relay = mock.Mock(**{"lookup_wait_s.return_value": 0.0, "retry_wait_s.return_value": 0.0})
         with mock.patch.object(AR, "stop_container", lambda proc, *a: (proc.kill(), proc.wait())):
             return AR.drive([sys.executable, "-I", "-c", script], "name", *pair, relay, self.dir,
                             dict({"turns": 5, "wall_s": 60, "disk_mb": 1}, **limits), 100)
@@ -2387,6 +2590,13 @@ class TranscriptRunTests(Base):
             events, killed, status, seconds, _ = self.settled_then_silent()
         self.assertEqual((events.settled, killed), (True, AR.GRACE_KILL))
         self.assertLess(seconds, 20)
+
+    def test_waits_for_retries_are_left_out_of_the_wall_time_and_its_limit(self):
+        pair = T.open_pair(os.path.join(self.dir, "r0_rep1.json"), C._Redactor(None), RL._host_scrubber())
+        relay = mock.Mock(**{"lookup_wait_s.return_value": 0.0, "retry_wait_s.return_value": 1000.0})
+        _, killed, status, seconds, _ = AR.drive([sys.executable, "-I", "-c", "pass"], "name", *pair, relay, self.dir,
+                                                 {"turns": 5, "wall_s": 0.001, "disk_mb": 1}, 100)
+        self.assertEqual((killed, status, seconds), (None, 0, 0.0))
 
     def test_a_signal_loses_no_line_the_reader_had_not_yet_handed_on(self):
         printed = os.path.join(self.dir, "printed")

@@ -5,12 +5,14 @@
     python3 -I harness/run.py --base-url http://HOST:PORT/v1 --billing free --model NAME \
         --tasks recurrence,graph --languages python,go --rungs 0,1,2 --repeats 3 \
         [--archive DIR] [--gate-cmd CMD] [--max-tokens N] [--temperature T] [--cap-s 1200] [--budget-usd X] [--dry-run]
-        [--tasks-file FILE] [--report-style NAME]
+        [--tasks-file FILE] [--report-style NAME] [--stop-at 2027-01-31T18:00:00Z]
+        [--start-cache DIR] [--no-start-cache]
 
 The endpoint comes from the catalogue (endpoints.json) through a run file, or from --base-url. A key is read from a key
-file, never from the command line. One model at a time, one attempt at a time, no concurrency. Nothing is retried: an
-existing record (including an error record) is skipped, and a failed request is recorded as an endpoint error, which is
-not a failure of the model.
+file, never from the command line. One model at a time, one attempt at a time, no concurrency. A request answered with
+HTTP 429 or 500 to 599 is sent again, a few times (client.retry_wait; each retry is recorded). Nothing else is retried: a
+request that still fails is recorded as an endpoint error, which is not a failure of the model, and an existing record
+(including an error record) is skipped.
 
 A record also holds a fingerprint of the endpoint and settings; a resume over a record made with others is refused, and
 so is one over a marking made on test files that are no longer the same.
@@ -19,20 +21,26 @@ A task that asks questions (README.md, "Code questions") has no program: its rep
 compiled or run.
 
 Before the first request, the starting program of a task with starting code is marked: the tests it does not pass have
-to be those the task lists.
+to be those the task lists. With --start-cache DIR a check that passed is not made again while nothing that decides it
+has changed.
 
 An endpoint that bills per request needs a budget in USD. The cost of every request, warm-ups included, is added to the
 cost already recorded under the archive; at the budget nothing more is sent. A request may overshoot it.
 
+--stop-at TIME (UTC) starts no warm-up or attempt from that time on. One already started is finished, and every
+record without a marking is still marked.
+
 Exit codes: 0 done, 2 usage, configuration, corrupt record, fingerprint or test file mismatch or a wrong list of failing
 tests, 3 gate command failed (clean abort, nothing written for that attempt), 4 warm-up failed, 5 too many consecutive
-endpoint errors, 6 a request held back at the cost cap or the cost of a request not found. If the last request of the matrix crosses the cap, nothing is held back and the run exits 0, so 0
+endpoint errors, 6 a request held back at the cost cap or the cost of a request not found, 8 an attempt not started
+because of --stop-at (a 4, 5 or 6 is given instead). If the last request of the matrix crosses the cap, nothing is held back and the run exits 0, so 0
 does not by itself mean that spend is within the cap; a later run that needs a request exits 6. With several models 2, 3
 and 6 stop the run (at the cap, only the sending stops: records without a grade are still graded); 4 and 5 end that model
 only, and the exit status is the stopping code, else the first of them.
 """
 import argparse
 import datetime
+import hashlib
 import json
 import math
 import os
@@ -51,6 +59,7 @@ import config as CF      # noqa: E402
 import extract as X      # noqa: E402
 import grade as G        # noqa: E402
 import limits as LIM     # noqa: E402
+import load as LOAD      # noqa: E402
 import prompt as P       # noqa: E402
 import testfiles        # noqa: E402
 import timing           # noqa: E402
@@ -67,11 +76,32 @@ WARMUP_PROMPT = "Reply with the single word OK."
 WARMUP_TOKENS = 16
 # for a warm-up that asks for reasoning: a provider may refuse a max_tokens not above its reasoning budget, at least 1024
 WARMUP_REASONING_TOKENS = 2048
+LOAD_WAIT_S = 180   # the longest a marking waits for a busy machine to settle; see load.py
 LOOKUP_DELAYS = (1, 2, 4, 8, 15, 30)   # seconds between the (at most 7) cost lookups of one reply, 60 in all
+STOPPED = 8         # exit status: --stop-at was reached and an attempt was not started
+NOT_STARTED = "not started (--stop-at reached)"
+STOP_NOTE = "time limit reached (--stop-at): not every attempt was started; run again without it, or with a later time"
+
+
+def utc_clock():
+    return datetime.datetime.now(datetime.timezone.utc)
 
 
 def utc_now():
-    return datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="milliseconds")
+    return utc_clock().isoformat(timespec="milliseconds")
+
+
+def utc_time(text):
+    """The time given to --stop-at: ISO 8601 that says it is UTC (Z or +00:00). ValueError otherwise."""
+    when = datetime.datetime.fromisoformat(text[:-1] + "+00:00" if text.endswith("Z") else text)
+    if when.utcoffset() != datetime.timedelta(0):
+        raise ValueError("not a UTC time")
+    return when
+
+
+def past(stop_at):
+    """Whether the time of --stop-at has come: then no warm-up or attempt is started."""
+    return stop_at is not None and utc_clock() >= stop_at
 
 
 def file_stamp():
@@ -159,10 +189,63 @@ def start_grade(tcfg, language, rung, code, tests):
             "unchanged": code is not None and code.rstrip() == P.start_file(tcfg, language).decode("utf-8").rstrip()}
 
 
-def check_start_programs(cfg, tasks):
+def harness_hashes():
+    """{file name: sha256} of the harness code (harness/*.py): a change to any of it may change what a marking says."""
+    return {n: G.sha256_file(os.path.join(HERE, n)) for n in sorted(os.listdir(HERE)) if n.endswith(".py")}
+
+
+def start_key(cfg, name, tcfg, language, rungs, code, versions):
+    """Everything that decides whether a starting program passes its check, for --start-cache: nothing that varies
+    between two runs of the same inputs, such as the time or the load. None if that cannot be told (the limits or a test
+    file cannot be read, or the WSL version is unknown): the program is then marked, and nothing is kept."""
+    if versions["wsl_version"] == "unknown":
+        return None
+    try:
+        limits = LIM.load(cfg.limits_json)
+        levels = []
+        for rung in rungs:
+            names = select_test_names(tcfg["tests_dir"], rung, tcfg["rung_policy"])
+            used = LIM.for_tests(limits, name, language, names, cfg.machine_factor)
+            levels.append({n: [G.sha256_file(os.path.join(tcfg["tests_dir"], n + suffix)) for suffix in (".in", ".out")]
+                           + [used[n][0]] for n in names})
+        code_of_harness = harness_hashes()
+    except (OSError, ValueError):               # LimitsError is a ValueError
+        return None
+    return {"language": language, "program_sha256": P.sha256_text(code), "tests": levels,
+            "fails": sorted(tcfg["start"]["fails"][language]), "machine_factor": cfg.machine_factor,
+            "sandbox_mem_mb": cfg.sandbox_mem_mb, "sandbox_cpus": cfg.sandbox_cpus,
+            "compile_timeout_s": cfg.compile_timeout_s, "container_version": versions["container_version"],
+            **{k: versions[k] for k in HOST_FIELDS}, "harness": code_of_harness}
+
+
+def start_cache_entry(cfg, key):
+    """The file that says the check of this key passed; None without a cache or a key."""
+    if cfg.no_start_cache or not cfg.start_cache or key is None:
+        return None
+    return os.path.join(cfg.start_cache, hashlib.sha256(A.canonical(key)).hexdigest() + ".json")
+
+
+def cached_pass(path, key):
+    """Whether the entry is there, whole and of this key."""
+    try:
+        return path is not None and A.load_verified(path)["key"] == key
+    except (OSError, ValueError, LookupError, TypeError, AttributeError):       # missing or not an entry: mark again
+        return False
+
+
+def keep_pass(path, key):
+    try:
+        A.write_record(path, {"kind": "start-check-pass", "key": key})
+    except OSError as exc:                      # the check passed all the same
+        print("warning: the starting-program cache cannot be written: %s" % exc, file=sys.stderr)
+
+
+def check_start_programs(cfg, tasks, versions):
     """ValueError unless, for every selected task with starting code and every selected language, the starting program
     fails exactly the tests of the selected levels that the task lists ("fails"). Marks each program; check_fails has
-    to have passed. The gate command is asked first; returns False if it refuses, and nothing has been run."""
+    to have passed. The gate command is asked first; returns False if it refuses, and nothing has been run.
+
+    With --start-cache a check that passed before, on the same start_key, is neither made again nor asked about."""
     wrong = []
     for name in cfg.tasks:
         tcfg = tasks[name]
@@ -174,6 +257,15 @@ def check_start_programs(cfg, tasks):
         for language in cfg.languages:
             code = P.start_file(tcfg, language).decode("utf-8")
             where = "task %s, %s" % (name, language)
+            key = start_key(cfg, name, tcfg, language, rungs, code, versions)
+            entry = start_cache_entry(cfg, key)
+            if cached_pass(entry, key):
+                try:        # the key hashes the containers' files; the image built from them may be gone
+                    timing.require_image(language, versions["container_version"])
+                except (OSError, timing.MeasureError) as exc:
+                    raise ValueError("%s: the starting program cannot be marked: %s" % (where, exc))
+                print("%s: starting program: cached pass" % where, flush=True)
+                continue
             if not run_gate(cfg.gate_cmd):
                 return False
             print("%s: marking the starting program" % where, flush=True)
@@ -197,10 +289,21 @@ def check_start_programs(cfg, tasks):
                              + some_names(set(failing) - listed, lambda n: "%s (%s)" % (n, failing[n])))
             if parts:
                 wrong.append("%s: %s" % (where, "; ".join(parts)))
+            elif entry is not None:         # only a pass is kept
+                keep_pass(entry, key)
     if wrong:
         raise ValueError("the list of failing tests (start, fails) is not what the starting program does. "
                          + ". ".join(wrong))
     return True
+
+
+def timed_start_checks(cfg, tasks, versions):
+    """check_start_programs, then one line with the seconds it took, however it ended."""
+    began = time.monotonic()
+    try:
+        return check_start_programs(cfg, tasks, versions)
+    finally:
+        print("start checks: %.1f s" % (time.monotonic() - began), flush=True)
 
 
 def some_names(names, show=str, limit=10):
@@ -211,7 +314,10 @@ def some_names(names, show=str, limit=10):
 
 
 def grade_attempt(cfg, task, task_cfg, language, rung, code, work_dir):
-    """Write the code, compile and run it in the sandbox under grade.py. Returns the grade dict."""
+    """Write the code, compile and run it in the sandbox under grade.py. Returns the grade dict.
+
+    On a busy machine it first waits for the load to fall, so that the benchmark's own builds are not counted; it marks
+    whatever the load is then, and the grade holds that load and the wait."""
     L = P.load_languages()[language]
     src, build = (os.path.join(work_dir, d) for d in ("src", "build"))
     for d in (src, build):
@@ -230,6 +336,10 @@ def grade_attempt(cfg, task, task_cfg, language, rung, code, work_dir):
         options += ["--mem-mb", str(cfg.sandbox_mem_mb)]
     if cfg.sandbox_cpus:
         options += ["--cpus", str(cfg.sandbox_cpus)]
+    load_1m, load_wait_s = LOAD.settle(LOAD_WAIT_S)     # before t0: the wait is not marking time
+    if load_1m > LOAD.LIMIT:
+        print("warning: marking with a 1-minute load of %.2f, above %.1f: programs may run more slowly"
+              % (load_1m, LOAD.LIMIT), flush=True)
     lines = []
     t0 = time.monotonic()
     started = utc_now()
@@ -250,7 +360,8 @@ def grade_attempt(cfg, task, task_cfg, language, rung, code, work_dir):
     return {"status": "graded", "all_pass": bool(summary.get("all_pass")), "summary": summary, "compile": compile_rec,
             "group_shares": G.group_shares(tests_out), "tests": tests_out, "test_files": names, "rung_policy": task_cfg["rung_policy"],
             "limits_json": os.path.basename(cfg.limits_json), "machine_factor": cfg.machine_factor,
-            "started_utc": started, "grade_wall_s": round(time.monotonic() - t0, 3)}
+            "started_utc": started, "grade_wall_s": round(time.monotonic() - t0, 3), "load_1m": load_1m,
+            "load_wait_s": load_wait_s}
 
 
 def not_graded(reason):
@@ -339,7 +450,7 @@ def attempt_request(cfg, tcfg, model, language, rung, repeat, versions):
     if P.is_questions(tcfg):        # nothing runs, so neither the limits nor the containers are part of the result
         versions = dict(versions, **dict.fromkeys(CONTAINER_FIELDS))
     pr = P.build_prompt(tcfg, rung, language) if tcfg else None
-    body = C.build_body(model, pr["prompt"] if pr else "", cfg.max_tokens, seed, cfg.temperature,
+    body = C.build_body(model, pr["prompt"] if pr else "", cfg.model_max_tokens[model], seed, cfg.temperature,
                         provider=cfg.pins.get(model), reasoning=cfg.reasoning.get(model))
     fp = fingerprint(cfg, model, seed, pr and pr["prompt_sha256"], tcfg and tcfg.get("tests_version"), versions, body)
     return pr, seed, body, fp
@@ -500,6 +611,41 @@ def request_cost(cfg, res):
     return cost(None, "unknown", lookups)
 
 
+def summed_cost(costs):
+    """The cost of one request from those of its tries: their sum, unknown if any of them is. Where cost is not counted
+    each says so, and the last is taken."""
+    last = costs[-1]
+    if len(costs) == 1 or last["source"] == "not-counted":
+        return last
+    lookups = sum(c["lookups"] for c in costs)
+    if any(c["usd"] is None for c in costs):
+        return {"usd": None, "source": "unknown", "lookups": lookups}
+    return {"usd": math.fsum(c["usd"] for c in costs), "source": last["source"], "lookups": lookups}
+
+
+def send_retried(cfg, body, cap_s, money=None):
+    """client.stream_chat, sent again as client.retry_wait says and never once `money` may send no more.
+
+    Returns (the result of the last try, the cost of all tries, [{"status", "wait_s"}] of the retries). The result's
+    wall_s is the last try's own: earlier tries and waits are not in it.
+    """
+    retries, costs, spent, redactions = [], [], 0.0, 0
+    while True:
+        res = C.stream_chat(cfg.base_url, body, cap_s, cfg.api_key, extra_headers=extra_headers(cfg))
+        costs.append(request_cost(cfg, res))
+        spent += res["wall_s"]
+        wait = C.retry_wait(res["http_status"], len(retries), spent, res["retry_after"])
+        if wait is None or (money is not None and not money.may_send()):
+            break
+        time.sleep(wait)
+        spent += wait
+        retries.append({"status": res["http_status"], "wait_s": wait})
+        redactions += res.get("redactions", 0)
+    if redactions:
+        res["redactions"] = res.get("redactions", 0) + redactions
+    return res, summed_cost(costs), retries
+
+
 def served_provider(router):
     """The name of the provider openrouter_metadata marks as selected, or None."""
     try:
@@ -613,7 +759,7 @@ def add_recorded_costs(cfg, money):
     return 0
 
 
-def build_record(cfg, tcfg, model, task, language, rung, repeat, versions, trusted_table):
+def build_record(cfg, tcfg, model, task, language, rung, repeat, versions, trusted_table, money=None):
     """Make the request for one attempt and assemble the (unsealed) record.
 
     "versions" is the record of the run: the version of the tests, the limits fingerprint, the container version and
@@ -622,9 +768,8 @@ def build_record(cfg, tcfg, model, task, language, rung, repeat, versions, trust
     """
     pr, seed, body, fp = attempt_request(cfg, tcfg, model, language, rung, repeat, versions)
     started = utc_now()
-    res = C.stream_chat(cfg.base_url, body, cfg.cap_s, cfg.api_key, extra_headers=extra_headers(cfg))
+    res, cost, retries = send_retried(cfg, body, cfg.cap_s, money)
     finished = utc_now()
-    cost = request_cost(cfg, res)
     asks = P.is_questions(tcfg)
     if res["error"]:
         ex = {"rule_version": X.EXTRACT_VERSION, "status": "no-code", "branch": ENDPOINT_ERROR, "code": None}
@@ -667,6 +812,8 @@ def build_record(cfg, tcfg, model, task, language, rung, repeat, versions, trust
         record["start"] = pr["start"]
     if asks:
         record.update(task_kind=P.QUESTIONS, code_files=pr["code_files"], forbidden_tool_calls=res["tool_calls"])
+    if retries:
+        record["retries"] = retries
     if "redactions" in res:                 # the server sent the key back, even if what held it was not kept
         record["redactions"] = res["redactions"]
     return record
@@ -680,19 +827,20 @@ def warn_unreasoned(cfg, model, what, served, tokens, text=""):
         print("warning: reasoning asked (effort %s) and none seen: %s" % (asked["effort"], what), flush=True)
 
 
-def warmup(cfg, model, seed):
+def warmup(cfg, model, seed, money=None):
     """Send the warm-up and save its record. Returns (ok, record path, cost)."""
     asked = cfg.reasoning.get(model)
     reasons = asked is not None and asked["effort"] != "none"
-    max_tokens = min(WARMUP_REASONING_TOKENS, cfg.max_tokens) if reasons else WARMUP_TOKENS
+    max_tokens = min(WARMUP_REASONING_TOKENS, cfg.model_max_tokens[model]) if reasons else WARMUP_TOKENS
     body = C.build_body(model, WARMUP_PROMPT, max_tokens, seed, cfg.temperature, provider=cfg.pins.get(model),
                         reasoning=asked)
-    res = C.stream_chat(cfg.base_url, body, min(cfg.cap_s, 300), cfg.api_key, extra_headers=extra_headers(cfg))
-    cost = request_cost(cfg, res)
+    res, cost, retries = send_retried(cfg, body, min(cfg.cap_s, 300), money)
     rec = {"kind": "warmup", "harness_version": A.HARNESS_VERSION, "model": model, "started_utc": utc_now(),
            "scored": False, "error": res["error"], "capped": res["capped"], "wall_s": res["wall_s"],
            "ttft_s": res["ttft_s"], "answer_head": res["content"][:80], "timings": res["timings"],
            "usage": res["usage"], "billing": cfg.billing, "cost": cost, "provider": provider_record(cfg, model, res)}
+    if retries:
+        rec["retries"] = retries
     if "redactions" in res:
         rec["redactions"] = res["redactions"]
     rec = A.seal(rec)
@@ -750,6 +898,11 @@ def parse_args(argv):
     ap.add_argument("--cap-s", type=float, default=None, help="wall-clock cap per attempt, seconds (default 1200)")
     ap.add_argument("--budget-usd", type=float, default=None,
                     help="cost cap in USD, required when the endpoint bills per request")
+    ap.add_argument("--stop-at", type=utc_time, default=None, metavar="TIME",
+                    help="UTC time, as 2027-01-31T18:00:00Z, from which no warm-up or attempt is started (exit 8)")
+    ap.add_argument("--start-cache", default=None, metavar="DIR",
+                    help="folder that keeps the starting-program checks that passed, so that they are not made again")
+    ap.add_argument("--no-start-cache", action="store_true", help="mark every starting program, whatever --start-cache holds")
     ap.add_argument("--no-warmup", action="store_true")
     ap.add_argument("--gate-cmd", default=None, help="run before each attempt (and the warm-up); non-zero exit aborts the run")
     ap.add_argument("--no-grade", action="store_true")
@@ -862,7 +1015,7 @@ def main(argv=None):
         return 2
     if not cfg.no_grade:
         try:
-            if not check_start_programs(cfg, tasks):
+            if not timed_start_checks(cfg, tasks, versions):
                 print("ABORT: gate failed before marking a starting program", file=sys.stderr)
                 return 3
         except ValueError as exc:
@@ -873,16 +1026,21 @@ def main(argv=None):
         code = add_recorded_costs(cfg, money)
         if code:
             return code
-    failure = 0
+    failure, stopped = 0, False
     for model in cfg.models:
         code = run_model(cfg, model, tasks, versions, trusted_table, money)
         if code in (2, 3) or money.unknown:
             return code
-        if code != 6:               # at the cap the other models still get their grade-only work done
+        if code == STOPPED:
+            stopped = True
+        elif code != 6:             # at the cap the other models still get their grade-only work done
             failure = failure or code
     if money.refused:
         print("cost cap reached: %.6g USD spent of %.6g; nothing more was sent" % (money.spent(), money.cap), file=sys.stderr)
         return 6
+    if stopped:
+        print(STOP_NOTE, file=sys.stderr)
+        return failure or STOPPED
     return failure
 
 
@@ -915,6 +1073,7 @@ def run_model(cfg, model, tasks, versions, trusted_table, money):
     done, skipped, regraded, errors, consecutive = [], [], [], 0, 0
     first = True
     capped_out = False          # a request of this model was not sent because of the cap
+    stopped = False             # an attempt of this model was not started because of --stop-at
 
     def finish(code):
         summ = A.seal({"kind": "run-summary", "harness_version": A.HARNESS_VERSION, "model": model,
@@ -952,12 +1111,16 @@ def run_model(cfg, model, tasks, versions, trusted_table, money):
             capped_out = True
             print("%s not sent (cost cap reached)" % aid)
             continue
+        if past(cfg.stop_at):
+            stopped = True
+            print("%s %s" % (aid, NOT_STARTED))
+            continue
         if not run_gate(cfg.gate_cmd):
             print("ABORT: gate command failed before %s; nothing written for it" % aid, file=sys.stderr)
             return 3
         if first and not cfg.no_warmup:
             first = False
-            ok, wpath, cost = warmup(cfg, model, cfg.seed_base)
+            ok, wpath, cost = warmup(cfg, model, cfg.seed_base, money)
             print("warm-up %s -> %s" % ("ok" if ok else "FAILED", wpath))
             money.add(cost, wpath)
             if money.unknown:           # before the failed warm-up: an unknown cost stops the whole run
@@ -969,8 +1132,12 @@ def run_model(cfg, model, tasks, versions, trusted_table, money):
                 capped_out = True
                 print("%s not sent (cost cap reached)" % aid)
                 continue
+            if past(cfg.stop_at):           # the warm-up took the run past the time
+                stopped = True
+                print("%s %s" % (aid, NOT_STARTED))
+                continue
         first = False
-        rec = build_record(cfg, tcfg, model, task, language, rung, repeat, versions, trusted_table)
+        rec = build_record(cfg, tcfg, model, task, language, rung, repeat, versions, trusted_table, money)
         A.write_record(rec_path, rec)
         rec = A.load_verified(rec_path)
         print("%s %s extraction=%s/%s wall=%ss ttft=%s" % (aid, rec["outcome"], rec["extraction"]["status"],
@@ -997,7 +1164,7 @@ def run_model(cfg, model, tasks, versions, trusted_table, money):
         if money.unknown:               # after the grade, which needs no request
             unknown_cost(rec_path)
             return finish(6)
-    return finish(6 if capped_out else 0)
+    return finish(6 if capped_out else STOPPED if stopped else 0)
 
 
 def grade_one(cfg, task, tcfg, rec, rec_path, language, rung):

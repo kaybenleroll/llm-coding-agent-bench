@@ -2,18 +2,21 @@
 
 One Relay serves one role of one run. The agent, which has no network, posts its chat requests to the socket; the relay
 rebuilds each body from an allowlist, adds the key, forwards one request at a time and passes the streamed reply on line
-by line. It holds the request cap and the budget, and writes a ledger: one JSON line, fsynced, before a request is sent
-and another when it ends.
+by line. A request answered with 429 or 500 to 599 is sent again (client.retry_wait) while the agent waits: one request
+of the agent's, with one "start" and one "end" line, whatever the number of tries. It holds the request cap and the
+budget, and writes a ledger: one JSON line, fsynced, before a request is sent and another when it ends.
 
     with Relay(cfg, money, Role(...), socket_path, ledger_path) as relay:
         ...run the agent; on a kill, relay.abort()...
-    relay.requests, relay.refusals, relay.upstream_errors, money.unknown, relay.lookup_wait_s()
+    relay.requests, relay.refusals, relay.upstream_errors, relay.retries, money.unknown, relay.lookup_wait_s(),
+    relay.retry_wait_s()
 
 `cfg` is what run.py's configure() leaves (base_url, kind, billing, api_key, budget_usd, pins) and `money` is the one
 run.Money of the invocation. A URL or key refused by client.check_endpoint raises ValueError before anything is made.
 
 Ledger lines, by "event": "start" (before sending), "id" (the reply's id, as soon as it is known, so that the cost of a
-request with no "end" line can be looked up), "end" and "refused" (nothing was sent).
+request with no "end" line can be looked up), "end" (its "retries" lists each try that was repeated) and "refused"
+(nothing was sent).
 """
 import dataclasses
 import http.client
@@ -458,9 +461,11 @@ class _Flight:
 
     def __init__(self):
         self.sock, self.cancelled = None, False
+        self.stopped = threading.Event()        # set by cancel(): ends a wait before a retry at once
 
     def cancel(self):
         self.cancelled = True
+        self.stopped.set()
         sock = self.sock
         try:
             if sock is not None:
@@ -602,8 +607,9 @@ class _Handler(BaseHTTPRequestHandler):
 
 
 class Relay:
-    """See the module text. `requests` counts those forwarded; `refusals` holds {"reason", "detail"} for those that
-    were not ("budget", "requests", "unknown-cost" or "bad-request"); `upstream_errors` holds {"kind", "status",
+    """See the module text. `requests` counts those forwarded; `retries` holds {"n", "status", "wait_s"} for each try
+    that was repeated; `refusals` holds {"reason", "detail"}
+    for those that were not ("budget", "requests", "unknown-cost" or "bad-request"); `upstream_errors` holds {"kind", "status",
     "message"}, kind "context-length" for a conversation too long for the model, else "http", "stream", "connection"
     or "relay" (a fault of the relay itself). Messages are redacted."""
 
@@ -620,6 +626,8 @@ class Relay:
         self._closed, self._flight, self._server = False, None, None
         self._clients = set()
         self._lookup_s, self._lookup_since = 0.0, None
+        self.retries = []
+        self._retry_s, self._retry_since = 0.0, None
 
     def start(self):
         os.makedirs(os.path.dirname(os.path.abspath(self.ledger_path)), exist_ok=True)
@@ -668,6 +676,12 @@ class Relay:
         """Seconds spent so far looking up costs, which the agent spent waiting: not part of the run's wall time."""
         since = self._lookup_since
         return self._lookup_s + (time.monotonic() - since if since is not None else 0.0)
+
+    def retry_wait_s(self):
+        """Seconds spent so far on tries that were repeated and on the waits before them, which the agent spent
+        waiting: not part of the run's wall time."""
+        since = self._retry_since
+        return self._retry_s + (time.monotonic() - since if since is not None else 0.0)
 
     def _ledger(self, event, **fields):
         line = json.dumps(dict({"event": event, "role": self.role.name, "model": self.role.model}, **fields))
@@ -737,9 +751,6 @@ class Relay:
         self.requests += 1
         n, started, t0 = self.requests, R.utc_now(), time.monotonic()
         self._ledger("start", n=n, billing=cfg.billing, started_utc=started)
-        res = {"sent": False, "http_status": None, "usage": None, "timings": None, "id": None, "response_model": None,
-               "router": None, "finish_reason": None, "done": False}
-        fault = None            # (kind, message) of what went wrong upstream
         done = threading.Event()
 
         def watch():            # a client that closes while the endpoint is silent is noticed too
@@ -753,37 +764,35 @@ class Relay:
         headers = dict({"Content-Type": "application/json", "Accept": "text/event-stream"}, **R.extra_headers(cfg))
         if cfg.api_key:
             headers["Authorization"] = "Bearer " + cfg.api_key
-        conn = C._connection(u, C.CONNECT_S)
+        retries, costs = [], []
         try:
-            conn.connect()
-            sock = flight.sock = conn.sock      # stored first, then the check: either this or cancel() sees the other
-            if not flight.cancelled:
-                sock.settimeout(self.role.idle_s)
-                res["sent"] = True
-                conn.request("POST", u.path, data, headers)
-                resp = conn.getresponse()
-                res["http_status"] = resp.status
-                if resp.status != 200:
-                    fault = ("http", "HTTP %d: %s" % (resp.status, _error_text(resp, sock, redact)))
-                else:
-                    fault = self._pump(handler, resp, res, redact, flight, n)
-                    if fault is None and not flight.cancelled and not res["done"] and res["finish_reason"] is None:
-                        fault = ("connection", "truncated stream (no [DONE] and no finish_reason)")
-        except Exception as exc:                # noqa: BLE001  errors are data here
-            fault = ("connection", "%s: %s" % (type(exc).__name__, exc))
+            while True:
+                tried = time.monotonic()
+                res, fault = self._try(handler, data, u, headers, redact, flight, n)
+                failed_s = time.monotonic() - tried
+                wait = None
+                if not flight.cancelled:
+                    wait = C.retry_wait(res["http_status"], len(retries), self._retry_s + failed_s, res["retry_after"])
+                if wait is None or not self.money.may_send():
+                    break
+                self._retry_s += failed_s
+                self._retry_since = time.monotonic()
+                flight.stopped.wait(wait)
+                self._retry_s, self._retry_since = self.retry_wait_s(), None
+                if flight.cancelled:
+                    break                       # the failed try stands as the request's outcome
+                retries.append({"status": res["http_status"], "wait_s": wait})
+                self.retries.append(dict(retries[-1], n=n))
+                costs.append(R.request_cost(self.cfg, res))       # no lookup: a reply that is not 200 needs none
         finally:
             done.set()
-            try:
-                conn.close()
-            except OSError:
-                pass
         cancelled = flight.cancelled
         if cancelled and fault and fault[0] == "connection":
             fault = None                        # the cancel broke the connection, not the endpoint
         wall_s = round(time.monotonic() - t0, 3)
 
         self._lookup_since = time.monotonic()   # the reply's end is held back until its cost is known
-        cost = R.request_cost(cfg, res)
+        cost = R.summed_cost(costs + [R.request_cost(cfg, res)])
         lookup_s = time.monotonic() - self._lookup_since if cost["lookups"] else 0.0
         self._lookup_s, self._lookup_since = self._lookup_s + lookup_s, None
         self.money.add(cost, self.ledger_path)
@@ -796,7 +805,7 @@ class Relay:
                      response_id=res["id"], provider=redact(provider), tokens=redact(R.token_record(res)),
                      usd=cost["usd"], cost_source=cost["source"], lookups=cost["lookups"],
                      finish_reason=res["finish_reason"], cancelled=cancelled, error=error, refusal=None,
-                     redactions=redactions)
+                     redactions=redactions, retries=retries)
 
         if error and not handler.streaming:
             status = res["http_status"]
@@ -814,6 +823,38 @@ class Relay:
                 handler.wfile.flush()
             except OSError:
                 handler.close_connection = True
+
+    def _try(self, handler, data, u, headers, redact, flight, n):
+        """Sends the request once and passes on a reply that streams. Returns (what the ledger needs of it, the fault
+        as (kind, message) or None)."""
+        res = {"sent": False, "http_status": None, "usage": None, "timings": None, "id": None, "response_model": None,
+               "router": None, "finish_reason": None, "done": False, "retry_after": None}
+        fault = None            # (kind, message) of what went wrong upstream
+        conn = C._connection(u, C.CONNECT_S)
+        try:
+            conn.connect()
+            sock = flight.sock = conn.sock      # stored first, then the check: either this or cancel() sees the other
+            if not flight.cancelled:
+                sock.settimeout(self.role.idle_s)
+                res["sent"] = True
+                conn.request("POST", u.path, data, headers)
+                resp = conn.getresponse()
+                res["http_status"] = resp.status
+                if resp.status != 200:
+                    res["retry_after"] = C.retry_after_s(resp.getheader("Retry-After"))
+                    fault = ("http", "HTTP %d: %s" % (resp.status, _error_text(resp, sock, redact)))
+                else:
+                    fault = self._pump(handler, resp, res, redact, flight, n)
+                    if fault is None and not flight.cancelled and not res["done"] and res["finish_reason"] is None:
+                        fault = ("connection", "truncated stream (no [DONE] and no finish_reason)")
+        except Exception as exc:                # noqa: BLE001  errors are data here
+            fault = ("connection", "%s: %s" % (type(exc).__name__, exc))
+        finally:
+            try:
+                conn.close()
+            except OSError:
+                pass
+        return res, fault
 
     def _pump(self, handler, resp, res, redact, flight, n):
         """Passes the reply's lines on as they arrive, noting what the ledger needs. Returns a fault, or None.

@@ -52,7 +52,7 @@ A finding, or a gate that fails, is skipped or is unavailable, means no merge.
 
 Stop on:
 
-- the same failure 3 times;
+- the same failure 3 times (upstream 429 or 5xx voids that a benchmark run records do not count; the runner drops a model after two strikes);
 - any leak hit;
 - a podman or sudo problem (the maintainer runs the podman fix script once);
 - a design change the plan does not settle, such as a limit that breaks the 2 s floor or the gap-of-16 rule;
