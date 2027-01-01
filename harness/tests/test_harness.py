@@ -2644,7 +2644,7 @@ class UnknownCostTests(CostBase):
 
     def test_the_waits_between_lookups_are_about_a_minute_and_bounded(self):
         mock.patch.stopall()                    # the real delays, with no real waiting
-        with mock.patch.object(R.time, "sleep") as sleep, \
+        with run_sleeps() as sleep, \
                 mock.patch.object(R.C, "lookup_generation", return_value=None) as lookup:
             cfg = mock.Mock(base_url="http://127.0.0.1:1/v1", api_key=KEY)
             self.assertEqual(R.looked_up_cost(cfg, "gen-1"), (None, 7))
@@ -2861,14 +2861,24 @@ class UnknownCostTests(CostBase):
         self.assertEqual(self.rec(rep=3)["cost"], {"usd": 0.3, "source": "usage", "lookups": 0})
 
 
+@contextlib.contextmanager
+def run_sleeps():
+    """A stand-in for run.py's sleeps alone, noting them. Patching time.sleep itself would also note the polling of
+    subprocess (host_versions waits for wslinfo with a timeout)."""
+    sleep = mock.Mock()
+    with mock.patch.object(R, "time", mock.Mock(wraps=time, sleep=sleep)):
+        yield sleep
+
+
 class RetryTests(CostBase):
-    """The waits are patched and time.sleep is a stand-in that notes them."""
+    """The waits are patched and run.py's sleep is a stand-in that notes them."""
 
     def setUp(self):
         super().setUp()
-        for patch in (mock.patch.object(C, "RETRY_WAITS", REAL_WAITS), mock.patch.object(R.time, "sleep")):
-            self.sleep = patch.start()
-            self.addCleanup(patch.stop)
+        waits = mock.patch.object(C, "RETRY_WAITS", REAL_WAITS)
+        waits.start()
+        self.addCleanup(waits.stop)
+        self.sleep = self.enterContext(run_sleeps())
 
     def waits(self):
         return [c.args[0] for c in self.sleep.call_args_list if c.args[0]]

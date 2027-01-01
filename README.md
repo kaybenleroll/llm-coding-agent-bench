@@ -12,7 +12,7 @@ Benchmark language models on coding tasks and as coding agents, against any endp
 
 ## What is here now
 
-Four tasks, T1 to T4, each with three levels (0, 1, 2) and six languages (Python, Go, Rust, TypeScript, C++, Java). The harness asks a model for one complete program per attempt (single shot, no tools), compiles and runs it in a container against hidden test files, and saves a record of each attempt.
+Four tasks are published here, T1 to T4, each with three levels (0, 1, 2) and six languages (Python, Go, Rust, TypeScript, C++, Java). The harness asks a model for one complete program per attempt (single shot, no tools), compiles and runs it in a container against hidden test files, and saves a record of each attempt.
 
 | Task | Name in the harness | What the program does |
 |---|---|---|
@@ -20,6 +20,17 @@ Four tasks, T1 to T4, each with three levels (0, 1, 2) and six languages (Python
 | T2 | `aggregation` | Record aggregation with range queries |
 | T3 | `orderbook` | Limit order book |
 | T4 | `graph` | Shortest distances and shortest-path counts |
+
+Four further kinds of exercise, T5 to T8, also exist, each in the same six languages with one level:
+
+| Kind | The model gets | The model must |
+|---|---|---|
+| T5 bug fix | A program with faults and an error report | Fix it |
+| T6 new feature | A working program and a request | Add the feature |
+| T7 speed fix | A correct but slow program | Make it fast enough |
+| T8 code questions | Some code and questions | Give exact answers |
+
+There are three exercises each of T5, T6 and T7. Only the support for them is in this repository: the harness can hand a program to the model as [starting code](harness/README.md#starting-code) and mark [code questions](harness/README.md#code-questions). Their task texts, starting programs, test files and time limits are not, so they cannot be run from this repository.
 
 Agent runs are also in place: `harness/agent_run.py` has the Pi coding agent plan, scout or write the program in a container with no network (see [harness/README.md](harness/README.md#agent-runs)).
 
@@ -109,7 +120,7 @@ The folders `tests/T1` to `tests/T4` hold the test files for `recurrence`, `aggr
 
 ## Status
 
-Early. In place: the language containers and the program timing, the harness, the task texts and examples, and the tool that fetches and checks the test files. Also in place: the published limits, the trusted flags and the list of test files. Also in place: the published test archive (test version 1). Not yet: the final checks (issue #17).
+Early. In place: the language containers and the program timing, the harness, the task texts and examples, and the tool that fetches and checks the test files. Also in place: the published limits, the trusted flags and the list of test files. Also in place: the published test archive (test version 1). The final checks of T1 to T4, a run from a fresh copy and a rebuild of test version 1, are done (issue #17). Not yet: publishing the task texts and starting programs of T5 to T8 (issue #112) and their hidden tests (issue #88), a command here that runs all exercises as one suite, and a check that the whole benchmark runs from the published material alone (issue #113).
 
 ## Maintainers
 
