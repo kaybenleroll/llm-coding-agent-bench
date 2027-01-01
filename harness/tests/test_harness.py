@@ -16,6 +16,7 @@ import ssl
 import subprocess
 import sys
 import time
+import types
 import unittest
 from unittest import mock
 
@@ -28,6 +29,7 @@ import client as C       # noqa: E402
 import config as CF      # noqa: E402
 import extract as X      # noqa: E402
 import limits as L       # noqa: E402
+import load as LOAD      # noqa: E402
 import prompt as P       # noqa: E402
 import run as R          # noqa: E402
 from mock_server import MockServer, make_certs   # noqa: E402
@@ -60,9 +62,10 @@ REAL_WAITS = C.RETRY_WAITS
 
 
 def setUpModule():
-    # no test waits for real before a retry
+    # no test waits for real before a retry, or for the machine these tests run on to be idle
     unittest.addModuleCleanup(mock.patch.stopall)
     mock.patch.object(C, "RETRY_WAITS", (0.0, 0.0, 0.0)).start()
+    mock.patch.object(LOAD, "load_1m", return_value=0.0).start()
 
 
 class PromptTests(unittest.TestCase):
@@ -906,6 +909,9 @@ class TimeMachineTests(unittest.TestCase):
         self.tool = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
         with mock.patch.object(sys, "path", list(sys.path)), mock.patch.object(sys, "dont_write_bytecode", True):
             loader.exec_module(self.tool)
+        patch = mock.patch.object(self.tool.LOAD, "load_1m", return_value=0.5)
+        self.load = patch.start()
+        self.addCleanup(patch.stop)
 
     def run_tool(self, *args):
         out, err = io.StringIO(), io.StringIO()
@@ -920,13 +926,28 @@ class TimeMachineTests(unittest.TestCase):
         status, out, err, _ = self.run_tool()
         self.assertEqual(status, 0, err)
         self.assertEqual(json.loads(out), {"result_s": 3.0, "published_s": published,
-                                           "factor": round(3.0 / published, 6)})
+                                           "factor": round(3.0 / published, 6), "load_1m": 0.5})
 
     def test_the_flag_overrides_the_limits_file(self):
         with mock.patch.object(self.tool, "LIMITS_PATH", os.path.join(WORK, "no-such-limits.json")):
             status, out, err, _ = self.run_tool("--published", "2")
         self.assertEqual(status, 0, err)
-        self.assertEqual(json.loads(out), {"result_s": 3.0, "published_s": 2.0, "factor": 1.5})
+        self.assertEqual(json.loads(out), {"result_s": 3.0, "published_s": 2.0, "factor": 1.5, "load_1m": 0.5})
+
+    def test_a_busy_machine_is_not_timed_unless_the_load_is_allowed(self):
+        self.load.return_value = LOAD.LIMIT + 0.01
+        status, out, err, timed = self.run_tool("--published", "2")
+        self.assertEqual((status, out, timed), (2, "", False))
+        self.assertIn("the 1-minute load is 2.01, above 2.0", err)
+        self.assertIn("--allow-load", err)
+        status, out, err, timed = self.run_tool("--published", "2", "--allow-load")
+        self.assertEqual((status, timed, json.loads(out)["load_1m"]), (0, True, 2.01))
+        self.assertIn("warning: the 1-minute load is 2.01", err)
+
+    def test_a_load_at_the_threshold_is_not_busy(self):
+        self.load.return_value = LOAD.LIMIT
+        status, _, err, timed = self.run_tool("--published", "2")
+        self.assertEqual((status, err, timed), (0, "", True))
 
     def test_a_missing_or_unreadable_limits_file_is_an_error(self):
         os.makedirs(WORK, exist_ok=True)
@@ -943,6 +964,57 @@ class TimeMachineTests(unittest.TestCase):
                     status, out, err, timed = self.run_tool()
                 self.assertEqual((status, out, timed), (2, "", False))
                 self.assertIn("cannot read the published result (or give --published)", err)
+
+
+class FakeClock:
+    """In place of the time module: a sleep moves the clock at once."""
+
+    def __init__(self):
+        self.now, self.slept = 100.0, []
+
+    def monotonic(self):
+        return self.now
+
+    def sleep(self, seconds):
+        self.slept.append(seconds)
+        self.now += seconds
+
+
+class LoadTests(unittest.TestCase):
+    """The wait for a busy machine, and what a marking says of it. No load is read and nothing sleeps."""
+
+    def settle(self, loads, wait_s=600):
+        clock = FakeClock()
+        with mock.patch.object(LOAD, "load_1m", side_effect=loads), mock.patch.object(LOAD, "time", clock):
+            return LOAD.settle(wait_s), clock.slept
+
+    def test_an_idle_machine_is_not_waited_for(self):
+        self.assertEqual(self.settle([LOAD.LIMIT]), ((LOAD.LIMIT, 0.0), []))
+
+    def test_the_wait_ends_when_the_load_has_fallen_or_the_time_is_up(self):
+        self.assertEqual(self.settle([3.0, 2.5, 1.5]), ((1.5, 10.0), [5.0, 5.0]))
+        self.assertEqual(self.settle([3.0, 2.9, 2.8, 2.7], wait_s=12), ((2.7, 12.0), [5.0, 5.0, 2.0]))
+
+    def marked(self, loads):
+        """(the grade, what was printed) of a program marked with these loads; nothing is compiled or run."""
+        cfg = types.SimpleNamespace(limits_json=os.path.join(TINY, "limits.json"), machine_factor=1.0,
+                                    sandbox_mem_mb=None, sandbox_cpus=None, compile_timeout_s=60)
+        tcfg = {"tests_dir": os.path.join(TINY, "tests"), "rung_policy": "own"}
+        out = io.StringIO()
+        with mock.patch.object(LOAD, "load_1m", side_effect=loads), mock.patch.object(LOAD, "time", FakeClock()), \
+                mock.patch.object(R.G, "grade_dir", return_value={"all_pass": True}), contextlib.redirect_stdout(out):
+            grade = R.grade_attempt(cfg, "tiny", tcfg, "python", 0, GOOD, os.path.join(WORK, "load-marking"))
+        return grade, out.getvalue()
+
+    def test_a_marking_holds_the_load_and_the_wait_which_is_not_marking_time(self):
+        grade, out = self.marked([2.6, 1.9])
+        self.assertEqual((grade["status"], grade["load_1m"], grade["load_wait_s"], out), ("graded", 1.9, 5.0, ""))
+        self.assertLess(grade["grade_wall_s"], 5)
+
+    def test_a_machine_that_stays_busy_is_marked_all_the_same_with_a_warning(self):
+        grade, out = self.marked([2.5] * 100)
+        self.assertEqual((grade["status"], grade["load_1m"], grade["load_wait_s"]), ("graded", 2.5, R.LOAD_WAIT_S))
+        self.assertIn("warning: marking with a 1-minute load of 2.50, above 2.0", out)
 
 
 class CommittedConfigTests(unittest.TestCase):

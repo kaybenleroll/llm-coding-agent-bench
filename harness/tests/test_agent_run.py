@@ -32,6 +32,7 @@ import agent_run as AR   # noqa: E402
 import archive as A      # noqa: E402
 import client as C       # noqa: E402
 import config as CF      # noqa: E402
+import load as LOAD      # noqa: E402
 import prompt as P       # noqa: E402
 import relay as RL       # noqa: E402
 import run as R          # noqa: E402
@@ -46,9 +47,10 @@ CONTEXT_ERROR = {"error": {"message": "This model's maximum context length is 10
 
 
 def setUpModule():
-    # no test waits for real before a retry
+    # no test waits for real before a retry, or for the machine these tests run on to be idle
     unittest.addModuleCleanup(mock.patch.stopall)
     mock.patch.object(C, "RETRY_WAITS", (0.0, 0.0, 0.0)).start()
+    mock.patch.object(LOAD, "load_1m", return_value=0.0).start()
 
 
 def call(name, **args):

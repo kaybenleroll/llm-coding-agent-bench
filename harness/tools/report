@@ -24,6 +24,7 @@ sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import archive as A     # noqa: E402
 import client as C      # noqa: E402
+import load as LOAD     # noqa: E402
 import run as R         # noqa: E402
 
 NOT_COUNTED_BILLING = {"free": "free", "time": "time-billed"}
@@ -66,7 +67,8 @@ def read_attempt(path):
     try:
         a = {"rec": rec, "name": row_name(rec), "cell": (rec["task"], rec["rung"], rec["language"], rec["repeat"]),
              "status": "not graded", "passed": False, "share": 0.0, "no_code": False, "grader_version": None,
-             "tests": None, "asked": rec.get("task_kind") == "questions", "marks": None}
+             "tests": None, "asked": rec.get("task_kind") == "questions", "marks": None,
+             "ran": False, "load": None, "busy": False}     # of a marking that ran a program
         # "served": there was a reply to look at; a void run, a refusal or a cap before any reply leaves none
         extra = (rec.get("fingerprint") or {}).get("extra_body") or {}
         a.update(effort=(extra.get("reasoning") or {}).get("effort"),
@@ -86,6 +88,9 @@ def read_attempt(path):
                      grader_version=summary["grader_version"])
             if a["asked"]:
                 a["marks"] = {k: grade[k] for k in ("correct", "total", "format_failures", "forbidden_attempts")}
+            else:
+                marked_at = grade.get("load_1m")        # None in a marking made before the load was recorded
+                a.update(ran=True, load=marked_at, busy=marked_at is not None and marked_at > LOAD.LIMIT)
             if "tests" in grade:
                 a["tests"] = {t["test"]: t["status"] == "pass" for t in grade["tests"]}
         elif grade["status"] == "not-graded" and grade["reason"].startswith("extraction-"):
@@ -485,6 +490,22 @@ def reasoning_lines(models):
     return lines
 
 
+def load_lines(models):
+    """How many of the markings that ran a program were made above the load limit, which attempts those are, and how
+    many do not say. No line without such a marking."""
+    ran = [a for name in sorted(models) for a in models[name]["attempts"].values() if a["ran"]]
+    if not ran:
+        return []
+    busy = sorted(str(a["rec"].get("attempt_id")) for a in ran if a["busy"])
+    unrecorded = sum(a["load"] is None for a in ran)
+    line = "graded with load above %.1f: %d of %d" % (LOAD.LIMIT, len(busy), len(ran))
+    if busy:
+        line += " (%s)" % ", ".join(busy)
+    if unrecorded:
+        line += "; load not recorded: %d" % unrecorded
+    return ["", line]
+
+
 def mode_of(a):
     return a["rec"]["role"] if a["rec"].get("kind") == AGENT_KIND else "single-reply"
 
@@ -570,6 +591,7 @@ def report(label, every):
         tail += unmarked(others)
     # for every row, of programs and questions alike
     machine = [x for line in settings_lines(every, host=True) + reasoning_lines(every) for x in ("", line)]
+    machine += load_lines(every)
     questions = questions_section(asked)
     if not models:
         head = "Results: %s" % label + ("" if asked else "   No marked runs.")

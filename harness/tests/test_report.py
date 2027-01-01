@@ -35,7 +35,7 @@ class Base(unittest.TestCase):
 
     def attempt(self, model="alder", task="graph", level=0, language="go", repeat=1, passed=4, grade="graded",
                 wall_s=10, billing="per-request", usd=0.01, fingerprint=(), grader="3", folder=None, block=None,
-                tests=None, **more):
+                tests=None, load=None, **more):
         """A record and its grade. passed is out of 4 tests; grade is a status, a not-graded reason or None."""
         cost = {"usd": usd, "source": "usage" if usd is not None else "unknown"}
         if billing != "per-request":
@@ -64,6 +64,8 @@ class Base(unittest.TestCase):
             made["start"] = block
         if tests is not None:       # {test name: whether it passed}
             made["tests"] = [{"test": n, "status": "pass" if ok else "wrong-answer"} for n, ok in tests.items()]
+        if load is not None:
+            made["load_1m"] = load
         A.write_record(A.grade_path(path), made)
         return path
 
@@ -99,6 +101,24 @@ class Base(unittest.TestCase):
         """The table lines of one section, without the separator."""
         body = (text or self.report()).split("## %s\n\n" % title)[1].split("\n\n")[0].strip().split("\n")
         return [body[0]] + body[2:]
+
+
+class Load(Base):
+    def test_the_attempts_marked_on_a_busy_machine_are_named(self):
+        self.attempt(repeat=1, load=2.5, attempt_id="busy-one")
+        self.attempt(repeat=2, load=2.0, attempt_id="at-the-threshold")
+        self.attempt(repeat=3)                                  # marked before the load was recorded
+        self.attempt(repeat=4, grade="extraction-no-code")      # nothing was run
+        self.agent("birch", load=3.0, attempt_id="busy-agent")
+        self.assertIn("\ngraded with load above 2.0: 2 of 4 (busy-agent, busy-one); load not recorded: 1\n", self.report())
+
+    def test_all_recorded_and_none_busy(self):
+        self.attempt(load=0.4)
+        self.assertIn("\ngraded with load above 2.0: 0 of 1\n", self.report())
+
+    def test_no_line_without_a_marking_of_a_program(self):
+        self.attempt(grade=None)
+        self.assertNotIn("graded with load", self.report())
 
 
 class VoidTests(Base):

@@ -55,7 +55,7 @@ The folders `tests/T1` to `tests/T4` hold the test files for `recurrence`, `aggr
 
        harness/tools/time_machine
 
-   It times a small program and divides by the published result (`timing_program_s` in `tasks/limits.json`; `--published SECONDS` overrides it). Pass the `factor` it prints to `harness/run.py` and `harness/agent_run.py` as `--machine-factor`, shown as `FACTOR` below. Without the flag the factor is 1.0, so the published limits apply unscaled. To change it after a run, use a new `--archive`: records made with another factor are refused.
+   It times a small program and divides by the published result (`timing_program_s` in `tasks/limits.json`; `--published SECONDS` overrides it). On a machine whose 1-minute load average is above 2.0 it times nothing, unless `--allow-load` is given, and marking on such a machine waits for a while for it to be idle ([machine factor](harness/README.md#machine-factor)). Pass the `factor` it prints to `harness/run.py` and `harness/agent_run.py` as `--machine-factor`, shown as `FACTOR` below. Without the flag the factor is 1.0, so the published limits apply unscaled. To change it after a run, use a new `--archive`: records made with another factor are refused.
 
    If two timings differ by more than about 3%, find what is using the machine and time it again. Use one factor for all the runs you intend to compare.
 

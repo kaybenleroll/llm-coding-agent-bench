@@ -52,6 +52,7 @@ import config as CF      # noqa: E402
 import extract as X      # noqa: E402
 import grade as G        # noqa: E402
 import limits as LIM     # noqa: E402
+import load as LOAD      # noqa: E402
 import prompt as P       # noqa: E402
 import testfiles        # noqa: E402
 import timing           # noqa: E402
@@ -68,6 +69,7 @@ WARMUP_PROMPT = "Reply with the single word OK."
 WARMUP_TOKENS = 16
 # for a warm-up that asks for reasoning: a provider may refuse a max_tokens not above its reasoning budget, at least 1024
 WARMUP_REASONING_TOKENS = 2048
+LOAD_WAIT_S = 180   # the longest a marking waits for a busy machine to settle; see load.py
 LOOKUP_DELAYS = (1, 2, 4, 8, 15, 30)   # seconds between the (at most 7) cost lookups of one reply, 60 in all
 
 
@@ -221,7 +223,10 @@ def some_names(names, show=str, limit=10):
 
 
 def grade_attempt(cfg, task, task_cfg, language, rung, code, work_dir):
-    """Write the code, compile and run it in the sandbox under grade.py. Returns the grade dict."""
+    """Write the code, compile and run it in the sandbox under grade.py. Returns the grade dict.
+
+    On a busy machine it first waits for the load to fall, so that the benchmark's own builds are not counted; it marks
+    whatever the load is then, and the grade holds that load and the wait."""
     L = P.load_languages()[language]
     src, build = (os.path.join(work_dir, d) for d in ("src", "build"))
     for d in (src, build):
@@ -240,6 +245,10 @@ def grade_attempt(cfg, task, task_cfg, language, rung, code, work_dir):
         options += ["--mem-mb", str(cfg.sandbox_mem_mb)]
     if cfg.sandbox_cpus:
         options += ["--cpus", str(cfg.sandbox_cpus)]
+    load_1m, load_wait_s = LOAD.settle(LOAD_WAIT_S)     # before t0: the wait is not marking time
+    if load_1m > LOAD.LIMIT:
+        print("warning: marking with a 1-minute load of %.2f, above %.1f: programs may run more slowly"
+              % (load_1m, LOAD.LIMIT), flush=True)
     lines = []
     t0 = time.monotonic()
     started = utc_now()
@@ -260,7 +269,8 @@ def grade_attempt(cfg, task, task_cfg, language, rung, code, work_dir):
     return {"status": "graded", "all_pass": bool(summary.get("all_pass")), "summary": summary, "compile": compile_rec,
             "group_shares": G.group_shares(tests_out), "tests": tests_out, "test_files": names, "rung_policy": task_cfg["rung_policy"],
             "limits_json": os.path.basename(cfg.limits_json), "machine_factor": cfg.machine_factor,
-            "started_utc": started, "grade_wall_s": round(time.monotonic() - t0, 3)}
+            "started_utc": started, "grade_wall_s": round(time.monotonic() - t0, 3), "load_1m": load_1m,
+            "load_wait_s": load_wait_s}
 
 
 def not_graded(reason):

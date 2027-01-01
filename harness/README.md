@@ -16,6 +16,7 @@ Runs one model through the tasks, one attempt at a time, and marks each program.
 | `answers.py`, `templates/{single_shot,scout}_questions_v1.txt` | [Code questions](#code-questions): prompts, and marking a reply as text |
 | `grade.py` | Compiles and runs a program in the container and compares its output byte for byte |
 | `timing.py`, `limits.py` | Program time as recorded by the timer in the container; published limits and the limit used on a machine |
+| `load.py` | The load of the machine: the [threshold](#machine-factor) above which it is busy, and the wait for it to settle |
 | `testfiles.py`, `tools/fetch_tests` | Download the test archive and check every file against the list in git |
 | `trusted.py` | The trusted table (task, level, language): whether the marking of that combination has been checked |
 | `archive.py` | Attempt records: one sealed JSON file per attempt |
@@ -67,6 +68,15 @@ The key is read before any request or write, also for `--dry-run`. `--api-key` n
 ## Machine factor
 
 `run.py` and `agent_run.py` take `--machine-factor`: a limit used is the published limit times the factor, and at least 2 s. To get it, run `tools/time_machine` on an idle machine and take `factor` from what it prints (this machine's timing program result over `timing_program_s` in `../tasks/limits.json`, or over `--published SECONDS`). The default is 1.0, the published limits unscaled. The factor is part of each record's [fingerprint](#records) (not for planner and scout runs, which are not marked), so to change it use a new `--archive`.
+
+A busy machine runs programs more slowly, so the load is checked against a threshold of 2.0 for the 1-minute load average ([load.py](load.py); a first choice for 8 logical CPUs):
+
+- `tools/time_machine` reads it before it times, and above the threshold measures nothing (exit 2). `--allow-load` measures all the same. The result holds it as `load_1m`.
+- Marking waits, if the load is above the threshold, for up to 3 minutes for it to fall, so that the run's own builds are not counted. It then marks the program whatever the load is, with a warning if it is still above. The marking holds `load_1m` and `load_wait_s`; the wait is not part of `grade_wall_s`. The [report](#report) lists the attempts marked above the threshold.
+
+To mark an attempt again, on an idle machine move its `.grade.json` out of the way (keep it) and run the same command with `--stop-at 2000-01-01T00:00:00Z`. The stored program is marked, with the same machine factor, and no request is sent to a model. Without that flag the command would also run any attempt that is missing, which may cost money.
+
+Under WSL the load average probably does not include what the Windows host is doing (inferred, not checked): make sure that it is idle too.
 
 ## Measuring limits
 
@@ -373,6 +383,7 @@ The archive of [agent runs](#agent-runs) (`results-agent`) is read the same way,
 - Cost is the sum of the known costs. An unknown one is counted, as `>=$x (n unknown)` or `unknown (n)`; `free` and `time-billed` endpoints show as such. `other spend` is the warm-ups and the attempts that are not counted. A cost that a later resume looked up is not stored, so it stays unknown here.
 - For every row of attempts, programs and code questions alike, a line in the header says in how many served attempts reasoning was seen (reasoning tokens above 0, or for a single reply reasoning text) and the [effort asked for](#reasoning) (`unset` if none). An attempt with no served reply (an endpoint error, a refusal, or a cap before anything of a reply arrived) is not counted.
 - The table of cut-offs gives, for each task and row (single replies and agent runs have rows of their own; planner and scout runs are not counted), the counted attempts whose last reply ended at the length limit (`finish_reason` `length`), and of those how many failed: `cut off (of which failed)`. For an agent run the reason is `relay_finish_reason`, from the relay's ledger. A command in the container can send requests of its own, so this is strong evidence, not proof. A record made before that field has only Pi's word; such a cell is marked `[1]`.
+- The header line `graded with load above 2.0: N of M` counts the markings that ran a program (not of code questions), lists the attempts marked above the [threshold](#machine-factor), and says how many markings have no load recorded.
 - The table of void attempts gives, for each row with an endpoint error or a [retried](#retries) request (planner and scout rows too): the void attempts, their errors counted by kind and HTTP status, and the requests that were retried, warm-ups included. For an agent run the errors are the record's `upstream_errors` (`no upstream error` if it has none, as when Pi itself ended with an error); for a single reply the kind is `http`, `stream` (an error after a 200) or `connection`. An attempt run again by `--rerun-void`, or whose record was removed, is not counted.
 - A setting that differs between or within models is named in the header, a different `max_tokens` or reasoning setting (in `extra_body`) among them: models run with different limits or effort are flagged so. The model and the provider pin are not compared. A differing URL is shown as a short hash, never as the URL, which may name a private host.
 - Runs of [code questions](#code-questions) are left out of the other tables and have a section of their own: for each task, model and mode (`scout`, `single-reply`) the runs counted, runs passed, share of questions right, format failures, forbidden attempts, time and cost, and the share right by kind of question. The harness and grader versions, URL, `max_tokens`, temperature, seed base and test version are compared across both modes; the other settings, which differ between the modes by design, within a mode (the [reasoning setting](#reasoning), which is one of them, is also compared by itself across the two). In a folder with no marked program run, the cost of warm-ups that have no single-reply row is given in a line of its own.

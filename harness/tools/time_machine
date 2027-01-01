@@ -1,14 +1,16 @@
 #!/usr/bin/env -S python3 -I
 """Time this machine with the timing program, which solves no task.
 
-    harness/tools/time_machine [--published SECONDS] [--repeats 5]
+    harness/tools/time_machine [--published SECONDS] [--repeats 5] [--allow-load]
 
 Prints the result as JSON, with the machine factor: this result over the one
 published with the limits (timing_program_s in tasks/limits.json, or
 --published). A limit used here is the published limit times the factor, and
 at least 2 seconds.
-Needs the cpp image (containers/build cpp). Run it on an idle machine.
-Exit status: 0 done, 2 it could not be measured.
+Needs the cpp image (containers/build cpp). Run it on an idle machine: above a
+1-minute load average of 2.0 (load.py) it does not measure, unless --allow-load
+is given. The load read before timing is in the result, as load_1m.
+Exit status: 0 done, 2 it could not be measured or the machine is busy.
 """
 
 import argparse
@@ -20,6 +22,7 @@ from pathlib import Path
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import limits  # noqa: E402
+import load as LOAD  # noqa: E402
 import timing  # noqa: E402
 
 LIMITS_PATH = Path(__file__).resolve().parents[2] / "tasks" / "limits.json"
@@ -38,6 +41,7 @@ def main(argv=None):
     parser.add_argument("--published", type=float, help="published timing result in seconds (default: from tasks/limits.json)")
     parser.add_argument("--repeats", type=int, default=5)
     parser.add_argument("--work-dir", help="where to put temporary files")
+    parser.add_argument("--allow-load", action="store_true", help="measure even if the machine is busy")
     args = parser.parse_args(argv)
     if args.repeats < 1 or (args.published is not None and not args.published > 0):
         parser.error("--repeats and --published must be above 0")
@@ -48,9 +52,17 @@ def main(argv=None):
         except (OSError, ValueError) as exc:
             print(f"time_machine: cannot read the published result (or give --published): {exc}", file=sys.stderr)
             return 2
+    load_1m = LOAD.load_1m()        # before timing, which adds to it
+    if load_1m > LOAD.LIMIT:
+        said = f"the 1-minute load is {load_1m:.2f}, above {LOAD.LIMIT:.1f}"
+        if not args.allow_load:
+            print(f"time_machine: {said}: wait until the machine is idle, or give --allow-load", file=sys.stderr)
+            return 2
+        print(f"time_machine: warning: {said}: the factor may be too high", file=sys.stderr)
     try:
         result = timing.time_this_machine(repeats=args.repeats, work_dir=args.work_dir)
         result["published_s"] = published
+        result["load_1m"] = load_1m
         result["factor"] = round(timing.machine_factor(result["result_s"], published), 6)
     except (timing.MeasureError, OSError, ValueError, subprocess.CalledProcessError) as exc:
         print(f"time_machine: {exc}", file=sys.stderr)
