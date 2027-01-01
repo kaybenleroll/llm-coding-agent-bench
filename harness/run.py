@@ -203,6 +203,15 @@ def check_start_programs(cfg, tasks):
     return True
 
 
+def timed_start_checks(cfg, tasks):
+    """check_start_programs, then one line with the seconds it took, however it ended."""
+    began = time.monotonic()
+    try:
+        return check_start_programs(cfg, tasks)
+    finally:
+        print("start checks: %.1f s" % (time.monotonic() - began), flush=True)
+
+
 def some_names(names, show=str, limit=10):
     """The first `limit` of the names, in order, and how many more there are."""
     names = sorted(names)
@@ -862,7 +871,7 @@ def main(argv=None):
         return 2
     if not cfg.no_grade:
         try:
-            if not check_start_programs(cfg, tasks):
+            if not timed_start_checks(cfg, tasks):
                 print("ABORT: gate failed before marking a starting program", file=sys.stderr)
                 return 3
         except ValueError as exc:

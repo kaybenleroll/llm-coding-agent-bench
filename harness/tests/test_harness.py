@@ -1705,6 +1705,18 @@ class StartingGradeTests(ConfigBase):
             self.assertEqual((rc, s.requests, self.markings, os.listdir(self.dir)), (3, [], [], []), err)
         self.assertIn("gate failed before marking a starting program", err)
 
+    def test_the_time_of_the_start_checks_is_printed_once_also_when_the_run_stops_there(self):
+        with MockServer() as s:
+            for extra, status in ((["--model", "m-two"], 0), (["--gate-cmd", "false"], 3)):
+                with self.subTest(extra):
+                    rc, out, err = self.main(self.argv(s, *extra))
+                    self.assertEqual(rc, status, err)
+                    self.assertEqual(len(re.findall(r"^start checks: \d+\.\d s$", out, re.M)), 1, out)
+            self.write_tasks({"python": ["r0_b"]})          # a wrong list
+            rc, out, err = self.main(self.argv(s))
+            self.assertEqual(rc, 2, err)
+            self.assertEqual(out.count("start checks: "), 1, out)
+
     def resume(self, s, status, *extra):
         sent = len(s.requests)
         rc, _, err = self.main(self.argv(s, *extra, tasks="tiny"))

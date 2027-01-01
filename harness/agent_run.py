@@ -1621,7 +1621,7 @@ def main(argv=None):
         return 2
     if not cfg.no_grade and ROLES[cfg.role]["graded"]:
         try:
-            if not R.check_start_programs(cfg, tasks):
+            if not R.timed_start_checks(cfg, tasks):
                 print("ABORT: gate failed before marking a starting program", file=sys.stderr)
                 return 3
         except ValueError as exc:

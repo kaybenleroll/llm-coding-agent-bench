@@ -1495,6 +1495,16 @@ class StartingGradeTests(StartingCodeBase):
                 self.assertEqual(self.graded_as(rung=1)["start"], self.block(3, *level1))
         self.assertEqual(self.graded_as()["status"], "not-graded")
 
+    def test_the_time_of_the_start_checks_is_printed_once_also_when_the_run_stops_there(self):
+        self.mock.turns = [write(), DONE]
+        out = self.go("--report-style", "symptoms", "--model", "m/2")
+        self.assertEqual(len(re.findall(r"^start checks: \d+\.\d s$", out, re.M)), 1, out)
+        out = self.go("--report-style", "symptoms", "--gate-cmd", "false", status=3)
+        self.assertEqual(out.count("start checks: "), 1, out)
+        self.write_tasks({"python": ["r0_b"]})          # a wrong list
+        out = self.go("--report-style", "symptoms", status=2)
+        self.assertEqual(out.count("start checks: "), 1, out)
+
     def test_no_block_without_starting_code(self):
         self.mock.turns = [write(), DONE]
         self.go("--report-style", "symptoms", tasks="tiny")
