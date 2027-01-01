@@ -1650,9 +1650,10 @@ class StartingGradeTests(ConfigBase):
         self.write_limits("tiny", "fix")
         self.write_tasks(self.FAILS)
         self.markings = []
-        patch = mock.patch.object(R.G, "grade_dir", self.grade_dir)
-        patch.start()
-        self.addCleanup(patch.stop)
+        for patch in (mock.patch.object(R.G, "grade_dir", self.grade_dir),
+                      mock.patch.object(R.timing, "require_image")):        # a cached pass asks for the image
+            patch.start()
+            self.addCleanup(patch.stop)
 
     def put(self, name, content):
         with open(os.path.join(self.private, name), "w", encoding="utf-8", newline="") as fh:
@@ -1836,6 +1837,139 @@ class StartingGradeTests(ConfigBase):
             rc, out, err = self.main(self.argv(s))
             self.assertEqual(rc, 2, err)
             self.assertEqual(out.count("start checks: "), 1, out)
+
+    MARKS = "task fix, python: marking the starting program"
+    CACHED = "task fix, python: starting program: cached pass"
+
+    def cache_entries(self):
+        folder = os.path.join(self.side_dir(), "start-cache")
+        return sorted(os.listdir(folder)) if os.path.isdir(folder) else []
+
+    def with_cache(self, s, *extra, status=0, archive="a"):
+        """(whether the starting program was marked, whether a cached pass was taken) of a run with --start-cache."""
+        rc, out, err = self.main(self.argv(s, "--start-cache", os.path.join(self.side_dir(), "start-cache"), "--archive",
+                                           os.path.join(self.dir, archive), *extra))
+        self.assertEqual(rc, status, err)
+        self.assertEqual(out.count("start checks: "), 1, out)
+        return self.MARKS in out.splitlines(), self.CACHED in out.splitlines()
+
+    def test_a_passed_check_is_not_made_again_nor_the_gate_or_the_load_asked_about_it(self):
+        with MockServer() as s:
+            s.default = {"content": fence(self.FULLY)}
+            self.assertEqual(self.with_cache(s), (True, False))
+            self.assertEqual(len(self.cache_entries()), 1)
+            self.markings.clear()
+            with mock.patch.object(LOAD, "settle", side_effect=AssertionError("the load was waited for")):
+                self.assertEqual(self.with_cache(s, "--gate-cmd", "false"), (False, True))      # a resume: nothing to do
+            self.assertEqual(self.markings, [])
+            with mock.patch.object(LOAD, "load_1m", return_value=9.0), mock.patch.object(R, "LOAD_WAIT_S", 0):
+                self.assertEqual(self.with_cache(s, archive="b"), (False, True))        # the load is no part of the key
+        self.assertEqual(len(self.cache_entries()), 1)
+
+    def test_a_cached_pass_without_the_image_is_refused_before_anything_is_sent(self):
+        with MockServer() as s:
+            s.default = {"content": fence(self.FULLY)}
+            self.with_cache(s)
+            sent = len(s.requests)
+            with mock.patch.object(R.timing, "require_image", side_effect=R.timing.MeasureError("no image")):
+                rc, out, err = self.main(self.argv(s, "--start-cache", os.path.join(self.side_dir(), "start-cache"),
+                                                   "--archive", os.path.join(self.dir, "b")))
+            self.assertEqual((rc, len(s.requests)), (2, sent), err)
+        self.assertIn("task fix, python: the starting program cannot be marked: no image", err)
+        self.assertNotIn(self.CACHED, out)
+
+    def test_a_change_to_anything_that_decides_the_check_marks_the_program_again(self):
+        def changed_file(name, edit):
+            path = os.path.join(self.private, name)
+            with open(path, "rb") as fh:
+                before = fh.read()
+
+            @contextlib.contextmanager
+            def change():
+                with open(path, "wb") as fh:
+                    fh.write(edit(before))
+                try:
+                    yield
+                finally:
+                    with open(path, "wb") as fh:
+                        fh.write(before)
+            return change()
+
+        def same():
+            return contextlib.nullcontext()
+
+        host = R.host_versions()
+        cases = [
+            ("program", changed_file("start.py", lambda b: b + b"# more\n"), []),
+            ("test input", changed_file(os.path.join("tests", "r0_a.in"), lambda b: b + b"\n"), []),
+            ("expected output", changed_file(os.path.join("tests", "r0_b.out"), lambda b: b + b"\n"), []),
+            ("limits", changed_file("limits.json", lambda b: b.replace(b"5.0", b"6.0")), []),
+            ("machine factor", same(), ["--machine-factor", "2"]),
+            ("memory", same(), ["--sandbox-mem-mb", "2000"]),
+            ("processors", same(), ["--sandbox-cpus", "2"]),
+            ("compile timeout", same(), ["--compile-timeout-s", "60"]),
+            ("container version", mock.patch.object(R.timing, "container_version", return_value="0" * 64), []),
+            ("kernel", mock.patch.object(R, "host_versions", return_value=dict(host, kernel="9.9-other")), []),
+            ("WSL version", mock.patch.object(R, "host_versions", return_value=dict(host, wsl_version="9.9.9")), []),
+            ("harness code", mock.patch.object(R, "harness_hashes", return_value={"grade.py": "0" * 64}), []),
+        ]
+        with MockServer() as s:
+            s.default = {"content": fence(self.FULLY)}
+            self.ran(s, "--no-grade", "--start-cache", os.path.join(self.side_dir(), "start-cache"), "--archive",
+                     os.path.join(self.dir, "unmarked"))
+            self.assertEqual(self.cache_entries(), [])                  # nothing is checked, so nothing is kept
+            self.assertEqual(self.with_cache(s), (True, False))
+            for number, (label, change, extra) in enumerate(cases):
+                with self.subTest(label):
+                    with change:
+                        self.assertEqual(self.with_cache(s, *extra, archive=str(number)), (True, False))
+            self.assertEqual(self.with_cache(s, archive="again"), (False, True))
+        self.assertEqual(len(self.cache_entries()), len(cases) + 1)
+
+    def test_a_changed_list_of_failing_tests_is_checked_and_a_failed_check_is_not_kept(self):
+        with MockServer() as s:
+            s.default = {"content": fence(self.FULLY)}
+            self.with_cache(s)
+            kept = self.cache_entries()
+            self.write_tasks({"python": ["r0_a"]})          # as good at level 0, but another list: checked again
+            self.assertEqual(self.with_cache(s), (True, False))
+            kept = self.cache_entries()
+            self.assertEqual(len(kept), 2)
+            self.write_tasks({"python": ["r0_b"]})          # wrong
+            for _ in range(2):
+                self.assertEqual(self.with_cache(s, status=2), (True, False))
+            self.assertEqual(self.cache_entries(), kept)
+            self.write_tasks(self.FAILS)
+            self.write_limits("tiny")                       # none for "fix": it cannot be marked
+            self.assertEqual(self.with_cache(s, status=2, archive="b"), (True, False))
+        self.assertEqual(self.cache_entries(), kept)
+
+    def test_the_cache_is_left_alone_when_bypassed_or_the_wsl_version_is_unknown(self):
+        unknown = dict(R.host_versions(), wsl_version="unknown")
+        with MockServer() as s:
+            s.default = {"content": fence(self.FULLY)}
+            for _ in range(2):
+                self.assertEqual(self.with_cache(s, "--no-start-cache"), (True, False))
+                with mock.patch.object(R, "host_versions", return_value=unknown):
+                    self.assertEqual(self.with_cache(s, archive="b"), (True, False))
+            self.assertEqual(self.cache_entries(), [])
+            self.with_cache(s)
+            self.assertEqual(self.with_cache(s, "--no-start-cache"), (True, False))
+
+    def test_a_damaged_entry_is_marked_again_and_a_cache_that_cannot_be_written_does_not_stop_the_run(self):
+        with MockServer() as s:
+            s.default = {"content": fence(self.FULLY)}
+            self.with_cache(s)
+            entry = os.path.join(self.side_dir(), "start-cache", self.cache_entries()[0])
+            for damage in (b"{", b"[]", b"{}"):
+                with self.subTest(damage):
+                    with open(entry, "wb") as fh:
+                        fh.write(damage)
+                    self.assertEqual(self.with_cache(s), (True, False))
+                    self.assertEqual(self.with_cache(s), (False, True))
+            rc, _, err = self.main(self.argv(s, "--start-cache", entry))        # a file, not a folder
+        self.assertEqual(rc, 0, err)
+        self.assertIn("warning: the starting-program cache cannot be written", err)
 
     def resume(self, s, status, *extra):
         sent = len(s.requests)

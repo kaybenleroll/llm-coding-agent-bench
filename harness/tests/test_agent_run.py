@@ -1639,6 +1639,9 @@ class StartingGradeTests(StartingCodeBase):
         super().setUp()
         self.put("start.py", self.START)
         self.write_tasks({"python": ["r1_a", "r0_a"]})
+        patch = mock.patch.object(R.timing, "require_image")            # a cached pass asks for the image
+        patch.start()
+        self.addCleanup(patch.stop)
 
     def grade_path(self, task="fix", rung=0):
         return os.path.join(self.archive, "worker__m_1", task, "python", "r%d_rep1.grade.json" % rung)
@@ -1675,6 +1678,25 @@ class StartingGradeTests(StartingCodeBase):
         self.write_tasks({"python": ["r0_b"]})          # a wrong list
         out = self.go("--report-style", "symptoms", status=2)
         self.assertEqual(out.count("start checks: "), 1, out)
+
+    def test_a_passed_check_is_cached_and_a_failed_one_is_not(self):
+        self.mock.turns = [write(), DONE]
+        cache, limits = os.path.join(self.dir, "start-cache"), os.path.join(self.dir, "limits.json")
+        with open(limits, "w", encoding="utf-8") as fh:             # the cache needs the limits of the marked tests
+            json.dump({"timing_program_s": 0.5, "limits": {"fix": {"0": {"python": 5.0}}}}, fh)
+        flags = ("--report-style", "symptoms", "--start-cache", cache, "--limits-json", limits)
+        marks, cached = "task fix, python: marking the starting program", "task fix, python: starting program: cached pass"
+        self.assertIn(marks, self.go(*flags).splitlines())
+        marked = len(self.graded)
+        out = self.go(*flags)
+        self.assertIn(cached, out.splitlines())
+        self.assertNotIn(marks, out)
+        self.assertEqual(len(self.graded), marked)
+        self.assertIn(marks, self.go(*flags, "--no-start-cache").splitlines())
+        self.write_tasks({"python": ["r0_b"]})          # wrong
+        for _ in range(2):
+            self.assertIn(marks, self.go(*flags, status=2).splitlines())
+        self.assertEqual(len(os.listdir(cache)), 1)
 
     def test_no_block_without_starting_code(self):
         self.mock.turns = [write(), DONE]

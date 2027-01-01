@@ -6,6 +6,7 @@
         --tasks recurrence,graph --languages python,go --rungs 0,1,2 --repeats 3 \
         [--archive DIR] [--gate-cmd CMD] [--max-tokens N] [--temperature T] [--cap-s 1200] [--budget-usd X] [--dry-run]
         [--tasks-file FILE] [--report-style NAME] [--stop-at 2027-01-31T18:00:00Z]
+        [--start-cache DIR] [--no-start-cache]
 
 The endpoint comes from the catalogue (endpoints.json) through a run file, or from --base-url. A key is read from a key
 file, never from the command line. One model at a time, one attempt at a time, no concurrency. A request answered with
@@ -20,7 +21,8 @@ A task that asks questions (README.md, "Code questions") has no program: its rep
 compiled or run.
 
 Before the first request, the starting program of a task with starting code is marked: the tests it does not pass have
-to be those the task lists.
+to be those the task lists. With --start-cache DIR a check that passed is not made again while nothing that decides it
+has changed.
 
 An endpoint that bills per request needs a budget in USD. The cost of every request, warm-ups included, is added to the
 cost already recorded under the archive; at the budget nothing more is sent. A request may overshoot it.
@@ -38,6 +40,7 @@ only, and the exit status is the stopping code, else the first of them.
 """
 import argparse
 import datetime
+import hashlib
 import json
 import math
 import os
@@ -186,10 +189,63 @@ def start_grade(tcfg, language, rung, code, tests):
             "unchanged": code is not None and code.rstrip() == P.start_file(tcfg, language).decode("utf-8").rstrip()}
 
 
-def check_start_programs(cfg, tasks):
+def harness_hashes():
+    """{file name: sha256} of the harness code (harness/*.py): a change to any of it may change what a marking says."""
+    return {n: G.sha256_file(os.path.join(HERE, n)) for n in sorted(os.listdir(HERE)) if n.endswith(".py")}
+
+
+def start_key(cfg, name, tcfg, language, rungs, code, versions):
+    """Everything that decides whether a starting program passes its check, for --start-cache: nothing that varies
+    between two runs of the same inputs, such as the time or the load. None if that cannot be told (the limits or a test
+    file cannot be read, or the WSL version is unknown): the program is then marked, and nothing is kept."""
+    if versions["wsl_version"] == "unknown":
+        return None
+    try:
+        limits = LIM.load(cfg.limits_json)
+        levels = []
+        for rung in rungs:
+            names = select_test_names(tcfg["tests_dir"], rung, tcfg["rung_policy"])
+            used = LIM.for_tests(limits, name, language, names, cfg.machine_factor)
+            levels.append({n: [G.sha256_file(os.path.join(tcfg["tests_dir"], n + suffix)) for suffix in (".in", ".out")]
+                           + [used[n][0]] for n in names})
+        code_of_harness = harness_hashes()
+    except (OSError, ValueError):               # LimitsError is a ValueError
+        return None
+    return {"language": language, "program_sha256": P.sha256_text(code), "tests": levels,
+            "fails": sorted(tcfg["start"]["fails"][language]), "machine_factor": cfg.machine_factor,
+            "sandbox_mem_mb": cfg.sandbox_mem_mb, "sandbox_cpus": cfg.sandbox_cpus,
+            "compile_timeout_s": cfg.compile_timeout_s, "container_version": versions["container_version"],
+            **{k: versions[k] for k in HOST_FIELDS}, "harness": code_of_harness}
+
+
+def start_cache_entry(cfg, key):
+    """The file that says the check of this key passed; None without a cache or a key."""
+    if cfg.no_start_cache or not cfg.start_cache or key is None:
+        return None
+    return os.path.join(cfg.start_cache, hashlib.sha256(A.canonical(key)).hexdigest() + ".json")
+
+
+def cached_pass(path, key):
+    """Whether the entry is there, whole and of this key."""
+    try:
+        return path is not None and A.load_verified(path)["key"] == key
+    except (OSError, ValueError, LookupError, TypeError, AttributeError):       # missing or not an entry: mark again
+        return False
+
+
+def keep_pass(path, key):
+    try:
+        A.write_record(path, {"kind": "start-check-pass", "key": key})
+    except OSError as exc:                      # the check passed all the same
+        print("warning: the starting-program cache cannot be written: %s" % exc, file=sys.stderr)
+
+
+def check_start_programs(cfg, tasks, versions):
     """ValueError unless, for every selected task with starting code and every selected language, the starting program
     fails exactly the tests of the selected levels that the task lists ("fails"). Marks each program; check_fails has
-    to have passed. The gate command is asked first; returns False if it refuses, and nothing has been run."""
+    to have passed. The gate command is asked first; returns False if it refuses, and nothing has been run.
+
+    With --start-cache a check that passed before, on the same start_key, is neither made again nor asked about."""
     wrong = []
     for name in cfg.tasks:
         tcfg = tasks[name]
@@ -201,6 +257,15 @@ def check_start_programs(cfg, tasks):
         for language in cfg.languages:
             code = P.start_file(tcfg, language).decode("utf-8")
             where = "task %s, %s" % (name, language)
+            key = start_key(cfg, name, tcfg, language, rungs, code, versions)
+            entry = start_cache_entry(cfg, key)
+            if cached_pass(entry, key):
+                try:        # the key hashes the containers' files; the image built from them may be gone
+                    timing.require_image(language, versions["container_version"])
+                except (OSError, timing.MeasureError) as exc:
+                    raise ValueError("%s: the starting program cannot be marked: %s" % (where, exc))
+                print("%s: starting program: cached pass" % where, flush=True)
+                continue
             if not run_gate(cfg.gate_cmd):
                 return False
             print("%s: marking the starting program" % where, flush=True)
@@ -224,17 +289,19 @@ def check_start_programs(cfg, tasks):
                              + some_names(set(failing) - listed, lambda n: "%s (%s)" % (n, failing[n])))
             if parts:
                 wrong.append("%s: %s" % (where, "; ".join(parts)))
+            elif entry is not None:         # only a pass is kept
+                keep_pass(entry, key)
     if wrong:
         raise ValueError("the list of failing tests (start, fails) is not what the starting program does. "
                          + ". ".join(wrong))
     return True
 
 
-def timed_start_checks(cfg, tasks):
+def timed_start_checks(cfg, tasks, versions):
     """check_start_programs, then one line with the seconds it took, however it ended."""
     began = time.monotonic()
     try:
-        return check_start_programs(cfg, tasks)
+        return check_start_programs(cfg, tasks, versions)
     finally:
         print("start checks: %.1f s" % (time.monotonic() - began), flush=True)
 
@@ -833,6 +900,9 @@ def parse_args(argv):
                     help="cost cap in USD, required when the endpoint bills per request")
     ap.add_argument("--stop-at", type=utc_time, default=None, metavar="TIME",
                     help="UTC time, as 2027-01-31T18:00:00Z, from which no warm-up or attempt is started (exit 8)")
+    ap.add_argument("--start-cache", default=None, metavar="DIR",
+                    help="folder that keeps the starting-program checks that passed, so that they are not made again")
+    ap.add_argument("--no-start-cache", action="store_true", help="mark every starting program, whatever --start-cache holds")
     ap.add_argument("--no-warmup", action="store_true")
     ap.add_argument("--gate-cmd", default=None, help="run before each attempt (and the warm-up); non-zero exit aborts the run")
     ap.add_argument("--no-grade", action="store_true")
@@ -945,7 +1015,7 @@ def main(argv=None):
         return 2
     if not cfg.no_grade:
         try:
-            if not timed_start_checks(cfg, tasks):
+            if not timed_start_checks(cfg, tasks, versions):
                 print("ABORT: gate failed before marking a starting program", file=sys.stderr)
                 return 3
         except ValueError as exc:

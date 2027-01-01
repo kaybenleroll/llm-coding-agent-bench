@@ -1505,6 +1505,9 @@ def parse_args(argv):
     ap.add_argument("--tasks-file", default=P.TASKS_PATH)
     ap.add_argument("--report-style", default=None)
     ap.add_argument("--no-grade", action="store_true")
+    ap.add_argument("--start-cache", default=None, metavar="DIR",
+                    help="folder that keeps the starting-program checks that passed, so that they are not made again")
+    ap.add_argument("--no-start-cache", action="store_true", help="mark every starting program, whatever --start-cache holds")
     ap.add_argument("--stop-at", type=R.utc_time, default=None, metavar="TIME",
                     help="UTC time, as 2027-01-31T18:00:00Z, from which no run of a role is started (exit 8)")
     ap.add_argument("--limits-json", default=R.DEFAULT_LIMITS)
@@ -1666,7 +1669,7 @@ def main(argv=None):
         return 2
     if not cfg.no_grade and ROLES[cfg.role]["graded"]:
         try:
-            if not R.timed_start_checks(cfg, tasks):
+            if not R.timed_start_checks(cfg, tasks, versions):
                 print("ABORT: gate failed before marking a starting program", file=sys.stderr)
                 return 3
         except ValueError as exc:
